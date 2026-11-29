@@ -533,6 +533,94 @@ class TestBlockingConnectionPool:
         assert connection.re_auth.call_count == 2
 
     @pytest.mark.fixed_client
+    def test_checkout_does_not_fail_on_a_rejected_pending_token(self, master_host):
+        """A rotation the server rejects must not fail every checkout."""
+        with redis.BlockingConnectionPool(
+            max_connections=1, host=master_host[0], port=master_host[1]
+        ) as pool:
+            r = redis.Redis(connection_pool=pool)
+            assert r.ping() is True
+            connection = pool.get_connection()
+            pool.release(connection)
+            # Idle with a token pending, as a rotation leaves it. The server
+            # rejects it, because that user doesn't exist.
+            token = mock.Mock()
+            token.try_get.return_value = "re-auth-test-no-such-user"
+            token.get_value.return_value = "token"
+            connection.set_re_auth_token(token)
+
+            # The checkout logs the failure and hands the connection out.
+            assert r.ping() is True
+            assert r.ping() is True
+
+    @pytest.mark.fixed_client
+    def test_checkout_keeps_a_failed_pending_token_pending(self, master_host):
+        with redis.BlockingConnectionPool(
+            max_connections=1, host=master_host[0], port=master_host[1]
+        ) as pool:
+            connection = pool.get_connection()
+            pool.release(connection)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            connection.set_re_auth_token(token)
+
+            with (
+                mock.patch.object(connection, "send_command"),
+                mock.patch.object(
+                    connection,
+                    "read_response",
+                    side_effect=redis.ResponseError("rejected"),
+                ),
+            ):
+                assert pool.get_connection() is connection
+
+            # The socket is still authenticated with the previous credentials,
+            # and the token stays pending for the next checkout to retry.
+            assert connection._re_auth_token is token
+            assert connection.is_connected
+
+    @pytest.mark.fixed_client
+    def test_listener_error_still_returns_the_connection(self):
+        pool = self.get_pool(max_connections=1, timeout=0.05)
+        connection = pool.get_connection()
+
+        with mock.patch.object(
+            pool._event_dispatcher, "dispatch", side_effect=RuntimeError("listener")
+        ):
+            with pytest.raises(RuntimeError, match="listener"):
+                pool.release(connection)
+
+        assert pool._get_free_connections() == {connection}
+        assert pool.get_connection() is connection
+
+    @pytest.mark.fixed_client
+    @pytest.mark.onlynoncluster
+    def test_pipeline_reset_releases_once_when_the_release_raises(self, master_host):
+        with redis.BlockingConnectionPool(
+            max_connections=2, timeout=0.05, host=master_host[0], port=master_host[1]
+        ) as pool:
+            r = redis.Redis(connection_pool=pool)
+            # Keep the other connection out so the queue has room for a duplicate.
+            pool.get_connection()
+
+            with r.pipeline() as pipe:
+                pipe.watch("key")
+                connection = pipe.connection
+                with mock.patch.object(
+                    pool._event_dispatcher,
+                    "dispatch",
+                    side_effect=RuntimeError("listener"),
+                ):
+                    with pytest.raises(RuntimeError, match="listener"):
+                        pipe.reset()
+                # __exit__() resets the pipeline again, and must not release
+                # the same connection a second time.
+
+            assert list(pool.pool.queue).count(connection) == 1
+
+    @pytest.mark.fixed_client
+    @pytest.mark.onlynoncluster
     def test_failed_re_auth_on_release_does_not_queue_twice(self, master_host):
         with redis.BlockingConnectionPool(
             max_connections=2, timeout=0.05, host=master_host[0], port=master_host[1]
@@ -643,6 +731,30 @@ class TestBlockingConnectionPool:
             assert not first.is_connected
             assert not second.is_connected
             assert pool._get_free_connections() == {first, second}
+
+    @pytest.mark.fixed_client
+    def test_re_auth_keeps_the_queue_lifo(self, master_host):
+        with redis.BlockingConnectionPool(
+            max_connections=2, host=master_host[0], port=master_host[1]
+        ) as pool:
+            first = pool.get_connection()
+            second = pool.get_connection()
+            pool.release(first)
+            pool.release(second)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+
+            with (
+                mock.patch.object(first, "send_command"),
+                mock.patch.object(first, "read_response"),
+                mock.patch.object(second, "send_command"),
+                mock.patch.object(second, "read_response"),
+            ):
+                pool.re_auth_callback(token)
+
+            # second was released last, so it is still handed out first.
+            assert pool.get_connection() is second
 
     @pytest.mark.fixed_client
     def test_release_runs_the_auth_before_the_connection_is_queued(self, master_host):

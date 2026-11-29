@@ -62,6 +62,7 @@ from .event import (
     AfterConnectionReleasedEvent,
     EventDispatcher,
     MaintenanceCompletedEvent,
+    _log_re_auth_failure,
 )
 from .exceptions import (
     AuthenticationError,
@@ -4961,12 +4962,26 @@ class BlockingConnectionPool(ConnectionPool):
 
         try:
             self.ensure_connection(connection)
-            # release() does not take the lock, so a connection released while
-            # re_auth_callback() is running can reach the queue before its
-            # deferred re-auth token is set. Apply it before handing it out.
-            connection.re_auth()
         except BaseException:
             # release the connection back to the pool so that we don't leak it
+            self.release(connection)
+            raise
+
+        # release() does not take the lock, so a connection released while
+        # re_auth_callback() is running can reach the queue before its
+        # deferred re-auth token is set. Apply it before handing it out.
+        try:
+            connection.re_auth()
+        except Exception as e:
+            # The AUTH is not what the caller asked for, and the socket is
+            # still authenticated with the previous credentials, so this must
+            # not fail its command: log it and leave the token pending, as
+            # ReAuthConnectionListener does on release.
+            _log_re_auth_failure(connection, e)
+        except BaseException:
+            # Interrupted, for example cancelled: the AUTH reply was not read,
+            # so the socket must not serve the next command.
+            connection.disconnect()
             self.release(connection)
             raise
 
@@ -4992,8 +5007,16 @@ class BlockingConnectionPool(ConnectionPool):
         # still out of the queue, so no other thread can take it, and outside
         # the pool lock, so their I/O does not block the pool. A connection
         # the pool no longer owns is disconnected below, so it gets no AUTH.
+        # A listener error is raised once the connection is back, so the pool
+        # does not lose the slot.
+        listener_error = None
         if self.owns_connection(connection):
-            self._event_dispatcher.dispatch(AfterConnectionReleasedEvent(connection))
+            try:
+                self._event_dispatcher.dispatch(
+                    AfterConnectionReleasedEvent(connection)
+                )
+            except BaseException as e:
+                listener_error = e
 
         locked = False
         try:
@@ -5052,6 +5075,8 @@ class BlockingConnectionPool(ConnectionPool):
         finally:
             if locked:
                 self._lock.release()
+            if listener_error is not None:
+                raise listener_error
 
     def disconnect(self, inuse_connections: bool = True):
         """
@@ -5107,7 +5132,9 @@ class BlockingConnectionPool(ConnectionPool):
                     token,
                 )
             finally:
-                for connection in free_connections:
+                # Drained most recently used first, so put them back in
+                # reverse to keep the queue LIFO.
+                for connection in reversed(free_connections):
                     self.pool.put_nowait(connection)
 
     def _get_free_connections(self):
