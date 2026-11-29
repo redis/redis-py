@@ -4,6 +4,7 @@ import random
 import string
 import threading
 import time
+import weakref
 from time import sleep
 from typing import Optional, Tuple, Union
 from unittest.mock import Mock, call
@@ -19,6 +20,11 @@ from redis.connection import (
     ConnectionPool,
 )
 from redis.credentials import CredentialProvider, UsernamePasswordCredentialProvider
+from redis.event import (
+    AfterPubSubConnectionInstantiationEvent,
+    ClientType,
+    RegisterReAuthForPubSub,
+)
 from redis.exceptions import ConnectionError, RedisError
 from redis.retry import Retry
 from redis.utils import str_if_bytes
@@ -764,6 +770,85 @@ class TestStreamingCredentialProvider:
         # The release waits for the re-auth to finish reading its reply,
         # instead of handing a connection mid-exchange back to the pool
         assert order == ["auth sent", "auth read", "released"]
+
+    @pytest.mark.parametrize(
+        "credential_provider",
+        [
+            {
+                "cred_provider_class": EntraIdCredentialsProvider,
+                "mock_idp": True,
+            }
+        ],
+        indirect=True,
+    )
+    def test_re_auth_keeps_the_pub_sub_alive_while_sending_auth(
+        self, credential_provider
+    ):
+        mock_pubsub_connection = Mock(spec=ConnectionInterface)
+        mock_pubsub_connection.get_protocol.return_value = 3
+        mock_pubsub_connection.should_reconnect = Mock(return_value=False)
+        mock_pubsub_connection.credential_provider = credential_provider
+        mock_pubsub_connection.retry = Retry(NoBackoff(), 3)
+        mock_pubsub_connection.host = "localhost"
+        mock_pubsub_connection.port = 6379
+        mock_pubsub_connection.db = 0
+
+        mock_pool = Mock(spec=ConnectionPool)
+        mock_pool.connection_kwargs = {
+            "credential_provider": credential_provider,
+        }
+        mock_pool.get_connection.return_value = mock_pubsub_connection
+        mock_pool._available_connections = []
+        mock_pool._lock = threading.RLock()
+
+        def make_handler(pubsub):
+            # A handler that holds its pubsub, as a user handler commonly does.
+            # The pubsub is then reachable only through that cycle, so dropping
+            # the test's own reference leaves it alive until a collection runs.
+            def handler(message):
+                return pubsub
+
+            return handler
+
+        r = Redis(
+            connection_pool=mock_pool,
+            credential_provider=credential_provider,
+        )
+        p = r.pubsub()
+        p.subscribe(test=make_handler(p))
+        listener = RegisterReAuthForPubSub()
+        listener.listen(
+            AfterPubSubConnectionInstantiationEvent(
+                p.connection,
+                mock_pool,
+                ClientType.SYNC,
+                p._lock,
+                pubsub=p,
+            )
+        )
+        pubsub_ref = weakref.ref(p)
+        observed = []
+        # The mocks recorded on_connect, a bound method that would keep the
+        # pubsub alive on its own
+        mock_pool.reset_mock()
+        mock_pubsub_connection.reset_mock()
+
+        def send_command(*args, **kwargs):
+            if args[0] == "AUTH":
+                # The re-auth's own reference is the only one left: if it drops
+                # it before the AUTH, __del__ runs reset() on this thread, which
+                # re-enters the lock and releases the connection
+                gc.collect()
+                observed.append(
+                    (pubsub_ref() is not None, mock_pool.release.call_count)
+                )
+
+        mock_pubsub_connection.send_command.side_effect = send_command
+
+        del p
+        listener._re_auth(SimpleToken("token", -1, time.time() * 1000, {"oid": "user"}))
+
+        assert observed == [(True, 0)]
 
     @pytest.mark.parametrize(
         "credential_provider",

@@ -9585,6 +9585,55 @@ class TestClusterPubSubWithMocks:
 
         active_pubsub.connection.disconnect.assert_called_once()
 
+    def test_reset_takes_the_pubsub_lock_before_the_shard_state_lock(self):
+        """
+        reset() must take _lock first. The re-auth listener takes the two in
+        that order: it holds _lock, and a reconnect while sending AUTH replays
+        the shard channels through on_connect -> ssubscribe, which waits for
+        _shard_state_lock. Taking them the other way round in reset() deadlocks
+        a close() against a token rotation.
+        """
+        cluster = Mock()
+        pubsub = self._make_pubsub(cluster)
+        real_lock = pubsub._lock
+        blocked = threading.Event()
+
+        class _ReportingLock:
+            """Delegates to the real RLock, reporting a blocking acquire."""
+
+            def acquire(self, *args, **kwargs):
+                if real_lock.acquire(False):
+                    return True
+                blocked.set()
+                return real_lock.acquire(*args, **kwargs)
+
+            def release(self):
+                real_lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return True
+
+            def __exit__(self, *exc_info):
+                self.release()
+
+        pubsub._lock = _ReportingLock()
+
+        # Stand in for the re-auth, which holds _lock first
+        with pubsub._lock:
+            resetter = threading.Thread(target=pubsub.reset)
+            resetter.start()
+            # reset() cannot get past _lock while it is held here
+            assert blocked.wait(timeout=5.0)
+            # The re-auth's second lock: free, unless reset() took it first
+            acquired = pubsub._shard_state_lock.acquire(timeout=5.0)
+            if acquired:
+                pubsub._shard_state_lock.release()
+
+        resetter.join(timeout=5.0)
+        assert acquired, "reset() waits for _lock while holding _shard_state_lock"
+        assert not resetter.is_alive()
+
 
 @pytest.mark.onlycluster
 class TestClusterPubSubObject:

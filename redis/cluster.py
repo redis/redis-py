@@ -5910,7 +5910,14 @@ class ClusterPubSub(PubSub):
         # subscription intent. The reconciliation executor is swapped out at the
         # end of that critical section; see the comment there for why it goes
         # last.
-        with self._shard_state_lock:
+        #
+        # _lock comes first, because that is the order the re-auth path takes
+        # the two in: it holds _lock, and if sending AUTH has to reconnect,
+        # on_connect replays the shard channels through ssubscribe, which waits
+        # for _shard_state_lock. Taking them the other way round here deadlocks
+        # a close() against a token rotation. Both are RLocks, so super().reset()
+        # re-entering _lock is free.
+        with self._lock, self._shard_state_lock:
             # Tear down per-node pubsubs (parity with async aclose) so they
             # don't leak their dedicated connections and don't replay stale
             # shard_channels via PubSub.on_connect on a subsequent reconnect.

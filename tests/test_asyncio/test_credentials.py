@@ -20,6 +20,11 @@ from redis.auth.err import RequestTokenErr
 from redis.auth.token import SimpleToken
 from redis.backoff import NoBackoff
 from redis.credentials import CredentialProvider, UsernamePasswordCredentialProvider
+from redis.event import (
+    AfterPubSubConnectionInstantiationEvent,
+    ClientType,
+    RegisterReAuthForPubSub,
+)
 from redis.exceptions import ConnectionError
 from redis.utils import str_if_bytes
 from tests.conftest import get_endpoint, skip_if_redis_enterprise
@@ -732,6 +737,84 @@ class TestStreamingCredentialProvider:
         del p
         gc.collect()
         assert pubsub_ref() is None
+
+    @pytest.mark.parametrize(
+        "credential_provider",
+        [
+            {
+                "cred_provider_class": EntraIdCredentialsProvider,
+                "mock_idp": True,
+            }
+        ],
+        indirect=True,
+    )
+    async def test_re_auth_keeps_the_pub_sub_alive_while_sending_auth(
+        self, credential_provider
+    ):
+        mock_pubsub_connection = AsyncMock(spec=Connection)
+        mock_pubsub_connection.get_protocol.return_value = 3
+        mock_pubsub_connection.credential_provider = credential_provider
+        mock_pubsub_connection.retry = Retry(NoBackoff(), 3)
+        mock_pubsub_connection.host = "localhost"
+        mock_pubsub_connection.port = 6379
+
+        mock_pool = AsyncMock(spec=ConnectionPool)
+        mock_pool.connection_kwargs = {
+            "credential_provider": credential_provider,
+        }
+        mock_pool.get_connection = AsyncMock(return_value=mock_pubsub_connection)
+        mock_pool._available_connections = []
+        mock_pool._lock = AsyncLock()
+
+        def make_handler(pubsub):
+            # A handler that holds its pubsub, as a user handler commonly does.
+            # The pubsub is then reachable only through that cycle, so dropping
+            # the test's own reference leaves it alive until a collection runs.
+            def handler(message):
+                return pubsub
+
+            return handler
+
+        r = Redis(
+            connection_pool=mock_pool,
+            credential_provider=credential_provider,
+        )
+        p = r.pubsub()
+        await p.subscribe(test=make_handler(p))
+        listener = RegisterReAuthForPubSub()
+        listener.listen(
+            AfterPubSubConnectionInstantiationEvent(
+                p.connection,
+                mock_pool,
+                ClientType.ASYNC,
+                p._lock,
+                pubsub=p,
+            )
+        )
+        pubsub_ref = weakref.ref(p)
+        observed = []
+        # The mocks recorded on_connect, a bound method that would keep the
+        # pubsub alive on its own, and __del__ hands it the same method again
+        mock_pool.reset_mock()
+        mock_pool.get_connection.reset_mock()
+        mock_pubsub_connection.reset_mock()
+        mock_pubsub_connection.deregister_connect_callback = lambda *args: None
+
+        def send_command(*args, **kwargs):
+            if args[0] == "AUTH":
+                # The re-auth's own reference is the only one left: dropping it
+                # before the AUTH lets the pubsub be torn down mid-exchange
+                gc.collect()
+                observed.append(pubsub_ref() is not None)
+
+        mock_pubsub_connection.send_command.side_effect = send_command
+
+        del p
+        await listener._re_auth_async(
+            SimpleToken("token", -1, time.time() * 1000, {"oid": "user"})
+        )
+
+        assert observed == [True]
 
     @pytest.mark.parametrize(
         "credential_provider",

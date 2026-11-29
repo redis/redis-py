@@ -685,36 +685,50 @@ class RegisterReAuthForPubSub(EventListenerInterface):
                     self._raise_on_error_async
                 )
 
-    def _owns_connection(self) -> bool:
+    def _owns_connection(self, pubsub) -> bool:
         """
         Whether the PubSub still holds the connection it was registered with.
 
         Once the PubSub is closed, its connection is back in the pool and may be
         in use by another caller, so AUTH must not be sent on it here: the pool's
         re_auth_callback re-authenticates it instead.
+
+        Args:
+            pubsub: The dereferenced PubSub, or None once it has been collected.
+                The caller must keep this reference alive while it sends AUTH.
         """
         if self._pubsub is None:
             return True
-        pubsub = self._pubsub()
         return pubsub is not None and pubsub.connection is self._connection
 
     def _re_auth(self, token: TokenInterface):
+        # The strong reference has to outlive the AUTH, not just the check:
+        # dropping the last one inside the lock runs PubSub.__del__ on this
+        # thread, and reset() re-enters the RLock and releases the connection
+        # before AUTH goes out.
+        pubsub = self._pubsub() if self._pubsub is not None else None
         with self._connection_lock:
-            if self._owns_connection():
+            if self._owns_connection(pubsub):
                 self._connection.send_command(
                     "AUTH", token.try_get("oid"), token.get_value()
                 )
                 self._connection.read_response()
+        del pubsub
 
         self._connection_pool.re_auth_callback(token)
 
     async def _re_auth_async(self, token: TokenInterface):
+        # Held for the whole locked block, as in the sync path: dropping the
+        # last reference inside it runs PubSub.__del__ on this task, and the
+        # connection would be released before AUTH goes out.
+        pubsub = self._pubsub() if self._pubsub is not None else None
         async with self._connection_lock:
-            if self._owns_connection():
+            if self._owns_connection(pubsub):
                 await self._connection.send_command(
                     "AUTH", token.try_get("oid"), token.get_value()
                 )
                 await self._connection.read_response()
+        del pubsub
 
         await self._connection_pool.re_auth_callback(token)
 
