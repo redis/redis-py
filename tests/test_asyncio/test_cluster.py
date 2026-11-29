@@ -4272,12 +4272,20 @@ class TestRedisClusterObjMocked:
         origin = rc.get_node_from_key("foo")
         target = next(node for node in rc.get_primaries() if node is not origin)
         mock_node_resp_exc(origin, AskError(f"{slot} {target.host}:{target.port}"))
+        sends = []
         connections = []
-        for _ in range(2):
+        for index in range(2):
             connection = mock.AsyncMock(spec=Connection)
             connection._resp2_fallback = False
             connection.is_connected = True
             connection.should_reconnect.return_value = False
+            connection.pack_command.side_effect = lambda *args: args
+            connection.send_command.side_effect = (
+                lambda *args, _index=index, **kwargs: sends.append((_index, args))
+            )
+            connection.send_packed_command.side_effect = (
+                lambda packed, _index=index, **kwargs: sends.append((_index, packed))
+            )
             # the ASKING reply, then the command reply
             connection.read_response.side_effect = ["OK", b"value"]
             connections.append(connection)
@@ -4286,22 +4294,21 @@ class TestRedisClusterObjMocked:
 
         assert await rc.get("foo") == b"value"
 
-        (used,) = [c for c in connections if c.send_packed_command.await_count]
-        used.pack_commands.assert_called_once_with([("ASKING",), ("GET", "foo")])
-        used.send_packed_command.assert_awaited_once_with(
-            used.pack_commands.return_value
-        )
-        assert used.read_response.await_count == 2
+        # ASKING first, then the command, both on the connection acquire_connection
+        # handed out
+        assert sends == [(0, ("ASKING",)), (0, ("GET", "foo"))]
+        assert connections[0].read_response.await_count == 2
+        assert not connections[1].read_response.await_count
         assert sorted(map(id, target._free)) == sorted(map(id, connections))
 
         await rc.aclose()
 
-    async def test_ask_redirect_drains_the_command_reply_if_asking_fails(self) -> None:
+    async def test_ask_redirect_does_not_send_the_command_if_asking_fails(self) -> None:
         """
-        ASKING and the redirected command go out in one write, so a failed
-        ASKING (NOPERM here) leaves the command's reply queued on the socket. It
-        has to be read before the error surfaces, or the connection returns to
-        the free queue with an unread reply and desyncs the next borrower.
+        ASKING's reply is read before the redirected command is sent, so a
+        failed ASKING (NOPERM here) leaves the command unsent: a write such as
+        INCR must not be applied when the caller gets an error. The connection
+        has no reply queued on it either, so it goes back to the free queue.
         """
         rc = await get_mocked_redis_client(host=default_host, port=default_port)
         slot = rc.keyslot("foo")
@@ -4312,20 +4319,18 @@ class TestRedisClusterObjMocked:
         connection._resp2_fallback = False
         connection.is_connected = True
         connection.should_reconnect.return_value = False
-        # the ASKING reply, then the GET reply queued behind it
-        connection.read_response.side_effect = [
-            NoPermissionError(
-                "NOPERM this user has no permissions to run the 'asking'"
-            ),
-            b"value",
-        ]
+        connection.read_response.side_effect = NoPermissionError(
+            "NOPERM this user has no permissions to run the 'asking' command"
+        )
         target._free.clear()
         target._free.append(connection)
 
         with pytest.raises(NoPermissionError):
             await rc.get("foo")
 
-        assert connection.read_response.await_count == 2
+        connection.send_command.assert_awaited_once_with("ASKING")
+        assert not connection.send_packed_command.await_count
+        assert connection.read_response.await_count == 1
         assert list(target._free) == [connection]
 
         await rc.aclose()
