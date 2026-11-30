@@ -2,6 +2,7 @@ import asyncio
 import logging
 import threading
 import uuid
+from asyncio import CancelledError, ensure_future, get_running_loop, shield
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Awaitable, Literal, Optional, Union
 
@@ -12,6 +13,19 @@ if TYPE_CHECKING:
     from redis.asyncio import Redis, RedisCluster
 
 logger = logging.getLogger(__name__)
+
+
+async def _await_uncancellable(fut: asyncio.Future) -> None:
+    """Wait until *fut* is done even if this task is cancelled repeatedly."""
+    # Imported lazily: redis.asyncio.client imports Lock at module level.
+    from redis.asyncio.client import _UncancellableFuture
+
+    waiter = _UncancellableFuture(loop=get_running_loop())
+    fut.add_done_callback(lambda _: waiter.set_result(None))
+    try:
+        await waiter
+    except CancelledError:
+        pass
 
 
 class Lock:
@@ -252,9 +266,32 @@ class Lock:
             timeout = int(self.timeout * 1000)
         else:
             timeout = None
-        if await self.redis.set(self.name, token, nx=True, px=timeout):
-            return True
-        return False
+        # Shield SET NX so cancellation cannot orphan the key after Redis
+        # runs it. On CancelledError, wait for the SET, release with this
+        # call's token if it succeeded, and do not store the token locally.
+        set_task = ensure_future(self.redis.set(self.name, token, nx=True, px=timeout))
+        try:
+            acquired = await shield(set_task)
+        except CancelledError:
+            await _await_uncancellable(set_task)
+            if not set_task.cancelled() and set_task.exception() is not None:
+                logger.warning(
+                    "Lock SET NX failed after a cancellation",
+                    exc_info=set_task.exception(),
+                )
+            elif not set_task.cancelled() and set_task.result():
+                release_task = ensure_future(self.do_release(token))
+                await _await_uncancellable(release_task)
+                if (
+                    not release_task.cancelled()
+                    and release_task.exception() is not None
+                ):
+                    logger.warning(
+                        "Lock acquire cleanup failed after a cancellation",
+                        exc_info=release_task.exception(),
+                    )
+            raise
+        return bool(acquired)
 
     async def locked(self) -> bool:
         """

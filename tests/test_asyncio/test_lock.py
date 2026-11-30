@@ -472,6 +472,44 @@ class TestLock:
             # Release completed before cancel took effect
             assert await lock.locked() is False
 
+    async def test_acquire_cancelled_during_set_does_not_orphan_key(self, r):
+        """
+        Cancelling acquire() after Redis has run SET NX must not leave the
+        lock key held with no owner. Regression for GitHub issue #4702.
+        """
+        lock = self.get_lock(r, "foo")
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        real_set = r.set
+
+        async def delayed_set(*args, **kwargs):
+            # Apply SET first so the key exists, then delay the reply.
+            result = await real_set(*args, **kwargs)
+            started.set()
+            await resume.wait()
+            return result
+
+        r.set = delayed_set
+        try:
+            task = asyncio.ensure_future(lock.acquire(blocking=False))
+            await started.wait()
+            assert await r.get("foo") is not None
+            assert lock.local.token is None
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            r.set = real_set
+            resume.set()
+
+        assert lock.local.token is None
+        assert await r.get("foo") is None
+        assert await lock.acquire(blocking=False)
+        await lock.release()
+
 
 @pytest.mark.onlynoncluster
 class TestLockClassSelection:
