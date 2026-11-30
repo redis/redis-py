@@ -5,7 +5,15 @@ import pytest
 import redis
 from redis.commands.timeseries.commands import TimeSeriesCommands
 from redis.commands.timeseries.info import TSInfo, parse_info_unified
-from redis.commands.timeseries.utils import parse_m_range_unified
+from redis.commands.timeseries.utils import (
+    list_to_dict,
+    parse_m_get,
+    parse_m_get_resp3_to_resp2_legacy,
+    parse_m_range,
+    parse_m_range_resp3_to_resp2_legacy,
+    parse_m_range_unified,
+    parse_queryindex,
+)
 from redis.utils import SENTINEL
 
 from .conftest import (
@@ -850,6 +858,22 @@ def test_mrange_exclude_empty_with_groupby_raises(client):
 
 @pytest.mark.onlynoncluster
 @pytest.mark.redismod
+def test_mrange_groupby_requires_reduce(client):
+    # GROUPBY and REDUCE are all-or-nothing. This is validated client-side,
+    # so it does not require server support.
+    for cmd in (client.ts().mrange, client.ts().mrevrange):
+        with pytest.raises(
+            redis.DataError, match="groupby and reduce must be set together"
+        ):
+            cmd("-", 500, filters=["sensor=1"], groupby="type")
+        with pytest.raises(
+            redis.DataError, match="groupby and reduce must be set together"
+        ):
+            cmd("-", 500, filters=["sensor=1"], reduce="max")
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
 @skip_ifmodversion_lt("1.10.0", "timeseries")
 def test_multi_range_advanced(client):
     client.ts().create(1, labels={"Test": "This", "team": "ny"})
@@ -1343,6 +1367,44 @@ def test_info_resp3_keeps_null_labels():
 
 
 @pytest.mark.fixed_client
+def test_info_resp2_keeps_null_labels():
+    # Server-free: the RESP2 path must match — a label literally named
+    # "null" (or with the value "null") stays "null" instead of None.
+    info = TSInfo(
+        [b"labels", [[b"region", b"null"], [b"env", b"prod"]], b"totalSamples", 0]
+    )
+    assert info.labels == {"region": "null", "env": "prod"}
+    assert list_to_dict([[b"region", b"null"]]) == {"region": "null"}
+
+
+@pytest.mark.fixed_client
+def test_queryindex_keeps_null_key_name():
+    # Server-free: a time series key literally named "null" stays "null".
+    assert parse_queryindex([b"null", b"cpu"]) == ["null", "cpu"]
+    assert parse_queryindex(None) == []
+    # Numeric key names keep the existing int coercion.
+    assert parse_queryindex([b"2"]) == [2]
+
+
+@pytest.mark.fixed_client
+def test_mget_mrange_keep_null_key_name():
+    # Server-free: a series key literally named "null" stays "null" in
+    # the MGET/MRANGE result dicts, on both wire formats.
+    assert parse_m_get([[b"null", [[b"region", b"null"]], []]]) == [
+        {"null": [{"region": "null"}, None, None]}
+    ]
+    assert parse_m_range([[b"null", [[b"region", b"null"]], []]]) == [
+        {"null": [{"region": "null"}, []]}
+    ]
+    assert parse_m_get_resp3_to_resp2_legacy({b"null": [{b"region": b"null"}, []]}) == [
+        {"null": [{"region": "null"}, None, None]}
+    ]
+    assert parse_m_range_resp3_to_resp2_legacy(
+        {b"null": [{b"region": b"null"}, [], [[1000, 1.5]]]}
+    ) == [{"null": [{"region": "null"}, [(1000, 1.5)]]}]
+
+
+@pytest.mark.fixed_client
 def test_mrange_unified_metadata_bytes_keys():
     # Server-free: without decode_responses the RESP3 metadata map has bytes
     # keys and values and must parse like the metadata built for RESP2.
@@ -1360,13 +1422,16 @@ def test_mrange_unified_metadata_bytes_keys():
 
 @pytest.mark.onlynoncluster
 @pytest.mark.redismod
-def test_mrange_groupby_unified_metadata_matches_on_both_protocols(request, stack_url):
+@pytest.mark.parametrize("decode_responses", [True, False])
+def test_mrange_groupby_unified_metadata_matches_on_both_protocols(
+    request, stack_url, decode_responses
+):
     results = {}
     for protocol in (2, 3):
         with _get_client(
             redis.Redis,
             request,
-            decode_responses=True,
+            decode_responses=decode_responses,
             from_url=stack_url,
             protocol=protocol,
             legacy_responses=False,
@@ -1388,12 +1453,26 @@ def test_mrange_groupby_unified_metadata_matches_on_both_protocols(request, stac
                     groupby="team",
                     reduce="max",
                 ),
+                r.ts().mrange(
+                    "-",
+                    "+",
+                    ["team=ny"],
+                    with_labels=True,
+                    groupby="team",
+                    reduce="sum",
+                ),
             ]
 
     assert results[2] == results[3]
-    mrange, mrevrange = results[2]
-    assert mrange["team=ny"][1] == {"reducers": ["sum"]}
-    assert mrevrange["team=ny"][1] == {"reducers": ["max"]}
+    key = "team=ny" if decode_responses else b"team=ny"
+    labels = {"team": "ny"} if decode_responses else {b"team": b"ny"}
+    mrange, mrevrange, mrange_with_labels = results[2]
+    assert mrange[key][1] == {"reducers": ["sum"]}
+    assert mrevrange[key][1] == {"reducers": ["max"]}
+    # RESP2 reports the reducer and the sources as __reducer__ and
+    # __source__ labels; they must not leak into the unified labels.
+    assert mrange_with_labels[key][0] == labels
+    assert mrange_with_labels[key][1] == {"reducers": ["sum"]}
 
 
 @pytest.mark.redismod
@@ -1471,6 +1550,26 @@ def test_query_index(client):
     assert 2 == len(client.ts().queryindex(["Test=This"]))
     assert 1 == len(client.ts().queryindex(["Taste=That"]))
     assert_resp_response(client, client.ts().queryindex(["Taste=That"]), [2], ["2"])
+
+
+@pytest.mark.redismod
+@pytest.mark.onlynoncluster
+def test_null_key_and_label_on_server(client):
+    # Live: a series key and a label value literally named "null" stay
+    # "null" when read back with TS.INFO, TS.MGET and TS.QUERYINDEX
+    # (the JSON null mapping applies to values, not names).
+    client.ts().create("null", labels={"region": "null", "env": "prod"})
+    client.ts().add("null", 1, 1.0)
+    info = client.ts().info("null")
+    assert info["labels"] == {"region": "null", "env": "prod"}
+    assert client.ts().queryindex(["region=null"]) == ["null"]
+    res = client.ts().mget(["region=null"], with_labels=True)
+    assert_resp_response(
+        client,
+        res,
+        [{"null": [{"region": "null", "env": "prod"}, 1, 1.0]}],
+        {"null": [{"region": "null", "env": "prod"}, [1, 1.0]]},
+    )
 
 
 @pytest.mark.redismod
