@@ -35,7 +35,7 @@ list of names from :mod:`redis.exceptions` (for example
 
 
 If no ``retry`` is provided, a default one is created with  :class:`~.ExponentialWithJitterBackoff` as backoff strategy
-and 3 retries.
+and 10 retries.
 
 
 Opt-in retryability checker
