@@ -8,6 +8,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from redis.asyncio.cluster import NodesManager as AsyncNodesManager
+from redis.cluster import NodesManager
+from redis.exceptions import AskError, MovedError
+from tests.test_asyncio.test_scenario import async_scenario_monitor
+from tests.test_scenario import scenario_monitor
+from tests.test_scenario.maint_notifications_helpers import KeyGenerationHelpers
 from tests.test_scenario.maint_operations_helpers import (
     RECONNECT_QUIET_SECONDS,
     WORKERS,
@@ -32,6 +38,7 @@ from tests.test_scenario.scenario_workloads import (
     CommandError,
     QueueStats,
     WorkloadStats,
+    keys_on_every_primary,
     validate_queue,
 )
 
@@ -262,6 +269,79 @@ class TestMonitor:
             True,
         ]
         assert all(e.at <= _now() for e in monitor.events("connect_failure"))
+
+    def test_a_moved_is_recorded_by_the_node_that_sent_it(self, monkeypatch):
+        patched = []
+        monkeypatch.setattr(
+            NodesManager, "move_slot", lambda self, e: patched.append(e)
+        )
+        scenario_monitor.instrument(monkeypatch)
+        nodes_manager = SimpleNamespace(slots_cache={5: [SimpleNamespace(name="n1:1")]})
+        moved, ask = MovedError("5 n2:1"), AskError("5 n3:1")
+        monitor = _monitor()
+        with bound_to(monitor):
+            NodesManager.move_slot(nodes_manager, moved)
+            NodesManager.move_slot(nodes_manager, ask)
+
+        assert monitor.by_address("moved", 0.0, _now()) == {"n1:1": 1}
+        assert patched == [moved, ask]
+
+    async def test_an_async_moved_is_recorded_by_the_node_that_sent_it(
+        self, monkeypatch
+    ):
+        patched = []
+
+        async def move_slot(self, e):
+            patched.append(e)
+
+        monkeypatch.setattr(AsyncNodesManager, "move_slot", move_slot)
+        async_scenario_monitor.instrument(monkeypatch)
+        nodes_manager = SimpleNamespace(slots_cache={5: [SimpleNamespace(name="n1:1")]})
+        moved, ask = MovedError("5 n2:1"), AskError("5 n3:1")
+        monitor = _monitor()
+        with bound_to(monitor):
+            await AsyncNodesManager.move_slot(nodes_manager, moved)
+            await AsyncNodesManager.move_slot(nodes_manager, ask)
+
+        assert monitor.by_address("moved", 0.0, _now()) == {"n1:1": 1}
+        assert patched == [moved, ask]
+
+
+class TestKeysOnEveryPrimary:
+    @staticmethod
+    def _client(ranges: dict[str, range]):
+        slots_cache = {
+            slot: [SimpleNamespace(name=name)]
+            for name, slots in ranges.items()
+            for slot in slots
+        }
+        return SimpleNamespace(nodes_manager=SimpleNamespace(slots_cache=slots_cache))
+
+    def test_one_worker_gets_the_middle_slot_of_each_primary(self):
+        client = self._client({"n1:1": range(0, 100), "n2:1": range(100, 300)})
+
+        keys = keys_on_every_primary(client, prefix="k")
+
+        assert [KeyGenerationHelpers.redis_slot(k) for k in keys] == [50, 200]
+
+    def test_every_worker_gets_a_slot_of_its_own_on_each_primary(self):
+        ranges = {"n1:1": range(0, 100), "n2:1": range(100, 300)}
+        client = self._client(ranges)
+
+        slots = [
+            [
+                KeyGenerationHelpers.redis_slot(key)
+                for key in keys_on_every_primary(
+                    client, prefix=f"k{index}", index=index, workers=WORKERS
+                )
+            ]
+            for index in range(WORKERS)
+        ]
+
+        for position, (_, owned) in enumerate(sorted(ranges.items())):
+            on_primary = [worker_slots[position] for worker_slots in slots]
+            assert len(set(on_primary)) == WORKERS
+            assert all(slot in owned for slot in on_primary)
 
 
 class TestNotificationsDisabled:
