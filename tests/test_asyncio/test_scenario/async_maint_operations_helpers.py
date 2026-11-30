@@ -221,7 +221,12 @@ class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
             client,
             ASYNC_WORKLOAD_CLASSES[workload](),
             [
-                keys_on_every_primary(client, prefix=f"maint_{workload}_{index}")
+                keys_on_every_primary(
+                    client,
+                    prefix=f"maint_{workload}_{index}",
+                    index=index,
+                    workers=WORKERS,
+                )
                 for index in range(WORKERS)
             ],
             monitor,

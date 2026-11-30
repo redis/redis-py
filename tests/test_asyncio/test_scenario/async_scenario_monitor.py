@@ -9,7 +9,7 @@ from typing import Callable
 from redis.asyncio import RedisCluster
 from redis.asyncio.cluster import NodesManager
 from redis.asyncio.connection import AbstractConnection, Connection
-from redis.exceptions import AuthenticationError
+from redis.exceptions import AuthenticationError, MovedError
 from tests.test_scenario.scenario_monitor import (
     AUTH_REJECTED_MESSAGE,
     MONITOR_INTERVAL_SECONDS,
@@ -54,6 +54,7 @@ def instrument(monkeypatch):
     original_connect = Connection._connect
     original_connect_check_health = AbstractConnection.connect_check_health
     original_initialize = NodesManager.initialize
+    original_move_slot = NodesManager.move_slot
     original_disconnect = AbstractConnection.disconnect
 
     async def _connect(self):
@@ -86,12 +87,21 @@ def instrument(monkeypatch):
             record("refresh_failure", error=e)
             raise
 
+    async def move_slot(self, e):
+        # The command went to the slot's owner in the slot map, so that node sent
+        # the MOVED. move_slot also patches the slot after an ASK.
+        if isinstance(e, MovedError):
+            owners = self.slots_cache.get(e.slot_id)
+            record("moved", owners[0].name if owners else None)
+        return await original_move_slot(self, e)
+
     monkeypatch.setattr(Connection, "_connect", _connect)
     monkeypatch.setattr(
         AbstractConnection, "connect_check_health", connect_check_health
     )
     monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
     monkeypatch.setattr(NodesManager, "initialize", initialize)
+    monkeypatch.setattr(NodesManager, "move_slot", move_slot)
 
 
 def inject_auth_outage(monkeypatch, outage: AuthOutage):

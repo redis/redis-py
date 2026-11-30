@@ -200,6 +200,7 @@ def log_summary(
             f"dials {monitor.by_address('dial', start, end)}, "
             f"dial failures {monitor.count('dial_failure', start=start, end=end)}, "
             f"connect failures {monitor.count('connect_failure', start=start, end=end)}, "
+            f"MOVED by node {monitor.by_address('moved', start, end)}, "
             f"refreshes {monitor.count('refresh', start=start, end=end)} "
             f"({monitor.count('refresh_failure', start=start, end=end)} failed), "
             f"topology changes {len(monitor.changes_between(start, end))}, "
@@ -808,7 +809,12 @@ class ClusterMaintScenarioBase(TestPushNotificationsBase):
             client,
             WORKLOAD_CLASSES[workload](),
             [
-                keys_on_every_primary(client, prefix=f"maint_{workload}_{index}")
+                keys_on_every_primary(
+                    client,
+                    prefix=f"maint_{workload}_{index}",
+                    index=index,
+                    workers=WORKERS,
+                )
                 for index in range(WORKERS)
             ],
             monitor,

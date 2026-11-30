@@ -35,7 +35,7 @@ from redis import RedisCluster
 from redis.asyncio import RedisCluster as AsyncRedisCluster
 from redis.cluster import NodesManager
 from redis.connection import AbstractConnection, Connection, SSLConnection
-from redis.exceptions import AuthenticationError
+from redis.exceptions import AuthenticationError, MovedError
 
 if TYPE_CHECKING:
     from tests.test_scenario.scenario_workloads import CommandError
@@ -175,8 +175,9 @@ class ClientMonitor:
     Two sources feed it. The hooks installed by instrument() record every TCP dial
     (Connection._connect, with a failed TLS handshake counted as a failed dial),
     every failed connect including the handshake
-    (connect_check_health), every close of a connected socket (disconnect) and
-    every topology refresh (NodesManager.initialize) of the client. A sampler takes
+    (connect_check_health), every close of a connected socket (disconnect), every
+    MOVED reply, by the node that sent it (NodesManager.move_slot), and every
+    topology refresh (NodesManager.initialize) of the client. A sampler takes
     a ClientSnapshot of the client every MONITOR_INTERVAL_SECONDS and records when
     its primaries change.
 
@@ -358,6 +359,7 @@ def instrument(monkeypatch):
     original_connect = Connection._connect
     original_connect_check_health = AbstractConnection.connect_check_health
     original_initialize = NodesManager.initialize
+    original_move_slot = NodesManager.move_slot
     original_disconnect = AbstractConnection.disconnect
     original_wrap_socket_with_ssl = SSLConnection._wrap_socket_with_ssl
 
@@ -401,6 +403,14 @@ def instrument(monkeypatch):
             record("refresh_failure", error=e)
             raise
 
+    def move_slot(self, e):
+        # The command went to the slot's owner in the slot map, so that node sent
+        # the MOVED. move_slot also patches the slot after an ASK.
+        if isinstance(e, MovedError):
+            owners = self.slots_cache.get(e.slot_id)
+            record("moved", owners[0].name if owners else None)
+        return original_move_slot(self, e)
+
     monkeypatch.setattr(Connection, "_connect", _connect)
     monkeypatch.setattr(SSLConnection, "_wrap_socket_with_ssl", _wrap_socket_with_ssl)
     monkeypatch.setattr(
@@ -408,6 +418,7 @@ def instrument(monkeypatch):
     )
     monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
     monkeypatch.setattr(NodesManager, "initialize", initialize)
+    monkeypatch.setattr(NodesManager, "move_slot", move_slot)
 
 
 def process_sockets_to(port: int) -> int | None:
