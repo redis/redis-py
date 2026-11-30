@@ -1753,7 +1753,14 @@ class PubSub:
         if not self.subscribed:
             # Wait for subscription
             start_time = time.monotonic()
-            if self.subscribed_event.wait(timeout) is True:
+            worker = threading.current_thread()
+            if isinstance(worker, PubSubWorkerThread):
+                subscribed = worker._wait_for_subscription(
+                    self.subscribed_event, timeout
+                )
+            else:
+                subscribed = self.subscribed_event.wait(timeout)
+            if subscribed is True:
                 # The connection was subscribed during the timeout time frame.
                 # The timeout should be adjusted based on the time spent
                 # waiting for the subscription. timeout=None means "block
@@ -1938,6 +1945,23 @@ class PubSubWorkerThread(threading.Thread):
         # Set before start() so run() cannot undo an early stop() request.
         self._running.set()
 
+    def _wait_for_subscription(
+        self, subscribed_event: threading.Event, timeout: float | None
+    ) -> bool:
+        # Check the stop flag during an idle wait without setting the event,
+        # which would make the PubSub appear subscribed and allow a socket read.
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self._running.is_set():
+            remaining = (
+                None if deadline is None else max(0.0, deadline - time.monotonic())
+            )
+            wait_time = 0.1 if remaining is None else min(0.1, remaining)
+            if subscribed_event.wait(wait_time):
+                return self._running.is_set()
+            if wait_time == remaining:
+                break
+        return False
+
     def run(self) -> None:
         pubsub = self.pubsub
         sleep_time = self.sleep_time
@@ -1962,6 +1986,7 @@ class PubSubWorkerThread(threading.Thread):
 
         timeout bounds that wait. None waits until the worker exits.
         The wait is skipped when stop() runs on the worker thread.
+        An idle wait for a subscription checks the stop flag periodically.
         """
         # trip the flag so the run loop exits. the run loop will
         # close the pubsub connection, which disconnects the socket

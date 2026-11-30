@@ -2053,6 +2053,44 @@ class TestPubSubTimeouts:
 
 
 class TestPubSubWorkerThread:
+    @pytest.mark.onlynoncluster
+    @pytest.mark.parametrize(
+        "sharded_pubsub",
+        [False, pytest.param(True, marks=skip_if_server_version_lt("7.0.0"))],
+    )
+    def test_stop_after_last_unsubscribe(self, r, monkeypatch, sharded_pubsub):
+        with r.pubsub() as p:
+            subscribe = p.ssubscribe if sharded_pubsub else p.subscribe
+            unsubscribe = p.sunsubscribe if sharded_pubsub else p.unsubscribe
+            subscribe(foo=lambda message: None)
+            waiting_for_subscription = threading.Event()
+            wait = p.subscribed_event.wait
+
+            def signalling_wait(timeout=None):
+                waiting_for_subscription.set()
+                return wait(timeout)
+
+            monkeypatch.setattr(p.subscribed_event, "wait", signalling_wait)
+            thread = p.run_in_thread(
+                sleep_time=3.0, daemon=True, sharded_pubsub=sharded_pubsub
+            )
+            try:
+                unsubscribe()
+                # The worker has processed the last unsubscribe reply and is
+                # now waiting for a new subscription rather than reading Redis.
+                assert waiting_for_subscription.wait(timeout=3.0)
+                assert not p.subscribed
+                start = time.monotonic()
+                thread.stop()
+                elapsed = time.monotonic() - start
+                print(f"stop() after last unsubscribe took {elapsed:.3f}s")
+                assert elapsed < 1.0
+                assert not thread.is_alive()
+                assert not p.subscribed
+                assert p.connection is None
+            finally:
+                thread.stop()
+
     @pytest.mark.skipif(
         platform.python_implementation() == "PyPy", reason="Pypy threading issue"
     )
