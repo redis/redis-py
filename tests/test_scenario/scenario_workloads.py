@@ -1,4 +1,4 @@
-"""The workloads and the app of the cluster scenario tests.
+"""The workloads and the app of the cluster and standalone scenario tests.
 
 The app runs one workload on background workers that share one client instance.
 The workloads are independent of any scenario, so every scenario test can run
@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from threading import Thread
 from typing import Any, Callable
 
-from redis import RedisCluster
+from redis import Redis, RedisCluster
 from redis.asyncio import RedisCluster as AsyncRedisCluster
 from redis.exceptions import (
     AuthenticationError,
@@ -450,7 +450,7 @@ class ScenarioApp:
 
     def __init__(
         self,
-        client: RedisCluster,
+        client: Redis | RedisCluster,
         workload: Workload,
         keys: list[list[str]],
         monitor: ClientMonitor,
@@ -481,7 +481,7 @@ class ScenarioApp:
             thread.join()
         self._threads = []
 
-    def run(self, command: str, call: Callable[[RedisCluster], Any]):
+    def run(self, command: str, call: Callable[[Redis | RedisCluster], Any]):
         try:
             result = call(self.client)
             self.stats.ok()
@@ -490,7 +490,9 @@ class ScenarioApp:
             self.stats.failed(command, e)
             raise
 
-    def counted(self, command: str, counter: str, call: Callable[[RedisCluster], Any]):
+    def counted(
+        self, command: str, counter: str, call: Callable[[Redis | RedisCluster], Any]
+    ):
         """Run an increment of counter and record whether it was acknowledged."""
         stats = self.stats
         try:
