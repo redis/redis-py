@@ -37,9 +37,19 @@ BLOCKING_PRODUCER_PAUSE_SECONDS = 0.2
 
 
 def keys_on_every_primary(
-    client: RedisCluster | AsyncRedisCluster, prefix: str
+    client: RedisCluster | AsyncRedisCluster,
+    prefix: str,
+    index: int = 0,
+    workers: int = 1,
 ) -> list[str]:
-    """One key in the middle of the slots of each primary.
+    """One key on each primary, for worker index of workers.
+
+    Each worker gets a slot of its own on every primary, spread evenly over the
+    primary's slots, so a client with several workers sends every primary the
+    commands of several slots. A redirect then moves one worker's slot, not all
+    the client's traffic to the primary, and a node that redirects every slot
+    sends the client one MOVED per worker. With one worker the key is in the
+    middle of the primary's slots.
 
     The slots come from the client's own slot map, not from an even split of the
     slot space, so every primary gets load whatever slot boundaries the database
@@ -50,7 +60,9 @@ def keys_on_every_primary(
         if nodes:
             slots_by_owner[nodes[0].name].append(slot)
     return [
-        KeyGenerationHelpers.generate_key(sorted(slots)[len(slots) // 2], prefix)
+        KeyGenerationHelpers.generate_key(
+            sorted(slots)[(2 * index + 1) * len(slots) // (2 * workers)], prefix
+        )
         for _, slots in sorted(slots_by_owner.items())
     ]
 
