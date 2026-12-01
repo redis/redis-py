@@ -30,8 +30,9 @@ for each client, and report the failures of all the clients together:
   (RedisClusterUnreachableError), handshake failures (AuthenticationError), a close
   timeout of a replaced socket, and any non-Redis error fail the test anywhere. A
   connection or timeout error is allowed only while an operation is in progress,
-  and only in a small share of the commands. Counters show whether a write ran
-  twice.
+  and only in a small share of the commands. Counters and queues show whether a
+  write was lost or ran twice. A write the client sent again after a dropped
+  connection may run once more for each drop, which is allowed for.
 - Recovery. The client routes to the new topology within a bounded time, and the
   throughput comes back.
 - A good final state. A cluster client maps every slot. The client holds

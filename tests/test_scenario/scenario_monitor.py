@@ -328,6 +328,29 @@ unattributed_events: dict[str, int] = defaultdict(int)
 # refresh makes are told apart from the ones commands make. A task the refresh
 # creates inherits it.
 in_refresh: ContextVar[bool] = ContextVar("in_refresh", default=False)
+# The connections the current thread or task dropped outside a topology refresh,
+# while counting_drops counts them. None outside counting_drops.
+dropped_meanwhile: ContextVar[list[int] | None] = ContextVar(
+    "dropped_meanwhile", default=None
+)
+
+
+@contextmanager
+def counting_drops() -> Iterator[list[int]]:
+    """Count the connections the current thread or task drops meanwhile, outside a
+    topology refresh. The count is in the first item of the list it yields.
+
+    A command whose connection dropped may have been sent again by the client.
+    The server may have applied the first attempt before the reply was lost.
+    So a write may have been applied once for every drop, plus once for the
+    attempt that succeeded.
+    """
+    drops = [0]
+    token = dropped_meanwhile.set(drops)
+    try:
+        yield drops
+    finally:
+        dropped_meanwhile.reset(token)
 
 
 @contextmanager
@@ -342,11 +365,16 @@ def bound_to(monitor: ClientMonitor) -> Iterator[None]:
 
 def record(kind: str, address: str | None = None, error=None):
     """Record a hook event into the monitor of the current thread or task."""
+    refreshing_now = in_refresh.get()
+    if kind == "drop" and not refreshing_now:
+        drops = dropped_meanwhile.get()
+        if drops is not None:
+            drops[0] += 1
     monitor = current_monitor.get()
     if monitor is None:
         unattributed_events[kind] += 1
         return
-    monitor.record(kind, address, error, in_refresh.get())
+    monitor.record(kind, address, error, refreshing_now)
 
 
 @contextmanager
