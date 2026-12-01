@@ -19,6 +19,7 @@ from typing import Any, Callable, Literal
 import pytest
 
 from redis import Redis, RedisCluster
+from redis._parsers.base import DEMOTED_MASTER_UNBLOCKED_ERROR
 from redis.asyncio import RedisCluster as AsyncRedisCluster
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS
 from redis.exceptions import AuthenticationError
@@ -90,6 +91,8 @@ RECOVERY_TIMEOUT = 60
 # workers' reconnects to count as done; see reconnects_settled.
 RECONNECT_QUIET_SECONDS = 10
 WORKERS = 10
+# The odd workers of the blocking workload, which block on BLPOP.
+BLOCKING_CONSUMERS = WORKERS // 2
 # Starting thresholds, to be tightened from the numbers every run logs.
 MAX_TRANSITION_ERROR_RATIO = 0.005
 # A node that keeps its shards needs no new connection; this covers a worker that
@@ -309,6 +312,29 @@ def validate_errors(
             f"{in_window} errors in {commands} commands during an operation, more "
             f"than {MAX_TRANSITION_ERROR_RATIO:.1%}"
         )
+
+
+def validate_expected_errors(
+    stats: WorkloadStats,
+    timeline: Timeline,
+    expected: Callable[[CommandError], bool],
+    limit: int,
+):
+    """Check the app errors a scenario causes on purpose, which validate_errors
+    leaves out.
+
+    Each must happen during an operation, and there may be at most limit of them.
+    """
+    errors = [e for e in stats.errors if expected(e)]
+    outside = [e for e in errors if not timeline.in_transition(e.at)]
+    assert not outside, (
+        f"{len(outside)} expected error(s) outside the operations: "
+        + "; ".join(f"{e.command} {e.error_type}: {e.message}" for e in outside[:5])
+    )
+    assert len(errors) <= limit, (
+        f"{len(errors)} expected errors, more than {limit}: "
+        + "; ".join(f"{e.command} {e.error_type}: {e.message}" for e in errors[:5])
+    )
 
 
 def phases_at(timeline: Timeline, at: float) -> list[str]:
@@ -727,12 +753,18 @@ class Expectation:
     on the monitor and the timeline after the scenario.
     expected_dials marks the new connections the operation causes on purpose.
     validate checks them itself, and validate_connections does not count them.
+    expected_errors marks the app errors the operation causes on purpose.
+    validate_errors does not count them.
+    validate_expected_errors checks them instead: each must happen during an
+    operation, and there may be at most max_expected_errors of them.
     """
 
     reached: Callable[[Any], bool]
     status: Callable[[Any], str]
     validate: Callable[[ClientMonitor, Timeline], None]
     expected_dials: Callable[[_Event], bool] | None = None
+    expected_errors: Callable[[CommandError], bool] | None = None
+    max_expected_errors: int = 0
 
 
 def node_removed_expectation(before: set[str]) -> Expectation:
@@ -869,8 +901,15 @@ def _connected_peers(client: Redis) -> frozenset[str]:
     return frozenset(_snapshot(client).peers)
 
 
+def _is_unblocked_by_failover(error: CommandError) -> bool:
+    """Whether error is the UNBLOCKED reply of a master that was made a replica."""
+    return error.error_type == "ResponseError" and error.message.startswith(
+        DEMOTED_MASTER_UNBLOCKED_ERROR
+    )
+
+
 def connections_kept_expectation(
-    peers: frozenset[str], timeline: Timeline
+    peers: frozenset[str], timeline: Timeline, shards: int
 ) -> Expectation:
     """The operation moves data behind the standalone endpoint, and the client
     keeps its connections.
@@ -879,6 +918,15 @@ def connections_kept_expectation(
     The client must stay connected to them.
     timeline is not used. The parameter is there so that both standalone
     expectations take the same arguments.
+    shards is the number of shards behind the endpoint.
+
+    A moved shard's old master is made a replica.
+    It answers UNBLOCKED to every command blocked on it, such as a BLPOP.
+    The proxy keeps the client's connection.
+    The standalone client raises the reply as a ResponseError.
+    These errors are expected.
+    Each consumer of the blocking workload is blocked on one queue at a time.
+    So it gets at most one UNBLOCKED for each shard.
     """
 
     def reached(client) -> bool:
@@ -902,11 +950,17 @@ def connections_kept_expectation(
             f"The client ends connected to {sorted(final)}, expected {sorted(peers)}"
         )
 
-    return Expectation(reached, status, validate)
+    return Expectation(
+        reached,
+        status,
+        validate,
+        expected_errors=_is_unblocked_by_failover,
+        max_expected_errors=BLOCKING_CONSUMERS * shards,
+    )
 
 
 def connections_moved_expectation(
-    peers: frozenset[str], timeline: Timeline
+    peers: frozenset[str], timeline: Timeline, shards: int
 ) -> Expectation:
     """The operation moves the standalone endpoint to another node, and the client
     loses its connections.
@@ -916,6 +970,8 @@ def connections_moved_expectation(
     new node.
     The reconnects are expected dials: validate_connections does not count them,
     and validate checks that the client replaces each lost connection at most once.
+    shards is not used. The parameter is there so that both standalone
+    expectations take the same arguments.
     """
 
     def reached(client) -> bool:
@@ -973,7 +1029,7 @@ CLUSTER_EFFECT_EXPECTATIONS: dict[
 CLUSTER_EFFECTS = [*CLUSTER_EFFECT_EXPECTATIONS, SlotMigrateEffects.SLOT_SHUFFLE]
 STANDALONE_EFFECT_EXPECTATIONS: dict[
     TopologyChangeStandaloneEffects,
-    Callable[[frozenset[str], Timeline], Expectation],
+    Callable[[frozenset[str], Timeline, int], Expectation],
 ] = {
     TopologyChangeStandaloneEffects.DATA_MOVEMENT_NO_CONN_DROP: (
         connections_kept_expectation
@@ -1405,9 +1461,20 @@ class MaintScenarioBase(TestPushNotificationsBase):
         logging.info(f"Operating for {OPERATE_SECONDS}s")
         time.sleep(OPERATE_SECONDS)
 
+        def validate_run(run: WorkloadRun):
+            expectation.validate(run.monitor, timeline)
+            if expectation.expected_errors is not None:
+                validate_expected_errors(
+                    run.app.stats,
+                    timeline,
+                    expectation.expected_errors,
+                    expectation.max_expected_errors,
+                )
+
         self._finish(
-            validate_run=lambda run: expectation.validate(run.monitor, timeline),
-            expected_dials=expectation.expected_dials,
+            expectation.expected_errors,
+            validate_run,
+            expectation.expected_dials,
         )
 
     def _run_effect(
@@ -1517,5 +1584,7 @@ class StandaloneMaintScenarioBase(MaintScenarioBase):
         self, effect: TopologyChangeStandaloneEffects, before: set[str]
     ) -> Expectation:
         return STANDALONE_EFFECT_EXPECTATIONS[effect](
-            self._common_peers(), self._timeline
+            self._common_peers(),
+            self._timeline,
+            self._db_config.get("shards_count", 1),
         )

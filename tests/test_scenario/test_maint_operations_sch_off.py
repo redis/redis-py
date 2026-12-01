@@ -66,6 +66,9 @@ Each scenario adds its own checks on top. The scenarios:
   - slot-shuffle: slots move between the nodes, and the nodes stay the same. Each
     client must route by the new slot map.
   - data_movement_no_conn_drop: the standalone client keeps its connections.
+    A moved shard's old master is made a replica, and answers UNBLOCKED to the
+    commands blocked on it. The standalone client raises that reply, so a few
+    BLPOP errors during the operation are expected.
   - data_movement_conn_drop and conn_drop: the endpoint moves to another node, and
     the standalone client loses its connections. The client replaces each lost
     connection at most once, and ends connected only to the new node.
