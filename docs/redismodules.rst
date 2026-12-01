@@ -9,10 +9,11 @@ separate modules. To start a local Redis 8 server with Docker:
 
     docker run --rm -p 127.0.0.1:6379:6379 redis:8
 
-For older Redis versions, use a server with the corresponding modules enabled,
-such as Redis Stack. See the `Redis module lifecycle documentation
-<https://redis.io/docs/latest/operate/oss_and_stack/stack-with-enterprise/modules-lifecycle/>`_
-for version details.
+For Redis versions below 8.0, start a Redis Stack server instead:
+
+.. code-block:: console
+
+    docker run -p 6379:6379 -it redis/redis-stack:latest
 
 
 RedisBloom Commands
