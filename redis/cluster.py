@@ -3773,6 +3773,13 @@ class NodesManager:
         :new_node_names: are the names of the new topology taken when it was
         published, under the lock: the published cache itself can be halfway
         through a move_node_to_end_of_cached_nodes on another thread.
+
+        The pool is also retired.
+        A command that took the node before the refresh can still check out a
+        new connection after this release, and no later refresh releases the
+        pool again.
+        A retired pool closes every connection released to it, so such a
+        connection does not stay open until the pool is garbage collected.
         """
         for name, node in old_nodes_cache.items():
             if name not in new_node_names and node.redis_connection is not None:
@@ -3780,7 +3787,9 @@ class NodesManager:
                     logger.debug(
                         f"Topology refresh: releasing connections of removed node {name}"
                     )
-                self._free_pool_connections(node.redis_connection.connection_pool)
+                pool = node.redis_connection.connection_pool
+                pool._retired = True
+                self._free_pool_connections(pool)
 
     def create_redis_node(
         self,
