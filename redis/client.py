@@ -1960,6 +1960,8 @@ class PubSubWorkerThread(threading.Thread):
                         )
                     if not self._running.is_set():
                         break
+                    if not pubsub.subscribed:
+                        continue
                 if not self.sharded_pubsub:
                     pubsub.get_message(
                         ignore_subscribe_messages=True, timeout=sleep_time

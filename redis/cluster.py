@@ -5608,7 +5608,7 @@ class ClusterPubSub(PubSub):
                     self._normalize_keys({s_channel: None})
                 )
                 if pubsub.subscribed and not self.subscribed:
-                    self.subscribed_event.set()
+                    self._set_subscribed(True)
                     self.health_check_response_counter = 0
 
     def sunsubscribe(self, *args):
@@ -5809,7 +5809,7 @@ class ClusterPubSub(PubSub):
             self._normalize_keys({channel: None})
         )
         if new_pubsub.subscribed and not self.subscribed:
-            self.subscribed_event.set()
+            self._set_subscribed(True)
             self.health_check_response_counter = 0
 
     def on_slots_changed(self):
