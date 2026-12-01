@@ -1,6 +1,8 @@
 import errno
 import io
 import socket
+import time
+from _thread import TIMEOUT_MAX
 from io import SEEK_END
 from typing import Optional, Union
 
@@ -23,6 +25,21 @@ NONBLOCKING_EXCEPTIONS = tuple(NONBLOCKING_EXCEPTION_ERROR_NUMBERS.keys())
 SERVER_CLOSED_CONNECTION_ERROR = "Connection closed by server."
 
 SYM_CRLF = b"\r\n"
+
+
+class _BlockingReadDeadline:
+    """Limit all socket reads for one blocking command to the same deadline."""
+
+    __slots__ = ("deadline",)
+
+    def __init__(self, timeout: float):
+        self.deadline = time.monotonic() + timeout
+
+    def remaining(self) -> float:
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Timeout reading from socket")
+        return min(remaining, TIMEOUT_MAX)
 
 
 class SocketBuffer:
@@ -79,6 +96,7 @@ class SocketBuffer:
         socket_read_size = self.socket_read_size
         marker = 0
         custom_timeout = timeout is not SENTINEL
+        deadline = timeout if isinstance(timeout, _BlockingReadDeadline) else None
 
         buf = self._live_buffer()
 
@@ -91,10 +109,12 @@ class SocketBuffer:
         except ValueError:
             raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR) from None
 
-        if custom_timeout:
-            sock.settimeout(timeout)
         try:
+            if custom_timeout and deadline is None:
+                sock.settimeout(timeout)
             while True:
+                if deadline is not None:
+                    sock.settimeout(deadline.remaining())
                 data = sock.recv(socket_read_size)
                 # an empty string indicates the server shutdown the socket
                 if isinstance(data, bytes) and len(data) == 0:

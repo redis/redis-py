@@ -6,7 +6,7 @@ import math
 import re
 import time
 import warnings
-from functools import cached_property
+from functools import cached_property, partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -49,6 +49,7 @@ from redis.asyncio.connection import (
     ConnectionPool,
     SSLConnection,
     UnixDomainSocketConnection,
+    _read_blocking_response,
 )
 from redis.asyncio.lock import Lock
 from redis.asyncio.observability.recorder import (
@@ -71,6 +72,7 @@ from redis.commands import (
     list_or_args,
 )
 from redis.commands.helpers import parse_pubsub_subscriptions, pubsub_subscription_args
+from redis.commands.metadata import _blocking_command_timeout
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
 from redis.driver_info import DriverInfo, resolve_driver_info
 from redis.event import (
@@ -918,6 +920,9 @@ class Redis(
             key, fieldset_name, values = himport_set
             return await self._himport_execute_set(conn, key, fieldset_name, values)
         await conn.send_command(*args)
+        blocking_timeout = _blocking_command_timeout(args)
+        if blocking_timeout is not None:
+            options["_blocking_timeout"] = blocking_timeout
         return await self.parse_response(conn, command_name, **options)
 
     async def _himport_reconcile_discards(self, conn):
@@ -1037,14 +1042,20 @@ class Redis(
         self, connection: Connection, command_name: Union[str, bytes], **options
     ):
         """Parses a response from the Redis server"""
+        read_response = connection.read_response
+        blocking_timeout = options.pop("_blocking_timeout", None)
+        if blocking_timeout is not None:
+            read_response = partial(
+                _read_blocking_response, connection, blocking_timeout
+            )
         try:
             if NEVER_DECODE in options:
-                response = await connection.read_response(disable_decoding=True)
+                response = await read_response(disable_decoding=True)
                 options.pop(NEVER_DECODE)
                 if command_name == "INFO":
                     response = decode_info(response, self.get_encoder())
             else:
-                response = await connection.read_response()
+                response = await read_response()
         except ResponseError:
             if EMPTY_RESPONSE in options:
                 return options[EMPTY_RESPONSE]

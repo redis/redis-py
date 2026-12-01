@@ -22,6 +22,7 @@ from .socket import (
     NONBLOCKING_EXCEPTION_ERROR_NUMBERS,
     NONBLOCKING_EXCEPTIONS,
     SERVER_CLOSED_CONNECTION_ERROR,
+    _BlockingReadDeadline,
 )
 
 # Used to signal that hiredis-py does not have enough data to parse.
@@ -207,7 +208,11 @@ class _HiredisParser(BaseParser, PushNotificationsParser):
         custom_timeout = timeout is not SENTINEL
         try:
             if custom_timeout:
-                sock.settimeout(timeout)
+                sock.settimeout(
+                    timeout.remaining()
+                    if isinstance(timeout, _BlockingReadDeadline)
+                    else timeout
+                )
             bufflen = sock.recv_into(self._buffer)
             if bufflen == 0:
                 raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)

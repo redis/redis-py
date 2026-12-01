@@ -24,6 +24,7 @@ from redis._parsers.helpers import (
     get_response_callbacks,
     parse_info,
 )
+from redis.backoff import NoBackoff
 from redis.client import EMPTY_RESPONSE, NEVER_DECODE
 from redis.commands.core import (
     ArrayAggregateOperations,
@@ -36,6 +37,7 @@ from redis.commands.core import (
 from redis.commands.json.path import Path
 from redis.commands.search.field import TextField
 from redis.commands.search.query import Query
+from redis.asyncio.retry import Retry
 from redis.utils import safe_str
 
 import redis.asyncio as redis
@@ -61,6 +63,191 @@ else:
 REDIS_6_VERSION = "5.9.0"
 
 ClientT = redis.Redis | redis.RedisCluster
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("BLPOP", "{blocking}list", ".4"),
+        ("BRPOP", "{blocking}list", ".4"),
+        ("BRPOPLPUSH", "{blocking}list", "{blocking}out", ".4"),
+        pytest.param(
+            ("BLMOVE", "{blocking}list", "{blocking}out", "LEFT", "RIGHT", ".4"),
+            marks=skip_if_server_version_lt("6.2.0"),
+        ),
+        pytest.param(
+            ("BLMPOP", ".4", 1, "{blocking}list", "LEFT"),
+            marks=skip_if_server_version_lt("7.0.0"),
+        ),
+        ("BZPOPMIN", "{blocking}zset", ".4"),
+        ("BZPOPMAX", "{blocking}zset", ".4"),
+        pytest.param(
+            ("BZMPOP", ".4", 1, "{blocking}zset", "MIN"),
+            marks=skip_if_server_version_lt("7.0.0"),
+        ),
+        ("XREAD", b"bLoCk", b"400", "STREAMS", "{blocking}stream", "$"),
+        (
+            "XREADGROUP",
+            "GROUP",
+            "BLOCK",
+            "reader",
+            "BLOCK",
+            400,
+            "STREAMS",
+            "{blocking}stream",
+            ">",
+        ),
+    ],
+    ids=lambda command: command[0].lower(),
+)
+@pytest.mark.asyncio
+async def test_blocking_command_socket_timeout(create_redis, r, command):
+    client = await create_redis(socket_timeout=0.25)
+    if command[0] == "XREADGROUP":
+        await r.xgroup_create("{blocking}stream", "BLOCK", id="$", mkstream=True)
+
+    start = time.monotonic()
+    response = await client.execute_command(*command)
+    assert time.monotonic() - start >= 0.35
+    if command[0] in ("XREAD", "XREADGROUP"):
+        assert_resp_response(client, response, [], {}, {})
+    else:
+        assert response is None
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "socket_timeout, blocking_timeout",
+    [(0.25, 0), (0.25, 1.5), (None, 1.5)],
+    ids=["indefinite-block", "finite-block", "no-socket-timeout"],
+)
+@pytest.mark.parametrize("family", ["list", "zset", "stream"])
+async def test_blocking_command_returns_delayed_data(
+    create_redis, r, socket_timeout, blocking_timeout, family
+):
+    client = await create_redis(socket_timeout=socket_timeout)
+    await client.ping()
+
+    async def produce():
+        await asyncio.sleep(0.4)
+        if family == "list":
+            await r.rpush("blocking-data", "value")
+        elif family == "zset":
+            await r.zadd("blocking-data", {"value": 1})
+        else:
+            await r.xadd("blocking-data", {"field": "value"}, id="1-0")
+
+    producer = asyncio.create_task(produce())
+    start = time.monotonic()
+    try:
+        if family == "list":
+            result = await client.brpop("blocking-data", timeout=blocking_timeout)
+            assert_resp_response(
+                client,
+                result,
+                (b"blocking-data", b"value"),
+                [b"blocking-data", b"value"],
+                [b"blocking-data", b"value"],
+            )
+        elif family == "zset":
+            result = await client.bzpopmin("blocking-data", timeout=blocking_timeout)
+            assert_resp_response(
+                client,
+                result,
+                (b"blocking-data", b"value", 1.0),
+                [b"blocking-data", b"value", 1.0],
+                [b"blocking-data", b"value", 1.0],
+            )
+        else:
+            result = await client.xread(
+                {"blocking-data": "0-0"}, block=int(blocking_timeout * 1000)
+            )
+            entries = [(b"1-0", {b"field": b"value"})]
+            assert_resp_response(
+                client,
+                result,
+                [[b"blocking-data", entries]],
+                {b"blocking-data": [entries]},
+                {b"blocking-data": entries},
+            )
+        assert time.monotonic() - start > 0.25
+    finally:
+        await producer
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.parametrize("block_ms", [0, 400], ids=["indefinite", "finite"])
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("WAIT", 1024),
+        pytest.param(("WAITAOF", 0, 1024), marks=skip_if_server_version_lt("7.2.0")),
+    ],
+    ids=["wait", "waitaof"],
+)
+@pytest.mark.asyncio
+async def test_replication_command_socket_timeout(create_redis, r, command, block_ms):
+    client = await create_redis(socket_timeout=0.25, single_connection_client=True)
+    await client.set("blocking-write", "value")
+
+    async def unblock():
+        await asyncio.sleep(0.4)
+        assert await r.client_unblock(client_id)
+
+    client_id = await client.client_id()
+    unblock_task = asyncio.create_task(unblock()) if block_ms == 0 else None
+    start = time.monotonic()
+    try:
+        result = await client.execute_command(*command, block_ms)
+    finally:
+        if unblock_task is not None:
+            await unblock_task
+    assert time.monotonic() - start >= 0.35
+    if command[0] == "WAIT":
+        assert 0 <= result < 1024
+    else:
+        assert result[0] in (0, 1)
+        assert 0 <= result[1] < 1024
+
+
+@pytest.mark.onlynoncluster
+@skip_if_server_version_lt("6.2.0")
+@pytest.mark.parametrize(
+    "command",
+    [
+        ("BRPOP", "blocking-list", ".3"),
+        ("XREAD", "STREAMS", "BLOCK", "0-0"),
+        ("XREADGROUP", "GROUP", "BLOCK", "reader", "STREAMS", "stream", ">"),
+    ],
+    ids=["blocking", "stream-key", "group-name"],
+)
+@pytest.mark.asyncio
+async def test_command_read_deadline_disconnects(create_redis, r, command):
+    client = await create_redis(
+        socket_timeout=0.25,
+        retry=Retry(NoBackoff(), 0),
+        single_connection_client=True,
+    )
+    old_id = await client.client_id()
+    client.connection.set_tmp_settings(tmp_relaxed_timeout=0.45)
+    await r.client_pause(2000)
+    try:
+        start = time.monotonic()
+        with pytest.raises(exceptions.TimeoutError, match="Timeout reading from"):
+            await client.execute_command(*command)
+        elapsed = time.monotonic() - start
+        if command[0] == "BRPOP":
+            assert 0.70 <= elapsed < 1.75
+        else:
+            assert elapsed < 0.70
+    finally:
+        await r.client_unpause()
+
+    assert await client.client_id() != old_id
+    assert await client.echo("next reply") == b"next reply"
 
 
 @pytest.mark.fixed_client

@@ -3,7 +3,7 @@ import logging
 import re
 import threading
 import time
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, partial
 from itertools import chain
 from typing import (
     TYPE_CHECKING,
@@ -34,6 +34,7 @@ from redis._defaults import (
 from redis._parsers.encoders import Encoder
 from redis._parsers.helpers import bool_ok, decode_info, get_response_callbacks
 from redis._parsers.response_callbacks import _get_response_callback
+from redis._parsers.socket import _BlockingReadDeadline
 from redis.backoff import ExponentialWithJitterBackoff
 from redis.cache import CacheConfig, CacheInterface
 from redis.commands import (
@@ -44,7 +45,7 @@ from redis.commands import (
 )
 from redis.commands.core import Script
 from redis.commands.helpers import parse_pubsub_subscriptions, pubsub_subscription_args
-from redis.commands.metadata import MetadataResolver
+from redis.commands.metadata import MetadataResolver, _blocking_command_timeout
 from redis.connection import (
     AbstractConnection,
     Connection,
@@ -906,6 +907,9 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             key, fieldset_name, values = himport_set
             return self._himport_execute_set(conn, key, fieldset_name, values)
         conn.send_command(*args, **options)
+        blocking_timeout = _blocking_command_timeout(args)
+        if blocking_timeout is not None:
+            options["_blocking_timeout"] = blocking_timeout
         return self.parse_response(conn, command_name, **options)
 
     def _himport_reconcile_discards(self, conn):
@@ -1017,14 +1021,24 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
 
     def parse_response(self, connection, command_name, **options):
         """Parses a response from the Redis server"""
+        read_response = connection.read_response
+        blocking_timeout = options.pop("_blocking_timeout", None)
+        if blocking_timeout is not None:
+            socket_timeout = connection.socket_timeout
+            timeout = (
+                None
+                if blocking_timeout == 0 or socket_timeout is None
+                else _BlockingReadDeadline(blocking_timeout + socket_timeout)
+            )
+            read_response = partial(read_response, timeout=timeout)
         try:
             if NEVER_DECODE in options:
-                response = connection.read_response(disable_decoding=True)
+                response = read_response(disable_decoding=True)
                 options.pop(NEVER_DECODE)
                 if command_name == "INFO":
                     response = decode_info(response, self.get_encoder())
             else:
-                response = connection.read_response()
+                response = read_response()
         except ResponseError:
             if EMPTY_RESPONSE in options:
                 return options[EMPTY_RESPONSE]

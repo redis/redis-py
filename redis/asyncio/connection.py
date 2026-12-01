@@ -176,6 +176,25 @@ def add_debug_log_for_connection_failure(
         )
 
 
+async def _read_blocking_response(
+    connection: "AbstractConnection",
+    blocking_timeout: float,
+    *,
+    disable_decoding: bool = False,
+):
+    """Read a blocking command reply with a deadline that closes the socket."""
+    if blocking_timeout == 0 or connection.socket_timeout is None:
+        return await connection.read_response(disable_decoding, timeout=math.inf)
+
+    try:
+        async with async_timeout(blocking_timeout + connection.socket_timeout):
+            # Let read_response disconnect on cancellation. Its explicit
+            # finite timeout is for polling and would return None instead.
+            return await connection.read_response(disable_decoding, timeout=math.inf)
+    except asyncio.TimeoutError as e:
+        raise TimeoutError(f"Timeout reading from {connection._host_error()}") from e
+
+
 class ConnectCallbackProtocol(Protocol):
     def __call__(self, connection: "AbstractConnection"): ...
 

@@ -10,6 +10,16 @@ This is the client used to connect directly to a standard Redis node.
 .. autoclass:: redis.Redis
    :members:
 
+Blocking command timeouts
+=========================
+
+For directly executed blocking commands such as ``BRPOP``, ``XREAD BLOCK``, and
+``WAIT``, the reply can take up to the requested Redis block time plus the
+connection's ``socket_timeout`` at the start of the read. A block time of zero or a
+``socket_timeout`` of ``None`` removes the client-side read deadline. If the read
+deadline expires, redis-py closes the connection and raises
+``redis.exceptions.TimeoutError``. This applies to synchronous and asynchronous
+standalone and cluster clients.
 
 Sentinel Client
 ***************

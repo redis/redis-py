@@ -11,6 +11,7 @@ from abc import ABC, abstractmethod
 from collections import defaultdict
 from contextlib import asynccontextmanager, nullcontext
 from copy import copy
+from functools import partial
 from itertools import chain
 from types import MethodType
 from typing import (
@@ -65,6 +66,7 @@ from redis.asyncio.connection import (
     Connection,
     ConnectionPoolInterface,
     SSLConnection,
+    _read_blocking_response,
     parse_url,
 )
 from redis.asyncio.lock import Lock
@@ -126,6 +128,7 @@ from redis.commands.metadata import (
     CommandPolicies,
     RequestPolicy,
     ResponsePolicy,
+    _blocking_command_timeout,
 )
 from redis.commands.policies import AsyncPolicyResolver, AsyncStaticPolicyResolver
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
@@ -2794,14 +2797,20 @@ class ClusterNode:
     async def parse_response(
         self, connection: Connection, command: str, **kwargs: Any
     ) -> Any:
+        read_response = connection.read_response
+        blocking_timeout = kwargs.pop("_blocking_timeout", None)
+        if blocking_timeout is not None:
+            read_response = partial(
+                _read_blocking_response, connection, blocking_timeout
+            )
         try:
             if NEVER_DECODE in kwargs:
-                response = await connection.read_response(disable_decoding=True)
+                response = await read_response(disable_decoding=True)
                 kwargs.pop(NEVER_DECODE)
                 if command == "INFO":
                     response = decode_info(response, self.get_encoder())
             else:
-                response = await connection.read_response()
+                response = await read_response()
         except ResponseError:
             if EMPTY_RESPONSE in kwargs:
                 return kwargs[EMPTY_RESPONSE]
@@ -2863,6 +2872,9 @@ class ClusterNode:
 
             # Execute command
             await connection.send_packed_command(connection.pack_command(*args))
+            blocking_timeout = _blocking_command_timeout(args)
+            if blocking_timeout is not None:
+                kwargs["_blocking_timeout"] = blocking_timeout
 
             # Read response
             return await self.parse_response(connection, args[0], **kwargs)

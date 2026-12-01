@@ -33,11 +33,14 @@ against a live
 was checked against and the entries that diverge on purpose, before editing it by hand.
 """
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from types import MappingProxyType
+
+from redis.typing import EncodableT
 
 __all__ = [
     "AsyncBaseMetadataResolver",
@@ -202,6 +205,82 @@ class CommandMetadata:
     is_script_runner: bool = False
     is_dont_cache: bool = False
     has_complete_metadata: bool = False
+
+
+# Position in the full command arguments and units per second. Stream reads
+# carry an optional BLOCK argument among their options.
+_BLOCKING_COMMAND_TIMEOUTS = {
+    "BLPOP": (-1, 1),
+    "BRPOP": (-1, 1),
+    "BRPOPLPUSH": (-1, 1),
+    "BLMOVE": (-1, 1),
+    "BZPOPMIN": (-1, 1),
+    "BZPOPMAX": (-1, 1),
+    "BLMPOP": (1, 1),
+    "BZMPOP": (1, 1),
+    "XREAD": (None, 1000),
+    "XREADGROUP": (None, 1000),
+    "WAIT": (-1, 1000),
+    "WAITAOF": (-1, 1000),
+}
+
+
+def _upper_command_token(value: EncodableT) -> str:
+    if isinstance(value, str):
+        return value.upper()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value).decode("ascii", errors="replace").upper()
+    return ""
+
+
+def _blocking_command_timeout(args: tuple[EncodableT, ...]) -> float | None:
+    """Return a command's block time in seconds, or None for an ordinary read."""
+    command = _upper_command_token(args[0])
+    layout = _BLOCKING_COMMAND_TIMEOUTS.get(command)
+    if layout is None or len(args) < 2:
+        return None
+
+    position, units_per_second = layout
+    if position is None:
+        # GROUP takes two operands which may themselves be named BLOCK or
+        # STREAMS. After STREAMS, all arguments are keys or IDs.
+        index = 1
+        value = None
+        while index < len(args):
+            token = _upper_command_token(args[index])
+            if token == "STREAMS":
+                break
+            if token == "GROUP" and command == "XREADGROUP":
+                index += 3
+                continue
+            if token == "NOACK":
+                index += 1
+                continue
+            if index + 1 == len(args):
+                break
+            if token == "BLOCK":
+                value = args[index + 1]
+            index += 2
+        if value is None:
+            return None
+    else:
+        value = args[position]
+
+    if isinstance(value, memoryview):
+        value = bytes(value)
+    if units_per_second != 1 and isinstance(value, float):
+        # Millisecond arguments are integers on the wire.
+        return None
+    try:
+        seconds = (
+            float(value) if units_per_second == 1 else int(value) / units_per_second
+        )
+    except (TypeError, ValueError, OverflowError):
+        return None
+    # Leave validation and error replies to Redis.
+    if math.isfinite(seconds) and seconds >= 0:
+        return seconds
+    return None
 
 
 CommandMetadataRecordsCache = Mapping[str, Mapping[str, CommandMetadata]]
