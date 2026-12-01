@@ -9647,6 +9647,65 @@ class TestNodesManager:
         assert active_conn.reconnect is False
 
     @pytest.mark.fixed_client
+    async def test_set_nodes_retires_removed_node(self) -> None:
+        """
+        A command that took a node before the refresh removed it can still
+        connect again afterwards. The removed node is retired, so it closes that
+        connection on release instead of keeping it open until the node is
+        garbage collected. The node that stays is not retired.
+        """
+
+        class FakeConnection:
+            def __init__(self, **kwargs: Any) -> None:
+                self.is_connected = False
+
+            def should_reconnect(self) -> bool:
+                return False
+
+            def extract_connection_details(self) -> str:
+                return "fake connection details"
+
+            async def disconnect(self, nowait: bool = False) -> None:
+                self.is_connected = False
+
+        removed = ClusterNode(default_host, 7000, connection_class=FakeConnection)
+        kept = ClusterNode(default_host, 7001, connection_class=FakeConnection)
+        nodes_manager = NodesManager(
+            startup_nodes=[removed, kept],
+            require_full_coverage=False,
+            connection_kwargs={},
+        )
+        nodes_manager.nodes_cache = {removed.name: removed, kept.name: kept}
+
+        nodes_manager.set_nodes(
+            nodes_manager.nodes_cache, {kept.name: kept}, remove_old=True
+        )
+        await asyncio.gather(*nodes_manager._background_tasks)
+
+        assert removed._retired is True
+        assert kept._retired is False
+
+        # A connection opened on the removed node after the refresh, which the
+        # command connects
+        late_conn = removed.acquire_connection()
+        late_conn.is_connected = True
+        removed.release(late_conn)
+        await asyncio.gather(*removed._background_tasks)
+
+        assert late_conn.is_connected is False
+        assert late_conn in removed._free
+
+        kept_conn = kept.acquire_connection()
+        kept_conn.is_connected = True
+        kept.release(kept_conn)
+
+        assert kept._background_tasks == set()
+        assert kept_conn.is_connected is True
+        assert kept_conn in kept._free
+
+        await kept.disconnect()
+
+    @pytest.mark.fixed_client
     async def test_refresh_keeps_connections_of_nodes_that_switch_roles(
         self,
     ) -> None:

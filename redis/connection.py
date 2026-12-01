@@ -4029,6 +4029,10 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         self.cache = None
         self._cache_factory = cache_factory
         self.metadata_resolver = metadata_resolver
+        # Set by the cluster client when the pool's node leaves the topology.
+        # Nothing releases the pool again after that, so every connection
+        # released to it is closed.
+        self._retired = False
 
         try:
             supports_maint_notifications = issubclass(
@@ -4481,11 +4485,16 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                     return
 
                 if self.owns_connection(connection):
-                    if connection.should_reconnect():
+                    if self._retired or connection.should_reconnect():
                         if logger.isEnabledFor(logging.DEBUG):
+                            message = (
+                                "Disconnecting connection released to a retired pool"
+                                if self._retired
+                                else "Disconnecting released connection marked "
+                                "for reconnect"
+                            )
                             logger.debug(
-                                "Disconnecting released connection marked for "
-                                f"reconnect: {connection}, "
+                                f"{message}: {connection}, "
                                 f"{connection.extract_connection_details()}"
                             )
                         connection.disconnect()
@@ -5002,11 +5011,16 @@ class BlockingConnectionPool(ConnectionPool):
                         counter=-1,
                     )
                 return
-            if connection.should_reconnect():
+            if self._retired or connection.should_reconnect():
                 if logger.isEnabledFor(logging.DEBUG):
+                    message = (
+                        "Disconnecting connection released to a retired pool"
+                        if self._retired
+                        else "Disconnecting released connection marked for reconnect"
+                    )
                     logger.debug(
-                        "Disconnecting released connection marked for reconnect: "
-                        f"{connection}, {connection.extract_connection_details()}"
+                        f"{message}: {connection}, "
+                        f"{connection.extract_connection_details()}"
                     )
                 connection.disconnect()
             # Put the connection back into the pool.

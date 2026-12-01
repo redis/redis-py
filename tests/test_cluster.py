@@ -8061,6 +8061,12 @@ class TestNodesManager:
             assert "127.0.0.1:7003" not in nm.nodes_cache
             assert nm.nodes_cache["127.0.0.1:7000"].redis_connection is kept_client
             assert nm.nodes_cache["127.0.0.1:7004"].redis_connection is not None
+            # Only the removed node's pool is retired, so it closes the
+            # connections a command checks out from it after the refresh
+            assert removed_pool._retired is True
+            assert kept_client.connection_pool._retired is False
+            joined_client = nm.nodes_cache["127.0.0.1:7004"].redis_connection
+            assert joined_client.connection_pool._retired is False
         finally:
             patcher.stop()
 
@@ -8098,6 +8104,9 @@ class TestNodesManager:
 
             expected = {id(seed_pool)} if disconnect_startup_nodes_pools else set()
             assert self._freed_pools(update_mock, disconnect_mock) == expected
+            # The seed is queried again by every refresh, so freeing its pool
+            # must not retire it
+            assert seed_pool._retired is False
         finally:
             patcher.stop()
 
