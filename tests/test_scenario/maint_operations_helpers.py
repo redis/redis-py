@@ -443,6 +443,12 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     The limits also allow the connections to a primary that joined the topology for
     good, as an added node does. Each worker with a key on it needs one new
     connection, which replaces none.
+
+    A primary that left the topology and came back, as a node does on failback,
+    starts again with no connections.
+    The client then opens to it only as many as its workers use at the same time.
+    For the blocking workload that can be fewer than after the warm-up, so the
+    steady lower bound counts only the connections to the primaries that never left.
     """
     baseline_snapshots = [s for s in monitor.snapshots if s.at <= timeline.warmed_up]
     assert baseline_snapshots, "No snapshot of the client before the warm-up ended"
@@ -459,6 +465,18 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     removed = warm.primaries - steady[-1].primaries
     added = steady[-1].primaries - warm.primaries
     steady_baseline = baseline - sum(warm.sockets.get(n, 0) for n in removed)
+    # A node that left and came back holds only what the workers' concurrency
+    # needs, so its warm-up connections are not required back.
+    returned = (
+        warm.primaries
+        & steady[-1].primaries
+        & {
+            n
+            for c in monitor.changes_between(timeline.warmed_up, timeline.steady_done)
+            for n in c.removed
+        }
+    )
+    stayed_baseline = steady_baseline - sum(warm.sockets.get(n, 0) for n in returned)
     missing = missing_connections(warm, warm.primaries)
     steady_missing = missing_connections(warm, warm.primaries - removed)
     joining = WORKERS * len(added)
@@ -471,7 +489,8 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     peak = max(run, key=lambda s: s.open_sockets)
     logging.info(
         f"Held connections: {baseline} after the warm-up ({steady_baseline} without "
-        f"the removed nodes {sorted(removed)}), {missing} short of what the "
+        f"the removed nodes {sorted(removed)}, {stayed_baseline} also without the "
+        f"returned nodes {sorted(returned)}), {missing} short of what the "
         f"workers need, up to {joining} to the added nodes {sorted(added)}, peak "
         f"{peak.open_sockets}, steady "
         f"{min(s.open_sockets for s in steady)}-"
@@ -497,13 +516,14 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
 
     low = min(s.open_sockets for s in steady)
     high = max(s.open_sockets for s in steady)
-    assert steady_baseline - TOTAL_CONNECTION_SLACK <= low and (
+    assert stayed_baseline - TOTAL_CONNECTION_SLACK <= low and (
         high <= steady_baseline + steady_missing + joining + TOTAL_CONNECTION_SLACK
     ), (
-        f"The client held {low}-{high} connections in the steady window, not the "
-        f"{steady_baseline} it held after the warm-up to the nodes still in its "
-        f"topology, plus up to the {steady_missing} the workers still lacked to "
-        f"them, plus up to {joining} to the added nodes"
+        f"The client held {low}-{high} connections in the steady window, not at "
+        f"least the {stayed_baseline} it held after the warm-up to the nodes that "
+        f"never left its topology, and not at most the {steady_baseline} to the "
+        f"nodes still in it, plus up to the {steady_missing} the workers still "
+        f"lacked to them, plus up to {joining} to the added nodes"
     )
     assert high - low <= STEADY_CONNECTION_DRIFT, (
         f"The held connections still moved between {low} and {high} in the "
