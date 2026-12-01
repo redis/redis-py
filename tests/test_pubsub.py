@@ -2218,6 +2218,31 @@ class TestPubSubWorkerThread:
         thread.join(timeout=2.0)
         assert not thread.is_alive()
 
+    @pytest.mark.parametrize("sharded_pubsub", [False, True])
+    def test_stop_wakes_unsubscribed_worker(self, sharded_pubsub):
+        pubsub = redis.client.PubSub(connection_pool=mock.Mock())
+        waiting = threading.Event()
+        original_wait_for = pubsub._state_cond.wait_for
+
+        def tracked_wait_for(*args, **kwargs):
+            waiting.set()
+            return original_wait_for(*args, **kwargs)
+
+        thread = redis.client.PubSubWorkerThread(
+            pubsub, sleep_time=5.0, daemon=True, sharded_pubsub=sharded_pubsub
+        )
+        with mock.patch.object(
+            pubsub._state_cond, "wait_for", side_effect=tracked_wait_for
+        ):
+            thread.start()
+            assert waiting.wait(timeout=1.0)
+            started = time.monotonic()
+            thread.stop(timeout=0.5)
+            elapsed = time.monotonic() - started
+            assert not thread.is_alive()
+            assert elapsed < 0.5
+            assert not pubsub.subscribed
+
 
 class TestPubSubDeadlock:
     @pytest.mark.timeout(30, method="thread")

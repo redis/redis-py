@@ -1239,6 +1239,7 @@ class PubSub:
         self.ignore_subscribe_messages = ignore_subscribe_messages
         self.connection = None
         self.subscribed_event = threading.Event()
+        self._state_cond = threading.Condition()
         # we need to know the encoding options for this connection in order
         # to lookup channel and pattern names for callback handlers.
         self.encoder = encoder
@@ -1301,7 +1302,7 @@ class PubSub:
         self.pending_unsubscribe_shard_channels = set()
         self.patterns = {}
         self.pending_unsubscribe_patterns = set()
-        self.subscribed_event.clear()
+        self._set_subscribed(False)
 
     def close(self) -> None:
         self.reset()
@@ -1332,6 +1333,14 @@ class PubSub:
     def subscribed(self) -> bool:
         """Indicates if there are subscriptions to any channels or patterns"""
         return self.subscribed_event.is_set()
+
+    def _set_subscribed(self, value: bool) -> None:
+        with self._state_cond:
+            if value:
+                self.subscribed_event.set()
+            else:
+                self.subscribed_event.clear()
+            self._state_cond.notify_all()
 
     def execute_command(self, *args):
         """Execute a publish/subscribe command"""
@@ -1622,8 +1631,7 @@ class PubSub:
         new_patterns = self._normalize_keys(new_patterns)
         self.patterns.update(new_patterns)
         if not self.subscribed:
-            # Set the subscribed_event flag to True
-            self.subscribed_event.set()
+            self._set_subscribed(True)
             # Clear the health check counter
             self.health_check_response_counter = 0
         self.pending_unsubscribe_patterns.difference_update(new_patterns)
@@ -1663,8 +1671,7 @@ class PubSub:
         new_channels = self._normalize_keys(new_channels)
         self.channels.update(new_channels)
         if not self.subscribed:
-            # Set the subscribed_event flag to True
-            self.subscribed_event.set()
+            self._set_subscribed(True)
             # Clear the health check counter
             self.health_check_response_counter = 0
         self.pending_unsubscribe_channels.difference_update(new_channels)
@@ -1707,8 +1714,7 @@ class PubSub:
         new_s_channels = self._normalize_keys(new_s_channels)
         self.shard_channels.update(new_s_channels)
         if not self.subscribed:
-            # Set the subscribed_event flag to True
-            self.subscribed_event.set()
+            self._set_subscribed(True)
             # Clear the health check counter
             self.health_check_response_counter = 0
         self.pending_unsubscribe_shard_channels.difference_update(new_s_channels)
@@ -1864,7 +1870,7 @@ class PubSub:
             if not self.channels and not self.patterns and not self.shard_channels:
                 # There are no subscriptions anymore, set subscribed_event flag
                 # to false
-                self.subscribed_event.clear()
+                self._set_subscribed(False)
 
         if message_type in self.PUBLISH_MESSAGE_TYPES:
             # if there's a message handler, invoke it
@@ -1941,8 +1947,19 @@ class PubSubWorkerThread(threading.Thread):
     def run(self) -> None:
         pubsub = self.pubsub
         sleep_time = self.sleep_time
+        state_cond = getattr(pubsub, "_state_cond", None)
+        if not isinstance(state_cond, threading.Condition):
+            state_cond = None
         while self._running.is_set():
             try:
+                if state_cond is not None and not pubsub.subscribed:
+                    with state_cond:
+                        state_cond.wait_for(
+                            lambda: not self._running.is_set() or pubsub.subscribed,
+                            timeout=sleep_time,
+                        )
+                    if not self._running.is_set():
+                        break
                 if not self.sharded_pubsub:
                     pubsub.get_message(
                         ignore_subscribe_messages=True, timeout=sleep_time
@@ -1967,6 +1984,10 @@ class PubSubWorkerThread(threading.Thread):
         # close the pubsub connection, which disconnects the socket
         # and returns the connection to the pool.
         self._running.clear()
+        state_cond = getattr(self.pubsub, "_state_cond", None)
+        if isinstance(state_cond, threading.Condition):
+            with state_cond:
+                state_cond.notify_all()
         # wait for that close before returning, so a caller that
         # follows stop() with pubsub.close() does not disconnect the
         # socket while get_message is still reading it. the exception
