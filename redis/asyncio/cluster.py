@@ -4746,6 +4746,32 @@ class PipelineStrategy(AbstractStrategy):
 
         if any(errors):
             if allow_redirections:
+                # Patch the slot of every MOVED reply first, as a command sent on
+                # its own does. The resend then goes to the node that owns the
+                # slot now, and does not collect the same MOVED again. An ASK is
+                # not patched: it moves one key, not the slot. Each slot is
+                # patched once, however many commands it holds. Each moved slot
+                # counts once towards reinitialize_steps, as the MOVED of a
+                # command sent on its own does.
+                patched_slots = set()
+                for node, commands in nodes.values():
+                    for cmd in commands:
+                        error = cmd.result
+                        if (
+                            isinstance(error, MovedError)
+                            and error.slot_id not in patched_slots
+                        ):
+                            patched_slots.add(error.slot_id)
+                            _fill_missing_redirect_host(error, node.host)
+                            await client.nodes_manager.move_slot(error)
+                if patched_slots:
+                    client.reinitialize_counter += len(patched_slots)
+                    if _should_request_refresh(
+                        client.reinitialize_steps, client.reinitialize_counter
+                    ):
+                        # Asked for only: the resends below run it once due
+                        client._request_refresh()
+                        client.reinitialize_counter = 0
                 # A split MULTI_SHARD command resends only the slots that failed, and a
                 # command sent to several nodes asks only the nodes that have not
                 # answered

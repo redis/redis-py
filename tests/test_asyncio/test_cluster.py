@@ -2597,6 +2597,58 @@ class TestTopologyRefreshPacing:
         warn.assert_not_called()
 
     @pytest.mark.fixed_client
+    async def test_pipeline_moved_patches_the_slot_and_counts_on_the_client(
+        self,
+    ) -> None:
+        """
+        A MOVED in a pipeline patches the slot before the command is resent, so
+        the resend goes to the new owner.
+        Each moved slot counts once on the client's counter. Reaching the
+        threshold asks for a refresh and resets the counter.
+        """
+        r = await get_mocked_redis_client(
+            host=default_host, port=default_port, reinitialize_steps=5
+        )
+        owner = r.get_node_from_key("foo")
+        other = next(
+            key
+            for key in (f"key{i}" for i in range(1000))
+            if r.keyslot(key) != r.keyslot("foo")
+            and r.get_node_from_key(key).name == owner.name
+        )
+        slots = [r.keyslot("foo"), r.keyslot(other)]
+        new_owner = next(n for n in r.get_primaries() if n.name != owner.name)
+
+        async def execute_pipeline(node, commands):
+            for cmd in commands:
+                slot = r.keyslot(cmd.args[1])
+                cmd.result = MovedError(f"{slot} {new_owner.host}:{new_owner.port}")
+            return True
+
+        r.reinitialize_counter = 3
+        with (
+            mock.patch.object(
+                ClusterNode,
+                "execute_pipeline",
+                autospec=True,
+                side_effect=execute_pipeline,
+            ),
+            mock.patch.object(
+                r, "execute_command", mock.AsyncMock(return_value=b"value")
+            ) as resend,
+        ):
+            assert await r.pipeline().get("foo").get(other).execute() == [
+                b"value",
+                b"value",
+            ]
+
+        assert resend.await_count == 2
+        for slot in slots:
+            assert r.nodes_manager.slots_cache[slot][0].name == new_owner.name
+        assert r._initialize is True
+        assert r.reinitialize_counter == 0
+
+    @pytest.mark.fixed_client
     @pytest.mark.parametrize("due", [True, False])
     @pytest.mark.parametrize("redirect", [True, False])
     async def test_transaction_threshold_asks_for_a_refresh(
