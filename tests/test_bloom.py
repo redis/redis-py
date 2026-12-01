@@ -1,7 +1,9 @@
-from math import inf
+from math import inf, isnan
 from unittest.mock import Mock
 
 import pytest
+import redis
+import redis.asyncio
 import redis.commands.bf
 from redis.client import NEVER_DECODE
 from redis.exceptions import RedisError
@@ -506,6 +508,51 @@ def test_topk_incrby(client):
         )
 
 
+@pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "client_cls",
+    [
+        pytest.param(redis.Redis, id="sync"),
+        pytest.param(redis.asyncio.Redis, id="async"),
+    ],
+)
+def test_topk_callbacks_keep_null_item_name(client_cls):
+    # Server-free: an item literally named "null" stays "null" in the
+    # TOPK.LIST / TOPK.ADD / TOPK.INCRBY callbacks (items are names,
+    # not JSON values).
+    r = client_cls(protocol=2)
+    r.topk()  # registers the TopK callbacks
+    assert r.response_callbacks["TOPK.LIST"]([b"null", b"a"]) == ["null", "a"]
+    assert r.response_callbacks["TOPK.ADD"]([None, b"null"]) == [None, "null"]
+    assert r.response_callbacks["TOPK.INCRBY"]([b"null"]) == ["null"]
+    # Numeric coercion is kept.
+    assert r.response_callbacks["TOPK.LIST"]([b"null", b"2"]) == ["null", 2]
+
+
+@pytest.mark.redismod
+def test_topk_list_keeps_null_item_name(client):
+    # Live: an item literally named "null" stays "null" in TOPK.LIST
+    # (items are names, not JSON values).
+    assert client.topk().reserve("topk:null", 5, 20, 4, 0.9)
+    assert [None] * 7 == client.topk().add(
+        "topk:null", "null", "B", "null", "D", "null", "B", "null"
+    )
+    assert sorted(client.topk().list("topk:null")) == ["B", "D", "null"]
+
+
+@pytest.mark.redismod
+def test_topk_incrby_keeps_null_item_name(client):
+    # Live: an item literally named "null" stays "null" when TOPK.INCRBY
+    # evicts it (items are names, not JSON values).
+    assert client.topk().reserve("topk:null:incrby", 3, 10, 3, 1)
+    assert [None, None, None] == client.topk().incrby(
+        "topk:null:incrby", ["null", "baz", "42"], [3, 6, 2]
+    )
+    assert [None, "null"] == client.topk().incrby(
+        "topk:null:incrby", ["42", "xyzzy"], [8, 4]
+    )
+
+
 @pytest.mark.experimental
 @pytest.mark.redismod
 def test_tdigest_reset(client):
@@ -674,3 +721,63 @@ def test_tdigest_byrevrank(client):
 #
 #     for i in range(100):
 #         assert client.bf().exists("pipeline", i)
+
+
+@pytest.mark.fixed_client
+@pytest.mark.experimental
+@pytest.mark.redismod
+@pytest.mark.parametrize("protocol", [2, 3])
+def test_tdigest_unified_responses_are_floats(request, stack_url, protocol):
+    with _get_client(
+        redis.Redis,
+        request,
+        protocol=protocol,
+        legacy_responses=False,
+        decode_responses=True,
+        from_url=stack_url,
+    ) as client:
+        client.flushdb()
+        tdigest = client.tdigest()
+        assert tdigest.create("t-digest", 100)
+        assert tdigest.add("t-digest", [1, 2, 3, 4, 5])
+        assert tdigest.create("empty", 100)
+        # Redis replies with doubles, which RESP2 sends as bulk strings.
+        results = [
+            (tdigest.quantile("t-digest", 0.5, 0.9), [3.0, 5.0]),
+            (tdigest.cdf("t-digest", 1, 5), [0.1, 0.9]),
+            (tdigest.byrank("t-digest", 0, 2, 100), [1.0, 3.0, inf]),
+            (tdigest.byrevrank("t-digest", 0, 100), [5.0, -inf]),
+        ]
+        for result, expected in results:
+            assert result == expected
+            assert all(type(value) is float for value in result)
+        # An empty sketch answers nan, as a float as well
+        for result in (
+            tdigest.quantile("empty", 0.5),
+            tdigest.cdf("empty", 1),
+            tdigest.byrank("empty", 0),
+            tdigest.byrevrank("empty", 0),
+        ):
+            assert len(result) == 1
+            assert type(result[0]) is float and isnan(result[0])
+
+
+@pytest.mark.fixed_client
+@pytest.mark.redismod
+@pytest.mark.parametrize("protocol", [2, 3])
+def test_topk_info_unified_responses(request, stack_url, protocol):
+    with _get_client(
+        redis.Redis,
+        request,
+        protocol=protocol,
+        legacy_responses=False,
+        decode_responses=True,
+        from_url=stack_url,
+    ) as client:
+        client.flushdb()
+        assert client.topk().reserve("topk", 3, 50, 4, 0.9)
+        info = client.topk().info("topk")
+        assert (info["k"], info["width"], info["depth"]) == (3, 50, 4)
+        # The decay is a double, which RESP2 sends as a bulk string.
+        assert info["decay"] == 0.9
+        assert type(info["decay"]) is float

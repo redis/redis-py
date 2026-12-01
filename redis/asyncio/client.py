@@ -21,6 +21,7 @@ from typing import (
     MutableMapping,
     Optional,
     Protocol,
+    Self,
     Sequence,
     Set,
     Tuple,
@@ -1129,7 +1130,10 @@ class Monitor:
     """
 
     monitor_re = re.compile(r"\[(\d+) (.*?)\] (.*)")
-    command_re = re.compile(r'"(.*?)(?<!\\)"')
+    # Each argument is quoted with its backslashes and quotes escaped, so an
+    # argument ending in a backslash ends in an escaped backslash, not an
+    # escaped quote.
+    command_re = re.compile(r'"([^"\\]*+(?:\\.[^"\\]*+)*+)"')
 
     def __init__(self, connection_pool: ConnectionPool):
         self.connection_pool = connection_pool
@@ -1274,17 +1278,17 @@ class PubSub:
         self.pending_unsubscribe_shard_channels = set()
         self._lock = asyncio.Lock()
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, exc_type, exc_value, traceback):
+    async def __aexit__(self, exc_type, exc_value, traceback) -> None:
         await self.aclose()
 
-    def __del__(self):
+    def __del__(self) -> None:
         if self.connection:
             self.connection.deregister_connect_callback(self.on_connect)
 
-    async def aclose(self):
+    async def aclose(self) -> None:
         # In case a connection property does not yet exist
         # (due to a crash earlier in the Redis() constructor), return
         # immediately as there is nothing to clean-up.
@@ -1419,10 +1423,10 @@ class PubSub:
     async def _reconnect(
         self,
         conn,
-        error: Optional[BaseException] = None,
-        failure_count: Optional[int] = None,
-        start_time: Optional[float] = None,
-        command_name: Optional[str] = None,
+        error: BaseException | None = None,
+        failure_count: int | None = None,
+        start_time: float | None = None,
+        command_name: str | None = None,
     ):
         """
         The supported exceptions are already checked in the
@@ -1430,6 +1434,12 @@ class PubSub:
 
         In this error handler we are trying to reconnect to the server.
         """
+        if conn is not self.connection:
+            # aclose() detached conn and released it to the pool while this
+            # reader was blocked on it. Reconnecting it would consume replies
+            # that now belong to another caller, so fail the attempt with the
+            # error that woke the reader.
+            raise error or ConnectionError("PubSub connection was released")
         if (
             error
             and failure_count is not None
@@ -1466,6 +1476,13 @@ class PubSub:
         # Track actual retry attempts for error reporting
         actual_retry_attempts = 0
 
+        async def attempt():
+            # aclose() can detach and release conn between two attempts, even
+            # from inside the reconnect itself, so check it on every one
+            if conn is not self.connection:
+                raise ConnectionError("PubSub connection was released")
+            return await command(*args, **kwargs)
+
         def failure_callback(error, failure_count):
             if is_debug_log_enabled():
                 add_debug_log_for_operation_failure(conn, error, args)
@@ -1475,7 +1492,7 @@ class PubSub:
 
         try:
             response = await conn.retry.call_with_retry(
-                lambda: command(*args, **kwargs),
+                attempt,
                 failure_callback,
                 with_failure_count=True,
             )
@@ -1937,6 +1954,14 @@ CommandStackT = List[CommandT]
 # existing synchronous path and never touch the loop's default executor.
 _PIPELINE_PACK_OFFLOAD_MIN_COMMANDS = 1000
 
+# Reading a reply only suspends when the socket buffer is empty, so a large
+# pipeline whose replies are already buffered never yields while it reads them
+# or runs their callbacks (#3416). A pipeline of at least this many commands
+# yields to the event loop once per this many commands in those loops, but not
+# after the last one: ~1000 replies take a few ms to process, and a yield costs
+# a few microseconds. Smaller pipelines never yield.
+_PIPELINE_YIELD_MIN_COMMANDS = 1000
+
 
 async def _pack_pipeline_commands(
     connection: Connection, commands: Sequence[Iterable[EncodableT]]
@@ -1951,6 +1976,24 @@ async def _pack_pipeline_commands(
     if len(commands) < _PIPELINE_PACK_OFFLOAD_MIN_COMMANDS:
         return connection.pack_commands(commands)
     return await asyncio.to_thread(connection.pack_commands, commands)
+
+
+async def _yield_in_read_loop(connection: Connection) -> None:
+    """Yield to the event loop from a loop that reads a batch of replies.
+
+    The task can be cancelled at the yield: a task.cancel(), an expired
+    asyncio.timeout() or wait_for() around execute(), or Ctrl+C under
+    asyncio.run(). The rest of the batch's replies (for a transaction, the rest
+    of the QUEUED replies and the EXEC reply) are still on the socket, so the
+    connection is dropped rather than let them be read as the reply to a later
+    command, such as the UNWATCH that reset() sends while WATCHing, or by the
+    next caller that borrows it from the pool.
+    """
+    try:
+        await asyncio.sleep(0)
+    except asyncio.CancelledError:
+        await connection.disconnect(nowait=True)
+        raise
 
 
 class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
@@ -2018,8 +2061,9 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         self.scripts = set()
         try:
             # make sure to reset the connection state in the event that we were
-            # watching something
-            if self.watching and self.connection:
+            # watching something. A dropped connection has already lost its
+            # WATCHes, so skip the UNWATCH instead of reconnecting to send it.
+            if self.watching and self.connection and self.connection.is_connected:
                 try:
                     # call this manually since our unwatch or
                     # immediate_execute_command methods can call reset()
@@ -2206,6 +2250,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         )
         await connection.send_packed_command(all_cmds)
         errors = []
+        may_yield = len(commands) >= _PIPELINE_YIELD_MIN_COMMANDS
 
         # parse off the response for MULTI
         # NOTE: we need to handle ResponseErrors here and continue
@@ -2218,6 +2263,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
 
         # and all the other commands
         for i, command in enumerate(commands):
+            if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
+                await _yield_in_read_loop(connection)
             if EMPTY_RESPONSE in command[1]:
                 errors.append((i, command[1][EMPTY_RESPONSE]))
             else:
@@ -2258,7 +2305,9 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
 
         # We have to run response callbacks manually
         data = []
-        for r, cmd in zip(response, commands):
+        for i, (r, cmd) in enumerate(zip(response, commands)):
+            if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
+                await asyncio.sleep(0)
             if not isinstance(r, Exception):
                 args, options = cmd
                 command_name = args[0]
@@ -2306,8 +2355,11 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         )
 
         response = []
+        may_yield = len(commands) >= _PIPELINE_YIELD_MIN_COMMANDS
         try:
-            for args, options in commands:
+            for i, (args, options) in enumerate(commands):
+                if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
+                    await asyncio.sleep(0)
                 try:
                     response.append(
                         await self.parse_response(connection, args[0], **options)
@@ -2315,9 +2367,10 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 except ResponseError as e:
                     response.append(e)
         except BaseException:
-            # A response callback raised, so the replies of the rest of the batch
-            # are still on the socket. Drop the connection rather than hand them to
-            # the next caller that borrows it from the pool.
+            # A response callback raised, or the task was cancelled at the yield,
+            # so the replies of the rest of the batch are still on the socket.
+            # Drop the connection rather than hand them to the next caller that
+            # borrows it from the pool.
             await connection.disconnect(nowait=True)
             raise
 

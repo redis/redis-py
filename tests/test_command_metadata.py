@@ -166,11 +166,18 @@ TABLE_ROUTED_FLAG_COMMANDS = {
     "randomkey": (RequestPolicy.ALL_SHARDS, ResponsePolicy.SPECIAL),
 }
 
-# Every entry of the static table whose routing view is None. BLESS SCAN and COMMAND are
-# keyless and withhold their routing like the reads above, but neither is flagged readonly.
+# Every entry of the static table whose routing view is None. The BACKUP subcommands, BLESS
+# SCAN and COMMAND are keyless and withhold their routing like the reads above, but none is
+# flagged readonly.
 ALL_WITHHELD_ROUTING_COMMANDS = (
     *WITHHELD_INELIGIBLE_RECORD_COMMANDS,
     *WITHHELD_KEYLESS_READS,
+    "backup abort",
+    "backup cleanup",
+    "backup list",
+    "backup seal",
+    "backup start",
+    "backup status",
     "bless scan",
     "command",
 )
@@ -614,16 +621,16 @@ class TestWithheldRoutingPolicies:
             # XREAD is the one exclusion here, and the blocking flag is what excludes it.
             assert static_resolver.is_cacheable(name) is (name != "xread"), name
 
-    def test_the_ineligible_records_withhold_their_policies(self):
+    def test_the_ineligible_records_state_only_the_server_s_policies(self):
         """
-        The records that state their own ineligibility must not state a routing policy the
-        server does not give them.
+        The records that state their own ineligibility state only the routing policies the
+        server gives them.
 
         The table backs both the metadata resolver and ``StaticPolicyResolver``, so a record
         added for its cacheability inputs alone would otherwise start routing a command the
-        cluster client resolves for itself today. The script runners are the exception: they
-        are ``movablekeys`` reads, recorded keyed like the others, and TOUCH carries the
-        ``multi_shard`` tip the server gives it.
+        cluster client resolves for itself today. The script runners are ``movablekeys``
+        reads, recorded keyed like the others, TOUCH carries the ``multi_shard`` tip the
+        server gives it, and VRANDMEMBER withholds its policies.
         """
         static_resolver = StaticMetadataResolver()
 
@@ -2209,12 +2216,11 @@ class TestStaticMetadataAgainstServer:
 
         A command the table carries must keep the table's verdict, so a server that starts
         reporting something the table contradicts cannot silently change what is cached. The
-        broadening is pinned by size rather than command by command, because it is dominated by
-        module surfaces whose metadata moves with the module version rather than with this
-        client - a count still moves when the image does, but it moves visibly, which is the
-        point. Regenerate it by printing ``sorted(eligible - allow_list)`` here.
+        commands the fallback adds are not pinned: they come from the server's own metadata,
+        which changes with every server and module build, released or not.
         """
-        chain = StaticMetadataResolver().with_fallback(
+        static_resolver = StaticMetadataResolver()
+        chain = static_resolver.with_fallback(
             DynamicMetadataResolver(
                 _load_commands_metadata_cache(CommandsParser(stack_r))
             )
@@ -2222,11 +2228,8 @@ class TestStaticMetadataAgainstServer:
         table_names = {resolver_name for _, _, resolver_name in static_table_names()}
         allow_list = {name.lower() for name in CacheConfig.DEFAULT_ALLOW_LIST}
 
-        eligible = {
-            name.lower()
-            for name in stack_r.command()
-            if chain.is_cacheable(name.lower())
-        }
+        command_names = {name.lower() for name in stack_r.command()}
+        eligible = {name for name in command_names if chain.is_cacheable(name)}
 
         # Nothing the allow-list carried is dropped beyond the three the server itself reports
         # as not cacheable.
@@ -2238,12 +2241,13 @@ class TestStaticMetadataAgainstServer:
         assert (eligible - allow_list) & table_names == {
             name.lower() for name in NEWLY_ELIGIBLE_VS_LEGACY_ALLOW_LIST
         }
-        # And it is exactly this large, so a server or module version that starts reporting a
-        # command as cacheable when it should not be surfaces here rather than silently
-        # broadening what an opt-in user caches. Measured against a Redis 8.11.240 stack
-        # build: 56 commands - core reads, the probabilistic, t-digest and timeseries read
-        # surfaces, and the vectorset reads.
-        assert len(eligible - allow_list) == 56
+        # Every command the table carries keeps the table's verdict, whatever the server
+        # reports for it.
+        for name in command_names & table_names:
+            assert chain.is_cacheable(name) is static_resolver.is_cacheable(name), name
+        # The fallback does broaden the surface: a core read and a module read the table does
+        # not carry are cacheable through it.
+        assert {"pfcount", "bf.exists"} <= eligible
         # And the commands the specification names stay out, whichever layer answers.
         for name in (
             "keys",

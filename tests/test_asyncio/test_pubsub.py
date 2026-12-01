@@ -40,7 +40,13 @@ from redis.exceptions import (
 )
 from redis.typing import EncodableT
 from redis.utils import str_if_bytes
-from tests.conftest import REDIS_INFO, get_protocol_version, skip_if_server_version_lt
+from tests.conftest import (
+    REDIS_INFO,
+    get_protocol_version,
+    is_redis_enterprise_cluster,
+    skip_if_redis_enterprise,
+    skip_if_server_version_lt,
+)
 
 from .compat import aclosing, create_task
 
@@ -67,7 +73,14 @@ def with_timeout(t):
     return wrapper
 
 
+# A Redis Enterprise cluster proxy can take up to about one second to confirm
+# the first SUBSCRIBE or PSUBSCRIBE on a connection.
+RE_CLUSTER_MIN_MESSAGE_WAIT = 2.0
+
+
 async def wait_for_message(pubsub, timeout=0.5, ignore_subscribe_messages=False):
+    if is_redis_enterprise_cluster():
+        timeout = max(timeout, RE_CLUSTER_MIN_MESSAGE_WAIT)
     now = asyncio.get_running_loop().time()
     timeout = now + timeout
     while now < timeout:
@@ -226,6 +239,7 @@ class TestPubSubSubscriberModeProtocol:
             await p.aclose()
             await self._close_client(r)
 
+    @skip_if_redis_enterprise()
     @skip_if_server_version_lt("7.0.0")
     async def test_subscriber_mode_rejects_regular_command_after_ssubscribe(
         self, request
@@ -881,6 +895,69 @@ class TestPubSubSubscribeUnsubscribe:
 @pytest.mark.fixed_client
 class TestPubSubResubscribeMocked:
     """Resubscribe handling checked against mocked connections; no server needed."""
+
+    async def test_close_during_read_does_not_reconnect_released_connection(self):
+        # A reader blocked in get_message() gets EOF when another task closes
+        # the PubSub. Its retry must not reconnect and read from the
+        # connection aclose() has already returned to the pool.
+        pool = MagicMock()
+        pool.release = AsyncMock()
+        conn = MagicMock()
+        conn.retry = Retry(NoBackoff(), 3)
+        conn.health_check_interval = 0
+        conn.is_connected = True
+        conn.connect = AsyncMock()
+        conn.disconnect = AsyncMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        p.connection = conn
+
+        async def closed_during_read(*args, **kwargs):
+            await p.aclose()
+            raise ConnectionError("Connection closed by server.")
+
+        conn.read_response = AsyncMock(side_effect=closed_during_read)
+
+        with pytest.raises(ConnectionError):
+            await p.parse_response(block=True)
+
+        pool.release.assert_awaited_once_with(conn)
+        assert conn.read_response.await_count == 1
+        conn.connect.assert_not_awaited()
+
+    async def test_close_during_reconnect_does_not_read_released_connection(self):
+        # aclose() runs while the retry's reconnect awaits connect(), so the
+        # ownership check at the start of the reconnect already passed. The
+        # next attempt must not read the connection aclose() released.
+        pool = MagicMock()
+        pool.release = AsyncMock()
+        conn = MagicMock()
+        conn.retry = Retry(NoBackoff(), 3)
+        conn.health_check_interval = 0
+        conn.is_connected = True
+        conn.disconnect = AsyncMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        p.connection = conn
+
+        async def close_on_reconnect(*args, **kwargs):
+            await p.aclose()
+
+        conn.connect = AsyncMock(side_effect=close_on_reconnect)
+        conn.read_response = AsyncMock(
+            side_effect=ConnectionError("Connection closed by server.")
+        )
+
+        with pytest.raises(ConnectionError):
+            await p.parse_response(block=True)
+
+        pool.release.assert_awaited_once_with(conn)
+        assert conn.read_response.await_count == 1
+        conn.connect.assert_awaited_once()
 
     async def test_cluster_pubsub_resubscribe_binary_shard_channel_with_handler(self):
         pool = MagicMock()
@@ -4191,18 +4268,29 @@ class TestClusterPubSubSlotMigration:
         pubsub.node_pubsub_mapping = {"127.0.0.1:7000": bad}
         self._prime_generator(pubsub)
 
-        # Anchor the deadline to ``start``: _wait_out_cool_off sleeps up to the
-        # absolute deadline, so a deadline taken before ``start`` shortens the
-        # measured wait by the setup's own cost and makes the lower bound below
-        # unreachable.
-        start = time.monotonic()
-        # A stall longer than the window between here and the generator's
-        # deadline check lets it poll the failing node; keep the window wide.
-        pubsub._poll_cool_off[bad] = start + 0.5
-        assert await pubsub._sharded_message_generator(timeout=30) == (None, None)
-        elapsed = time.monotonic() - start
+        # A fake clock keeps the window open until the wait itself: on the real
+        # one, a runner stall longer than the window lets the pass poll the
+        # failing node instead.
+        clock = [time.monotonic()]
+        pubsub._poll_cool_off[bad] = clock[0] + 0.5
+        sleeps = []
 
-        assert 0.5 - EVENT_LOOP_TIMER_SLACK <= elapsed < 5
+        async def sleep(delay):
+            sleeps.append(delay)
+            clock[0] += delay
+
+        with (
+            patch("redis.asyncio.cluster.time") as fake_time,
+            patch("redis.asyncio.cluster.asyncio.sleep", side_effect=sleep),
+        ):
+            fake_time.monotonic.side_effect = lambda: clock[0]
+            assert await pubsub._sharded_message_generator(timeout=30) == (
+                None,
+                None,
+            )
+
+        assert bad.get_message.call_count == 0
+        assert sleeps == [pytest.approx(0.5)]
 
     async def test_sharded_message_generator_cool_off_does_not_block_zero_timeout(
         self,
@@ -4232,6 +4320,115 @@ class TestClusterPubSubSlotMigration:
         await pubsub._sharded_message_generator(timeout=0.01)
 
         assert ps not in pubsub._poll_cool_off
+
+    async def test_sharded_message_generator_blocks_without_node_pubsubs(self):
+        """
+        A reconciliation pass whose every attach failed leaves no per-node
+        pubsub - the GC drops the ones that hold nothing. A pass over the empty
+        mapping has no await that suspends, so returning straight away let a
+        reader loop on ``get_sharded_message`` hold the event loop for good.
+        """
+        pubsub = self._make_cluster_pubsub()
+        pubsub.shard_channels = {b"foo": None}
+        pubsub.node_pubsub_mapping = {}
+        self._prime_generator(pubsub)
+        pubsub.cluster.initialize = AsyncMock()
+
+        start = time.monotonic()
+        assert await pubsub._sharded_message_generator(timeout=0.05) == (None, None)
+        elapsed = time.monotonic() - start
+
+        assert elapsed >= 0.05 - EVENT_LOOP_TIMER_SLACK
+
+    async def test_sharded_message_generator_blocks_when_no_node_is_connected(self):
+        """A pass whose every per-node pubsub has no connection reads nothing."""
+        pubsub = self._make_cluster_pubsub()
+        pubsub.shard_channels = {b"foo": None}
+        ps = self._make_node_pubsub()
+        ps.connection = None
+        pubsub.node_pubsub_mapping = {"127.0.0.1:7000": ps}
+        self._prime_generator(pubsub)
+        pubsub.cluster.initialize = AsyncMock()
+
+        start = time.monotonic()
+        assert await pubsub._sharded_message_generator(timeout=0.05) == (None, None)
+        elapsed = time.monotonic() - start
+
+        assert ps.get_message.await_count == 0
+        assert elapsed >= 0.05 - EVENT_LOOP_TIMER_SLACK
+
+    async def test_empty_pass_does_not_block_zero_timeout(self):
+        """A non-blocking poll must stay non-blocking with nothing to read."""
+        pubsub = self._make_cluster_pubsub()
+        pubsub.node_pubsub_mapping = {}
+        self._prime_generator(pubsub)
+
+        start = time.monotonic()
+        assert await pubsub._sharded_message_generator(timeout=0.0) == (None, None)
+
+        assert time.monotonic() - start < 1
+
+    async def test_reader_loop_without_node_pubsubs_does_not_starve_the_loop(self):
+        """
+        Regression: the scenario run hung for hours once a migration's attaches
+        all failed. The reader loop on ``get_sharded_message`` never suspended,
+        so the publisher, the progress logging and the test itself never ran
+        again.
+        """
+        pubsub = self._make_cluster_pubsub()
+        pubsub.shard_channels = {b"foo": None}
+        pubsub.node_pubsub_mapping = {}
+        self._prime_generator(pubsub)
+        pubsub.cluster.initialize = AsyncMock()
+        stop = asyncio.Event()
+
+        async def read_messages():
+            while not stop.is_set():
+                await pubsub.get_sharded_message(
+                    ignore_subscribe_messages=True, timeout=0.01
+                )
+
+        reader = asyncio.create_task(read_messages())
+        try:
+            # Only reachable if the reader yields the event loop.
+            await asyncio.wait_for(asyncio.sleep(0.05), timeout=5)
+        finally:
+            stop.set()
+            await asyncio.wait_for(reader, timeout=5)
+
+    async def test_empty_pass_schedules_one_throttled_topology_refresh(self):
+        """
+        The shard channels a failed reconciliation pass left attached nowhere
+        only retry on the next slots-cache change, and no failed poll asks for
+        one when there is nothing to poll. The read path has to ask - throttled,
+        because every pass finds the mapping empty until the repair lands.
+        """
+        pubsub = self._make_cluster_pubsub()
+        pubsub.shard_channels = {b"foo": None}
+        pubsub.node_pubsub_mapping = {}
+        self._prime_generator(pubsub)
+        pubsub.cluster.initialize = AsyncMock()
+
+        for _ in range(3):
+            assert await pubsub._sharded_message_generator(timeout=0.01) == (
+                None,
+                None,
+            )
+        await asyncio.gather(*pubsub._topology_repair_tasks, return_exceptions=True)
+
+        assert pubsub.cluster.initialize.await_count == 1
+        pubsub.cluster._request_refresh.assert_called_once_with()
+
+    async def test_empty_pass_does_not_refresh_without_shard_channels(self):
+        """Nothing subscribed means nothing to refresh the topology for."""
+        pubsub = self._make_cluster_pubsub()
+        pubsub.node_pubsub_mapping = {}
+        self._prime_generator(pubsub)
+        pubsub.cluster.initialize = AsyncMock()
+
+        assert await pubsub._sharded_message_generator(timeout=0.01) == (None, None)
+
+        pubsub.cluster.initialize.assert_not_awaited()
 
     async def test_failed_poll_schedules_one_throttled_topology_refresh(self):
         """

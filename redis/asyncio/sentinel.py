@@ -1,8 +1,18 @@
 import asyncio
 import random
 import weakref
-from typing import AsyncIterator, Iterable, Mapping, Optional, Sequence, Tuple, Type
+from typing import (
+    Any,
+    AsyncIterator,
+    Iterable,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Type,
+)
 
+from redis._parsers.base import DEMOTED_MASTER_UNBLOCKED_ERROR
 from redis.asyncio.client import Redis
 from redis.asyncio.connection import (
     Connection,
@@ -19,7 +29,6 @@ from redis.exceptions import (
     ResponseError,
     TimeoutError,
 )
-from redis.sentinel import DEMOTED_MASTER_UNBLOCKED_ERROR
 
 
 class MasterNotFoundError(ConnectionError):
@@ -105,7 +114,7 @@ class SentinelManagedConnection(Connection):
                 # this error and closes the connection, as when Sentinel runs
                 # a coordinated failover. Same meaning as the ReadOnlyError
                 # above: re-query Sentinel on the next connect() attempt.
-                await self.disconnect()
+                await self.disconnect(error=e)
                 raise ConnectionError("The previous master is now a slave")
             raise
 
@@ -152,10 +161,17 @@ class SentinelConnectionPool(ConnectionPool):
         self.slave_rr_counter = None
 
     def owns_connection(self, connection: Connection):
-        check = not self.is_master or (
+        return not self.is_master or (
             self.is_master and self.master_address == (connection.host, connection.port)
         )
-        return check and super().owns_connection(connection)
+
+    async def release(self, connection: Connection):
+        if not self.owns_connection(connection):
+            # Still connected to a master that Sentinel no longer reports. It was
+            # in use when get_master_address() disconnected the idle connections,
+            # so disconnect it now and let its next use ask Sentinel again.
+            connection.mark_for_reconnect()
+        await super().release(connection)
 
     async def get_master_address(self):
         master_address = await self.sentinel_manager.discover_master(self.service_name)
@@ -228,12 +244,12 @@ class Sentinel(AsyncSentinelCommands):
 
     def __init__(
         self,
-        sentinels,
-        min_other_sentinels=0,
-        sentinel_kwargs=None,
-        force_master_ip=None,
-        **connection_kwargs,
-    ):
+        sentinels: Iterable[Tuple[str, int]],
+        min_other_sentinels: int = 0,
+        sentinel_kwargs: Mapping[str, Any] | None = None,
+        force_master_ip: str | None = None,
+        **connection_kwargs: Any,
+    ) -> None:
         # if sentinel_kwargs isn't defined, use the socket_* options from
         # connection_kwargs
         if sentinel_kwargs is None:

@@ -1,6 +1,7 @@
 from typing import Literal
 
 from redis._parsers.helpers import bool_ok
+from redis.utils import str_if_bytes
 
 from ..helpers import (
     apply_module_callbacks,
@@ -10,6 +11,28 @@ from ..helpers import (
 )
 from .commands import *  # noqa
 from .info import BFInfo, CFInfo, CMSInfo, TDigestInfo, TopKInfo
+
+
+def _parse_to_float_list(response):
+    """Parse a list of doubles, which RESP2 sends as bulk strings."""
+    return [float(item) for item in response]
+
+
+def _parse_topk_items(response, **kwargs):
+    """Parse a TOPK.LIST / TOPK.ADD / TOPK.INCRBY reply as item names.
+
+    The items are names, not JSON values, so a literal ``"null"`` stays
+    ``"null"`` instead of becoming ``None``. Numeric coercion is kept:
+    an item spelled as a number still comes back as a number.
+    """
+    return parse_to_list(response, decoder=str_if_bytes)
+
+
+def _parse_topk_info_resp2_unified(response):
+    """Parse TOPK.INFO, whose decay is a double RESP2 sends as a bulk string."""
+    info = TopKInfo(response)
+    info.decay = float(info.decay)
+    return info
 
 
 class AbstractBloom:
@@ -154,23 +177,23 @@ class _TOPKBloomBase(TOPKCommands, AbstractBloom):
         }
 
         _RESP2_MODULE_CALLBACKS = {
-            TOPK_ADD: parse_to_list,
-            TOPK_INCRBY: parse_to_list,
+            TOPK_ADD: _parse_topk_items,
+            TOPK_INCRBY: _parse_topk_items,
             TOPK_INFO: TopKInfo,
-            TOPK_LIST: parse_to_list,
+            TOPK_LIST: _parse_topk_items,
         }
         _RESP3_MODULE_CALLBACKS = {}
         _RESP2_UNIFIED_MODULE_CALLBACKS = {
-            TOPK_INFO: TopKInfo,
+            TOPK_INFO: _parse_topk_info_resp2_unified,
         }
         _RESP3_UNIFIED_MODULE_CALLBACKS = {
             TOPK_INFO: TopKInfo,
         }
         _RESP3_TO_RESP2_LEGACY_MODULE_CALLBACKS = {
-            TOPK_ADD: parse_to_list,
-            TOPK_INCRBY: parse_to_list,
+            TOPK_ADD: _parse_topk_items,
+            TOPK_INCRBY: _parse_topk_items,
             TOPK_INFO: TopKInfo,
-            TOPK_LIST: parse_to_list,
+            TOPK_LIST: _parse_topk_items,
         }
 
         self.client = client
@@ -262,7 +285,15 @@ class _TDigestBloomBase(TDigestCommands, AbstractBloom):
             TDIGEST_QUANTILE: parse_to_list,
         }
         _RESP3_MODULE_CALLBACKS = {}
-        _RESP2_UNIFIED_MODULE_CALLBACKS = dict(_RESP2_MODULE_CALLBACKS)
+        # RESP3 answers these with doubles; RESP2 sends them as bulk strings,
+        # which parse_to_list turns into ints and the string "nan"
+        _RESP2_UNIFIED_MODULE_CALLBACKS = {
+            **_RESP2_MODULE_CALLBACKS,
+            TDIGEST_BYRANK: _parse_to_float_list,
+            TDIGEST_BYREVRANK: _parse_to_float_list,
+            TDIGEST_CDF: _parse_to_float_list,
+            TDIGEST_QUANTILE: _parse_to_float_list,
+        }
         _RESP3_UNIFIED_MODULE_CALLBACKS = {
             TDIGEST_BYRANK: parse_to_list,
             TDIGEST_BYREVRANK: parse_to_list,

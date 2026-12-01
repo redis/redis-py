@@ -15,6 +15,7 @@ from typing import (
     Literal,
     Mapping,
     Optional,
+    Self,
     Sequence,
     Set,
     Type,
@@ -66,6 +67,7 @@ from redis.exceptions import (
     PubSubError,
     RedisError,
     ResponseError,
+    TimeoutError,
     WatchError,
 )
 from redis.himport import HImportRegistry, parse_himport_set_args
@@ -806,7 +808,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             raise_on_release_error=raise_on_release_error,
         )
 
-    def pubsub(self, **kwargs):
+    def pubsub(self, **kwargs) -> "PubSub":
         """
         Return a Publish/Subscribe object. With this object, you can
         subscribe to channels and listen for messages that get published to
@@ -1120,7 +1122,10 @@ class Monitor:
     """
 
     monitor_re = re.compile(r"\[(\d+) (.*?)\] (.*)")
-    command_re = re.compile(r'"(.*?)(?<!\\)"')
+    # Each argument is quoted with its backslashes and quotes escaped, so an
+    # argument ending in a backslash ends in an escaped backslash, not an
+    # escaped quote.
+    command_re = re.compile(r'"([^"\\]*+(?:\\.[^"\\]*+)*+)"')
 
     def __init__(self, connection_pool):
         self.connection_pool = connection_pool
@@ -1255,7 +1260,7 @@ class PubSub:
             _set_info_logger()
         self.reset()
 
-    def __enter__(self) -> "PubSub":
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc_value, traceback) -> None:
@@ -1272,20 +1277,23 @@ class PubSub:
 
     def reset(self) -> None:
         if self.connection:
-            self.connection.disconnect()
-            self.connection.deregister_connect_callback(self.on_connect)
+            # Detach before disconnecting: a reader blocked on this connection
+            # in another thread wakes up as soon as the socket is closed, and
+            # its retry must already see that the pubsub no longer owns it.
+            connection, self.connection = self.connection, None
+            connection.disconnect()
+            connection.deregister_connect_callback(self.on_connect)
             if self.push_handler_func is not None:
                 # The handler is set on the parser of a pooled connection: put
                 # the parser's own back, or the next PubSub that gets this
                 # connection has its messages handed to ours
-                parser = self.connection._get_parser()
+                parser = connection._get_parser()
                 if (
                     getattr(parser, "pubsub_push_handler_func", None)
                     is self.push_handler_func
                 ):
                     parser.set_pubsub_push_handler(parser.handle_pubsub_push_response)
-            self.connection_pool.release(self.connection)
-            self.connection = None
+            self.connection_pool.release(connection)
         self.health_check_response_counter = 0
         self.channels = {}
         self.pending_unsubscribe_channels = set()
@@ -1372,10 +1380,10 @@ class PubSub:
     def _reconnect(
         self,
         conn,
-        error: Optional[Exception] = None,
-        failure_count: Optional[int] = None,
-        start_time: Optional[float] = None,
-        command_name: Optional[str] = None,
+        error: BaseException | None = None,
+        failure_count: int | None = None,
+        start_time: float | None = None,
+        command_name: str | None = None,
     ) -> None:
         """
         The supported exceptions are already checked in the
@@ -1383,6 +1391,12 @@ class PubSub:
 
         In this error handler we are trying to reconnect to the server.
         """
+        if conn is not self.connection:
+            # reset() detached conn and released it to the pool while this
+            # reader was blocked on it. Reconnecting it would consume replies
+            # that now belong to another caller, so fail the attempt with the
+            # error that woke the reader.
+            raise error or ConnectionError("PubSub connection was released")
         if error and failure_count <= conn.retry.get_retries():
             if command_name:
                 record_operation_duration(
@@ -1419,6 +1433,13 @@ class PubSub:
         # Track actual retry attempts for error reporting
         actual_retry_attempts = [0]
 
+        def attempt():
+            # reset() can detach and release conn between two attempts, even
+            # from inside the reconnect itself, so check it on every one
+            if conn is not self.connection:
+                raise ConnectionError("PubSub connection was released")
+            return command(*args, **kwargs)
+
         def failure_callback(error, failure_count):
             if is_debug_log_enabled():
                 add_debug_log_for_operation_failure(conn, error, args)
@@ -1427,7 +1448,7 @@ class PubSub:
 
         try:
             response = conn.retry.call_with_retry(
-                lambda: command(*args, **kwargs),
+                attempt,
                 failure_callback,
                 with_failure_count=True,
             )
@@ -1514,9 +1535,18 @@ class PubSub:
                 # (and restore the original socket_timeout afterwards), so the
                 # configured socket_timeout does not abort the read.
                 read_timeout = None
-            return conn.read_response(
-                disconnect_on_error=False, push_request=True, timeout=read_timeout
-            )
+            try:
+                return conn.read_response(
+                    disconnect_on_error=False, push_request=True, timeout=read_timeout
+                )
+            except TimeoutError:
+                # Only part of a message arrived in time. The parser keeps it,
+                # so the next call resumes it, while the retry layer would
+                # reconnect and drop it. A push handler can raise TimeoutError
+                # itself, so that case still goes to the retry layer.
+                if block or self.push_handler_func is not None:
+                    raise
+                return None
 
         response = self._execute(conn, try_read)
 
@@ -2007,8 +2037,9 @@ class Pipeline(Redis):
         self.command_stack = []
         self.scripts = set()
         # make sure to reset the connection state in the event that we were
-        # watching something
-        if self.watching and self.connection:
+        # watching something. A dropped connection has already lost its
+        # WATCHes, so skip the UNWATCH instead of reconnecting to send it.
+        if self.watching and self.connection and self.connection.is_connected:
             try:
                 # call this manually since our unwatch or
                 # immediate_execute_command methods can call reset()

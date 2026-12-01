@@ -37,15 +37,24 @@ from redis.utils import str_if_bytes
 from .conftest import (
     REDIS_INFO,
     _get_client,
+    is_redis_enterprise_cluster,
     is_resp2_connection,
     skip_if_redis_enterprise,
+    skip_if_resp_version,
     skip_if_server_version_lt,
 )
+
+
+# A Redis Enterprise cluster proxy can take up to about one second to confirm
+# the first SUBSCRIBE or PSUBSCRIBE on a connection.
+RE_CLUSTER_MIN_MESSAGE_WAIT = 2.0
 
 
 def wait_for_message(
     pubsub, timeout=0.5, ignore_subscribe_messages=False, node=None, func=None
 ):
+    if is_redis_enterprise_cluster():
+        timeout = max(timeout, RE_CLUSTER_MIN_MESSAGE_WAIT)
     now = time.monotonic()
     timeout = now + timeout
     while now < timeout:
@@ -200,6 +209,7 @@ class TestPubSubSubscriberModeProtocol:
         finally:
             p.close()
 
+    @skip_if_redis_enterprise()
     @skip_if_server_version_lt("7.0.0")
     def test_subscriber_mode_rejects_regular_command_after_ssubscribe(self, request):
         r = self._get_resp2_client(request, cluster=True)
@@ -249,6 +259,121 @@ class TestPubSubCloseServerCleanup:
             lambda: r.pubsub_numsub(channel),
             [(channel.encode(), 0)],
         )
+
+    @pytest.mark.fixed_client
+    def test_close_during_read_does_not_reconnect_released_connection(self):
+        # A reader blocked in get_message() gets EOF when another thread
+        # closes the PubSub. Its retry must not reconnect and read from the
+        # connection close() has already returned to the pool.
+        pool = mock.MagicMock()
+        conn = mock.MagicMock()
+        conn.retry = Retry(NoBackoff(), 3)
+        conn.health_check_interval = 0
+        conn.should_reconnect.return_value = False
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        p.connection = conn
+
+        def closed_during_read(*args, **kwargs):
+            p.close()
+            raise ConnectionError("Connection closed by server.")
+
+        conn.read_response.side_effect = closed_during_read
+
+        with pytest.raises(ConnectionError):
+            p.parse_response(block=True)
+
+        pool.release.assert_called_once_with(conn)
+        assert conn.read_response.call_count == 1
+        assert conn.connect.call_count == 1
+
+    @pytest.mark.fixed_client
+    def test_close_during_reconnect_does_not_read_released_connection(self):
+        # close() runs while the retry's reconnect sits in connect(), so the
+        # ownership check at the start of the reconnect already passed. The
+        # next attempt must not read the connection close() released.
+        pool = mock.MagicMock()
+        conn = mock.MagicMock()
+        conn.retry = Retry(NoBackoff(), 3)
+        conn.health_check_interval = 0
+        conn.should_reconnect.return_value = False
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        p.connection = conn
+
+        def close_on_reconnect(*args, **kwargs):
+            # not the connect() try_read does before the first read
+            if conn.read_response.call_count:
+                p.close()
+
+        conn.connect.side_effect = close_on_reconnect
+        conn.read_response.side_effect = ConnectionError("Connection closed by server.")
+
+        with pytest.raises(ConnectionError):
+            p.parse_response(block=True)
+
+        pool.release.assert_called_once_with(conn)
+        assert conn.read_response.call_count == 1
+
+    @pytest.mark.fixed_client
+    def test_reader_woken_by_close_disconnect_does_not_reconnect(self):
+        # close() wakes a reader blocked in another thread from inside
+        # disconnect(), before it releases the connection. The reader's retry
+        # runs at that point and must already see the connection as detached.
+        pool = mock.MagicMock()
+        conn = mock.MagicMock()
+        conn.retry = Retry(NoBackoff(), 3)
+        conn.health_check_interval = 0
+        conn.should_reconnect.return_value = False
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        p.connection = conn
+
+        reading = threading.Event()
+        socket_closed = threading.Event()
+        reader_done = threading.Event()
+        closer = threading.current_thread()
+        errors = []
+
+        def blocked_read(*args, **kwargs):
+            reading.set()
+            socket_closed.wait(timeout=5)
+            raise ConnectionError("Connection closed by server.")
+
+        def disconnect(*args, **kwargs):
+            if threading.current_thread() is closer:
+                socket_closed.set()
+                # Let the woken reader run its retry before close() goes on
+                assert reader_done.wait(timeout=5)
+
+        conn.read_response.side_effect = blocked_read
+        conn.disconnect.side_effect = disconnect
+
+        def reader():
+            try:
+                p.parse_response(block=True)
+            except Exception as e:
+                errors.append(e)
+            finally:
+                reader_done.set()
+
+        t = threading.Thread(target=reader, daemon=True)
+        t.start()
+        assert reading.wait(timeout=5)
+        p.close()
+        t.join(timeout=5)
+
+        assert len(errors) == 1
+        assert isinstance(errors[0], ConnectionError)
+        pool.release.assert_called_once_with(conn)
+        assert conn.read_response.call_count == 1
+        assert conn.connect.call_count == 1
 
     @pytest.mark.onlycluster
     @skip_if_server_version_lt("7.0.0")
@@ -1558,6 +1683,7 @@ class TestPubSubSubcommands:
             assert wait_for_message(p)["type"] == "psubscribe"
         assert r.pubsub_numpat() == 3
 
+    @skip_if_redis_enterprise()
     @pytest.mark.onlycluster
     @skip_if_server_version_lt("7.0.0")
     def test_pubsub_shardnumsub(self, r):
@@ -2095,8 +2221,8 @@ class TestPubSubWorkerThread:
 
 class TestPubSubDeadlock:
     @pytest.mark.timeout(30, method="thread")
-    def test_pubsub_deadlock(self, master_host):
-        pool = redis.ConnectionPool(host=master_host[0], port=master_host[1])
+    def test_pubsub_deadlock(self, master_connection_kwargs):
+        pool = redis.ConnectionPool(**master_connection_kwargs)
         r = redis.Redis(connection_pool=pool)
 
         for i in range(60):
@@ -2850,6 +2976,51 @@ class TestPubSubTimeoutPropagation:
         assert messages[0]["data"] == b"msg1"
         assert messages[1]["data"] == b"msg2"
         assert messages[2]["data"] == b"msg3"
+
+    def test_get_message_resumes_a_partly_received_message(self, r):
+        """
+        Test that a message only partly readable when get_message() polls is
+        returned by a later call instead of being dropped by a reconnect.
+        """
+        p = r.pubsub()
+        # A channel no other test publishes to, so a late PUBLISH from an
+        # earlier test on a cluster cannot be the message read below.
+        p.subscribe("partly-received")
+        assert wait_for_message(p, timeout=1.0) is not None
+        r.publish("partly-received", "hello")
+        assert p.connection.can_read(
+            timeout=5.0 if is_redis_enterprise_cluster() else 1.0
+        )
+
+        # What the parser raises when the rest of the message does not arrive
+        # within the read timeout; the unread data stays on the connection.
+        with (
+            mock.patch.object(p.connection, "read_response", side_effect=TimeoutError),
+            mock.patch.object(p, "_reconnect") as reconnect,
+        ):
+            assert p.get_message(timeout=0) is None
+        reconnect.assert_not_called()
+
+        assert wait_for_message(p, timeout=1.0)["data"] == b"hello"
+
+    @skip_if_resp_version(2)
+    def test_get_message_timeout_with_push_handler_reaches_retry_layer(self, r):
+        """
+        Test that with a push handler, which can raise TimeoutError itself,
+        a read timeout is still left to the retry layer.
+        """
+        p = r.pubsub(push_handler_func=lambda message: None)
+        p.subscribe("partly-received")
+        assert p.connection.can_read(
+            timeout=5.0 if is_redis_enterprise_cluster() else 1.0
+        )
+
+        with (
+            mock.patch.object(p.connection, "read_response", side_effect=TimeoutError),
+            mock.patch.object(p, "_reconnect"),
+        ):
+            with pytest.raises(TimeoutError):
+                p.get_message(timeout=0)
 
     def test_timeout_with_pattern_subscribe(self, r):
         """
@@ -5030,18 +5201,24 @@ class TestClusterPubSubSlotMigration:
         pubsub.node_pubsub_mapping = {"127.0.0.1:7000": bad}
         self._prime_generator(pubsub)
 
-        # Anchor the deadline to ``start``: _wait_out_cool_off sleeps up to the
-        # absolute deadline, so a deadline taken before ``start`` shortens the
-        # measured wait by the setup's own cost and makes the lower bound below
-        # unreachable.
-        start = time.monotonic()
-        # A stall longer than the window between here and the generator's
-        # deadline check lets it poll the failing node; keep the window wide.
-        pubsub._poll_cool_off[bad] = start + 0.5
-        assert pubsub._sharded_message_generator(timeout=30) == (None, None)
-        elapsed = time.monotonic() - start
+        # A fake clock keeps the window open until the wait itself: on the real
+        # one, a runner stall longer than the window lets the pass poll the
+        # failing node instead.
+        clock = [time.monotonic()]
+        pubsub._poll_cool_off[bad] = clock[0] + 0.5
+        sleeps = []
 
-        assert 0.5 <= elapsed < 5
+        def sleep(delay):
+            sleeps.append(delay)
+            clock[0] += delay
+
+        with mock.patch("redis.cluster.time") as fake_time:
+            fake_time.monotonic.side_effect = lambda: clock[0]
+            fake_time.sleep.side_effect = sleep
+            assert pubsub._sharded_message_generator(timeout=30) == (None, None)
+
+        assert bad.get_message.call_count == 0
+        assert sleeps == [pytest.approx(0.5)]
 
     def test_sharded_message_generator_cool_off_does_not_block_zero_timeout(self):
         """A non-blocking poll must stay non-blocking while nodes cool off."""
@@ -5069,6 +5246,76 @@ class TestClusterPubSubSlotMigration:
         pubsub._sharded_message_generator(timeout=0.01)
 
         assert ps not in pubsub._poll_cool_off
+
+    def test_sharded_message_generator_blocks_without_node_pubsubs(self):
+        """
+        A reconciliation pass whose every attach failed leaves no per-node
+        pubsub - the GC drops the ones that hold nothing. A pass over the empty
+        mapping reads nothing, so returning straight away let
+        ``PubSubWorkerThread`` poll right back, spinning instead of blocking.
+        """
+        pubsub = self._make_cluster_pubsub()
+        pubsub.shard_channels = {b"foo": None}
+        pubsub.node_pubsub_mapping = {}
+        self._prime_generator(pubsub)
+
+        try:
+            start = time.monotonic()
+            assert pubsub._sharded_message_generator(timeout=0.05) == (None, None)
+            elapsed = time.monotonic() - start
+
+            assert elapsed >= 0.05
+        finally:
+            pubsub._reconcile_executor.shutdown(wait=True)
+
+    def test_empty_pass_does_not_block_zero_timeout(self):
+        """A non-blocking poll must stay non-blocking with nothing to read."""
+        pubsub = self._make_cluster_pubsub()
+        pubsub.node_pubsub_mapping = {}
+        self._prime_generator(pubsub)
+
+        start = time.monotonic()
+        assert pubsub._sharded_message_generator(timeout=0.0) == (None, None)
+
+        assert time.monotonic() - start < 1
+
+    def test_empty_pass_schedules_one_throttled_topology_refresh(self):
+        """
+        The shard channels a failed reconciliation pass left attached nowhere
+        only retry on the next slots-cache change, and no failed poll asks for
+        one when there is nothing to poll. The read path has to ask - throttled,
+        because every pass finds the mapping empty until the repair lands.
+        """
+        pubsub = self._make_cluster_pubsub()
+        pubsub.shard_channels = {b"foo": None}
+        pubsub.node_pubsub_mapping = {}
+        self._prime_generator(pubsub)
+        nodes_manager = pubsub.cluster.nodes_manager
+
+        try:
+            for _ in range(3):
+                assert pubsub._sharded_message_generator(timeout=0.01) == (
+                    None,
+                    None,
+                )
+            self._drain_reconcile_worker(pubsub)
+
+            assert nodes_manager._run_requested_refresh.call_count == 1
+            nodes_manager._request_refresh.assert_called_once_with(
+                disconnect_startup_nodes_pools=False
+            )
+        finally:
+            pubsub._reconcile_executor.shutdown(wait=True)
+
+    def test_empty_pass_does_not_refresh_without_shard_channels(self):
+        """Nothing subscribed means nothing to refresh the topology for."""
+        pubsub = self._make_cluster_pubsub()
+        pubsub.node_pubsub_mapping = {}
+        self._prime_generator(pubsub)
+
+        assert pubsub._sharded_message_generator(timeout=0.01) == (None, None)
+
+        pubsub.cluster.nodes_manager._request_refresh.assert_not_called()
 
     def _drain_reconcile_worker(self, pubsub):
         """Wait out the reconciliation worker so submitted work has finished.

@@ -35,6 +35,7 @@ from redis.asyncio.connection import (
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.exceptions import (
+    AuthenticationError,
     ConnectionError,
     InvalidResponse,
     ResponseError,
@@ -333,6 +334,84 @@ async def test_async_resp_read_response_raises_after_disconnect(parser_class):
     with pytest.raises(ConnectionError):
         await parser.read_response()
     assert stream.read_called is False
+
+
+# A burst of consecutive push frames ahead of a reply, far more than the default
+# recursion limit allows. Client-side cache invalidations arrive one per key, so
+# writes to many cached keys while a command is in flight queue that many frames
+# in front of its reply.
+PUSH_BURST_SIZE = 5000
+PUSH_BURST_FRAME = b">3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$1\r\nx\r\n"
+PUSH_BURST = PUSH_BURST_FRAME * PUSH_BURST_SIZE + b"+OK\r\n"
+
+ASYNC_RESP3_PARSERS = [
+    _AsyncRESP3Parser,
+    pytest.param(
+        _AsyncHiredisParser,
+        marks=pytest.mark.skipif(
+            not HIREDIS_AVAILABLE, reason="hiredis is not installed"
+        ),
+    ),
+]
+
+
+def _push_burst_connection(parser_class, data):
+    """Keep the returned connection alive: collecting it disconnects its parser."""
+    conn = Connection(protocol=3, parser_class=parser_class)
+    conn._reader = asyncio.StreamReader(limit=2**30)
+    conn._reader.feed_data(data)
+    conn._reader.feed_eof()
+    conn._parser.on_connect(conn)
+    return conn
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class", ASYNC_RESP3_PARSERS)
+async def test_read_response_reads_past_a_push_burst(parser_class):
+    conn = _push_burst_connection(parser_class, PUSH_BURST)
+    parser = conn._parser
+    handled = []
+
+    async def handler(response):
+        handled.append(response)
+        return response
+
+    parser.set_pubsub_push_handler(handler)
+
+    assert await parser.read_response() == b"OK"
+    assert len(handled) == PUSH_BURST_SIZE
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class", ASYNC_RESP3_PARSERS)
+async def test_read_response_push_request_returns_first_push_of_a_burst(
+    parser_class,
+):
+    conn = _push_burst_connection(parser_class, PUSH_BURST)
+    parser = conn._parser
+
+    assert await parser.read_response(push_request=True) == [b"message", b"ch", b"x"]
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class", ASYNC_RESP3_PARSERS)
+async def test_push_handler_disconnect_stops_a_push_burst(parser_class):
+    # The parser re-checks the connection after handling a push frame, so a
+    # push handler that disconnects ends the burst there.
+    conn = _push_burst_connection(parser_class, PUSH_BURST)
+    parser = conn._parser
+    handled = []
+
+    async def handler(response):
+        handled.append(response)
+        parser.on_disconnect()
+        return response
+
+    parser.set_pubsub_push_handler(handler)
+
+    with pytest.raises(ConnectionError):
+        await parser.read_response()
+    assert len(handled) == 1
 
 
 @pytest.mark.fixed_client
@@ -711,13 +790,17 @@ async def test_connect_without_retry_on_non_retryable_error():
 
 
 @pytest.mark.fixed_client
-async def test_connect_with_retries():
+async def test_connect_with_retries(master_connection_kwargs):
     """
     Test that retries occur for the entire connect+handshake flow when OSError happens during the handshake phase.
     """
     with patch.object(asyncio.StreamWriter, "writelines") as writelines:
         writelines.side_effect = OSError(ECONNREFUSED)
-        conn = Connection(retry_on_timeout=True, retry=Retry(NoBackoff(), 2))
+        conn = Connection(
+            retry_on_timeout=True,
+            retry=Retry(NoBackoff(), 2),
+            **master_connection_kwargs,
+        )
         with pytest.raises(ConnectionError):
             await conn.connect()
         # the handshake commands are the failing ones
@@ -737,6 +820,39 @@ async def test_connect_timeout_error_without_retry():
     with pytest.raises(TimeoutError, match="Timeout connecting to server"):
         await conn.connect()
     assert conn._connect.call_count == 1
+
+
+@pytest.mark.fixed_client
+async def test_connect_raises_the_handshake_error_when_the_close_hangs():
+    """
+    A rejected AUTH discards the new socket without waiting for it to close,
+    so a close that would time out does not replace the AuthenticationError
+    with a retryable TimeoutError.
+    """
+    conn = Connection(socket_connect_timeout=0.01)
+    writer = mock.Mock()
+
+    async def never_closed() -> None:
+        await asyncio.Event().wait()
+
+    writer.wait_closed = mock.AsyncMock(side_effect=never_closed)
+
+    async def connect() -> None:
+        conn._reader = mock.Mock()
+        conn._writer = writer
+
+    conn._connect = mock.AsyncMock(side_effect=connect)
+    with patch.object(
+        conn,
+        "on_connect_check_health",
+        mock.AsyncMock(side_effect=AuthenticationError("invalid password")),
+    ):
+        with pytest.raises(AuthenticationError, match="invalid password"):
+            await conn.connect()
+
+    writer.close.assert_called_once()
+    writer.wait_closed.assert_not_awaited()
+    assert not conn.is_connected
 
 
 @pytest.mark.fixed_client

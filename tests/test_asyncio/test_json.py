@@ -467,6 +467,16 @@ async def test_objkeys(decoded_r: redis.Redis):
 
 
 @pytest.mark.redismod
+async def test_objkeys_keeps_null_key_name_on_server(decoded_r: redis.Redis):
+    # Live: a document key literally named "null" stays "null" when read
+    # back with JSON.OBJKEYS (the JSON null mapping applies to values,
+    # not names).
+    await decoded_r.json().set("obj", Path.root_path(), {"null": "value", "a": 1})
+    keys = await decoded_r.json().objkeys("obj", Path.root_path())
+    assert sorted(keys) == ["a", "null"]
+
+
+@pytest.mark.redismod
 async def test_objlen(decoded_r: redis.Redis):
     obj = {"foo": "bar", "baz": "qaz"}
     await decoded_r.json().set("obj", Path.root_path(), obj)
@@ -476,28 +486,27 @@ async def test_objlen(decoded_r: redis.Redis):
     assert len(obj) == await decoded_r.json().objlen("obj")
 
 
-# @pytest.mark.redismod
-# async def test_json_commands_in_pipeline(decoded_r: redis.Redis):
-#     async with decoded_r.json().pipeline() as p:
-#         p.set("foo", Path.root_path(), "bar")
-#         p.get("foo")
-#         p.delete("foo")
-#         assert [True, "bar", 1] == await p.execute()
-#     assert await decoded_r.keys() == []
-#     assert await decoded_r.get("foo") is None
+@pytest.mark.redismod
+async def test_json_commands_in_pipeline(decoded_r: redis.Redis):
+    async with decoded_r.json().pipeline() as p:
+        p.set("foo", Path.root_path(), "bar")
+        p.get("foo")
+        p.delete("foo")
+        assert await p.execute() == [True, "bar", 1]
+    assert await decoded_r.keys() == []
+    assert await decoded_r.get("foo") is None
 
-#     # now with a true, json object
-#     await decoded_r.flushdb()
-#     p = await decoded_r.json().pipeline()
-#     d = {"hello": "world", "oh": "snap"}
-#     with pytest.deprecated_call():
-#         p.jsonset("foo", Path.root_path(), d)
-#         p.jsonget("foo")
-#     p.exists("notarealkey")
-#     p.delete("foo")
-#     assert [True, d, 0, 1] == p.execute()
-#     assert await decoded_r.keys() == []
-#     assert await decoded_r.get("foo") is None
+    await decoded_r.flushdb()
+    p = decoded_r.json().pipeline()
+    d = {"hello": "world", "oh": "snap"}
+    with pytest.deprecated_call():
+        p.jsonset("foo", Path.root_path(), d)
+        p.jsonget("foo")
+    p.exists("notarealkey")
+    p.delete("foo")
+    assert await p.execute() == [True, d, 0, 1]
+    assert await decoded_r.keys() == []
+    assert await decoded_r.get("foo") is None
 
 
 @pytest.mark.redismod
@@ -1184,3 +1193,35 @@ async def test_toggle_dollar(decoded_r: redis.Redis):
     # Test missing key
     with pytest.raises(exceptions.ResponseError):
         await decoded_r.json().toggle("non_existing_doc", "$..a")
+
+
+async def test_set_path_key_strips_only_extension(tmp_path, monkeypatch):
+    # Regression test: JSON.set_path must strip only the extension of the final
+    # path component when deriving the key. A dot in a directory (a versioned
+    # "v1.2" folder), a file with no extension, a dotfile, and a multi-part
+    # extension must all be handled correctly. set_file is stubbed so this runs
+    # without a server.
+    dotted_dir = tmp_path / "v1.2"
+    dotted_dir.mkdir()
+    # Map each file to the key set_path is expected to derive for it.
+    expected_keys = {
+        dotted_dir / "data.json": dotted_dir / "data",
+        dotted_dir / "report.tar.gz": dotted_dir / "report.tar",
+        dotted_dir / "README": dotted_dir / "README",
+        dotted_dir / ".env": dotted_dir / ".env",
+    }
+    for file_path in expected_keys:
+        file_path.write_text("{}")
+
+    json_client = redis.Redis().json()
+    captured = []
+
+    async def fake_set_file(name, *args, **kwargs):
+        captured.append(name)
+        return True
+
+    monkeypatch.setattr(json_client, "set_file", fake_set_file)
+
+    await json_client.set_path(Path.root_path(), str(tmp_path))
+
+    assert set(captured) == {str(key) for key in expected_keys.values()}

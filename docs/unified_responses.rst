@@ -341,6 +341,14 @@ Probabilistic
      - Item names are preserved instead of coerced through numeric parsing.
      - ``"42"`` could become ``42``
      - ``"42"`` stays ``"42"``
+   * - ``TDIGEST.BYRANK``, ``TDIGEST.BYREVRANK``, ``TDIGEST.CDF``, ``TDIGEST.QUANTILE``
+     - Values are always floats, as on RESP3, including ``nan``.
+     - ``[3, "nan"]``
+     - ``[3.0, nan]``
+   * - ``TOPK.INFO``
+     - The decay is a float, as on RESP3.
+     - ``info.decay == "0.9"``
+     - ``info.decay == 0.9``
 
 Vector Sets
 ^^^^^^^^^^^
@@ -357,6 +365,10 @@ Vector Sets
      - Vector components are always floats, as on RESP3.
      - ``[1, 0.5, 0]``
      - ``[1.0, 0.5, 0.0]``
+   * - ``VADD``, ``VREM``, ``VSETATTR``
+     - The integer reply becomes a boolean, as on RESP3.
+     - ``1``
+     - ``True``
 
 
 RESP3 Legacy to Unified

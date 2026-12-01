@@ -684,6 +684,22 @@ async def test_mrange_exclude_empty_with_groupby_raises(decoded_r: redis.Redis):
 
 @pytest.mark.onlynoncluster
 @pytest.mark.redismod
+async def test_mrange_groupby_requires_reduce(decoded_r: redis.Redis):
+    # GROUPBY and REDUCE are all-or-nothing. This is validated client-side,
+    # so it does not require server support.
+    for cmd in (decoded_r.ts().mrange, decoded_r.ts().mrevrange):
+        with pytest.raises(
+            redis.DataError, match="groupby and reduce must be set together"
+        ):
+            await cmd("-", 500, filters=["sensor=1"], groupby="type")
+        with pytest.raises(
+            redis.DataError, match="groupby and reduce must be set together"
+        ):
+            await cmd("-", 500, filters=["sensor=1"], reduce="max")
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
 @skip_ifmodversion_lt("1.10.0", "timeseries")
 async def test_multi_range_advanced(decoded_r: redis.Redis):
     await decoded_r.ts().create(KEY1, labels={"Test": "This", "team": "ny"})
@@ -1108,16 +1124,26 @@ async def test_info(decoded_r: redis.Redis):
     "protocol", [pytest.param(2, id="resp2"), pytest.param(SENTINEL, id="default")]
 )
 async def test_info_without_decode_responses(create_redis, stack_url, protocol):
-    kwargs = {"decode_responses": False, "url": stack_url}
-    if protocol is not SENTINEL:
-        kwargs["protocol"] = protocol
-    r = await create_redis(**kwargs)
-    await r.ts().create(KEY1, retention_msecs=5, labels={"currentLabel": "currentData"})
-    await r.ts().add(KEY1, 1, 1.5)
-    info = await r.ts().info(KEY1)
-    assert info.total_samples == 1
-    assert info.retention_msecs == 5
-    assert info.labels == {"currentLabel": "currentData"}
+    if protocol is SENTINEL:
+        # Built directly, because create_redis applies --protocol. An explicit
+        # protocol=3 returns the native RESP3 dict, not the default TSInfo.
+        r = redis.Redis.from_url(stack_url, decode_responses=False)
+        await r.flushdb()
+    else:
+        r = await create_redis(decode_responses=False, url=stack_url, protocol=protocol)
+    try:
+        await r.ts().create(
+            KEY1, retention_msecs=5, labels={"currentLabel": "currentData"}
+        )
+        await r.ts().add(KEY1, 1, 1.5)
+        info = await r.ts().info(KEY1)
+        assert info.total_samples == 1
+        assert info.retention_msecs == 5
+        assert info.labels == {"currentLabel": "currentData"}
+    finally:
+        if protocol is SENTINEL:
+            await r.flushdb()
+            await r.aclose()
 
 
 @pytest.mark.redismod
@@ -1170,6 +1196,26 @@ async def test_query_index(decoded_r: redis.Redis):
         await decoded_r.ts().queryindex(["Taste=That"]),
         [KEY2],
         [KEY2],
+    )
+
+
+@pytest.mark.redismod
+@pytest.mark.onlynoncluster
+async def test_null_key_and_label_on_server(decoded_r: redis.Redis):
+    # Live: a series key and a label value literally named "null" stay
+    # "null" when read back with TS.INFO, TS.MGET and TS.QUERYINDEX
+    # (the JSON null mapping applies to values, not names).
+    await decoded_r.ts().create("null", labels={"region": "null", "env": "prod"})
+    await decoded_r.ts().add("null", 1, 1.0)
+    info = await decoded_r.ts().info("null")
+    assert info["labels"] == {"region": "null", "env": "prod"}
+    assert await decoded_r.ts().queryindex(["region=null"]) == ["null"]
+    res = await decoded_r.ts().mget(["region=null"], with_labels=True)
+    assert_resp_response(
+        decoded_r,
+        res,
+        [{"null": [{"region": "null", "env": "prod"}, 1, 1.0]}],
+        {"null": [{"region": "null", "env": "prod"}, [1, 1.0]]},
     )
 
 
@@ -2010,3 +2056,42 @@ async def test_nrevrange_count_keeps_highest_timestamps(decoded_r: redis.Redis):
     _assert_nrange_rows(res, [[0, [0.0]], [1, [1.0]]])
     res = await decoded_r.ts().nrevrange(["{s}:a"], from_time="-", to_time="+", count=2)
     _assert_nrange_rows(res, [[4, [4.0]], [3, [3.0]]])
+
+
+@pytest.mark.redismod
+async def test_pipeline(decoded_r: redis.Redis):
+    pipeline = decoded_r.ts().pipeline()
+    pipeline.create("with_pipeline")
+    for i in range(100):
+        pipeline.add("with_pipeline", i, 1.1 * i)
+    pipeline.set("k", "v")
+    res = await pipeline.execute()
+    assert res == [True] + list(range(100)) + ["OK"]
+
+    info = await decoded_r.ts().info("with_pipeline")
+    assert_resp_response(
+        decoded_r, 99, info.get("last_timestamp"), info.get("lastTimestamp")
+    )
+    assert (await decoded_r.ts().get("with_pipeline"))[1] == 99 * 1.1
+
+
+@pytest.mark.fixed_client
+def test_ts_callbacks_keep_null_key_and_labels():
+    """Server-free: the async client's registered TimeSeries callbacks
+    keep a literal "null" key/label instead of mapping it to None.
+
+    The TS parsers are shared with the sync stack (``_TimeSeriesBase``);
+    this exercises the async registration path
+    (``redis.asyncio.Redis(...).ts()``) rather than calling the parsers
+    directly.
+    """
+    r = redis.Redis(protocol=2)
+    callbacks = r.ts()._MODULE_CALLBACKS
+    assert callbacks["TS.QUERYINDEX"]([b"null", b"cpu"]) == ["null", "cpu"]
+    info = callbacks["TS.INFO"](
+        [b"labels", [[b"region", b"null"], [b"env", b"prod"]], b"totalSamples", 0]
+    )
+    assert info.labels == {"region": "null", "env": "prod"}
+    assert callbacks["TS.MGET"]([[b"null", [[b"region", b"null"]], []]]) == [
+        {"null": [{"region": "null"}, None, None]}
+    ]
