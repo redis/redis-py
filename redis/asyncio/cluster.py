@@ -2527,6 +2527,7 @@ class ClusterNode:
         "_free",
         "_lock",
         "_event_dispatcher",
+        "_retired",
         "connection_class",
         "connection_kwargs",
         "host",
@@ -2568,6 +2569,10 @@ class ClusterNode:
         self._event_dispatcher = self.connection_kwargs.get("event_dispatcher", None)
         if self._event_dispatcher is None:
             self._event_dispatcher = EventDispatcher()
+        # Set by the nodes manager when the node leaves the topology. Nothing
+        # releases the node's connections again after that, so every connection
+        # released to it is closed.
+        self._retired = False
 
     def __repr__(self) -> str:
         return (
@@ -2710,24 +2715,31 @@ class ClusterNode:
     def release(self, connection: Connection) -> None:
         """
         Release connection back to free queue.
-        If a connected connection is marked for reconnect, disconnect it before
-        returning it to the free queue. An already-closed connection can be
-        returned immediately after clearing its reconnect flag.
+        If a connected connection is marked for reconnect, or the node is
+        retired, disconnect it before returning it to the free queue. An
+        already-closed connection can be returned immediately after clearing
+        its reconnect flag.
         """
-        if connection.should_reconnect():
-            if connection.is_connected:
-                # Logged here rather than in _disconnect_and_release: that runs as a
-                # task after the fact, by which point extract_connection_details()
-                # may already have lost the transport it reads from.
-                if logger.isEnabledFor(logging.DEBUG):
-                    logger.debug(
-                        "Disconnecting released connection marked for reconnect: "
-                        f"{connection}, {connection.extract_connection_details()}"
-                    )
-                task = asyncio.create_task(self._disconnect_and_release(connection))
-                self._background_tasks.add(task)
-                task.add_done_callback(self._background_tasks.discard)
-                return
+        should_reconnect = connection.should_reconnect()
+        if (should_reconnect or self._retired) and connection.is_connected:
+            # Logged here rather than in _disconnect_and_release: that runs as a
+            # task after the fact, by which point extract_connection_details()
+            # may already have lost the transport it reads from.
+            if logger.isEnabledFor(logging.DEBUG):
+                message = (
+                    "Disconnecting connection released to a retired node"
+                    if self._retired
+                    else "Disconnecting released connection marked for reconnect"
+                )
+                logger.debug(
+                    f"{message}: {connection}, "
+                    f"{connection.extract_connection_details()}"
+                )
+            task = asyncio.create_task(self._disconnect_and_release(connection))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            return
+        if should_reconnect:
             # It may have been re-marked while its own disconnect was in progress.
             connection.reset_should_reconnect()
         self._free.append(connection)
@@ -3193,7 +3205,13 @@ class NodesManager:
                     # TODO: Make this method async in the next major release to
                     # disconnect the free connections inline instead of in a
                     # background task.
+                    #
+                    # The node is also retired: a command that took it before
+                    # the refresh can still connect again after this release,
+                    # and nothing releases the node again, so the node closes
+                    # every connection released to it.
                     removed_node = old.pop(name)
+                    removed_node._retired = True
                     removed_node.update_active_connections_for_reconnect()
                     task = asyncio.create_task(
                         removed_node.disconnect_free_connections()
