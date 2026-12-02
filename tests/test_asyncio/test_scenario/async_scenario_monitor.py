@@ -32,7 +32,7 @@ from tests.test_scenario.scenario_monitor import (
     record_sent,
     record_timed_out,
     refreshing,
-    relaxed_at,
+    relaxations,
     relaxed_connections,
     unattributed_events,
 )
@@ -123,7 +123,7 @@ def instrument_notifications(monkeypatch):
     The pool handler schedules its deferred work as tasks, which inherit the
     monitor binding of the task that scheduled them, so no hook is needed for it.
     """
-    relaxed_at.clear()
+    relaxations.clear()
     relaxed_connections.clear()
     original_set_tmp_settings = (
         AsyncMaintNotificationsAbstractConnection.set_tmp_settings
@@ -133,7 +133,7 @@ def instrument_notifications(monkeypatch):
 
     def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
         if tmp_relaxed_timeout != -1:
-            record_relaxed(self)
+            record_relaxed(self, tmp_relaxed_timeout)
         return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
 
     async def send_packed_command(self, command, check_health=True):

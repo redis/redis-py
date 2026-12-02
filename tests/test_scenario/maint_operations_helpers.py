@@ -47,6 +47,7 @@ from tests.test_scenario.scenario_monitor import (
     ClientMonitor,
     ClientSnapshot,
     Operation,
+    TimedOutAttempt,
     Timeline,
     _Event,
     _mapped_slots,
@@ -59,7 +60,7 @@ from tests.test_scenario.scenario_monitor import (
     bound_to,
     instrument,
     process_sockets_to,
-    relaxed_at,
+    relaxations,
     unattributed_events,
 )
 from tests.test_scenario.scenario_workloads import (
@@ -355,6 +356,11 @@ def is_best_effort_timeout(error: CommandError, timeline: Timeline) -> bool:
     operation, or for an attempt sent after the connection was relaxed.
     A relax after the attempt timed out does not count either.
     It could not help the attempt, which had already failed.
+    The attempt must also time out before the timeout of the first such relax
+    runs out.
+    Then the deadline that fired is the one set before the relax.
+    A timeout that the relaxed timeout let through is a real failure, even if the
+    client relaxed the connection again later.
     The hooks of instrument_notifications() record the attempts and the
     relaxations.
     """
@@ -371,19 +377,30 @@ def is_best_effort_timeout(error: CommandError, timeline: Timeline) -> bool:
     if window is None:
         return False
     start, end = window
-    return all(
-        attempt.sent is not None
-        and any(
-            max(start, attempt.sent) <= relaxed <= min(end, attempt.at)
-            for relaxed in relaxed_at.get(id(attempt.connection), ())
+
+    def timed_out_before_relaxed_deadline(attempt: TimedOutAttempt) -> bool:
+        if attempt.sent is None:
+            return False
+        # relaxations are in the order the client made them, so this is the first
+        # relax while the attempt was in flight.
+        relax = next(
+            (
+                relax
+                for relax in relaxations.get(id(attempt.connection), ())
+                if max(start, attempt.sent) <= relax.at <= min(end, attempt.at)
+            ),
+            None,
         )
-        for attempt in error.timeouts
-    )
+        return relax is not None and (
+            relax.timeout is None or attempt.at < relax.at + relax.timeout
+        )
+
+    return all(timed_out_before_relaxed_deadline(a) for a in error.timeouts)
 
 
 def _describe_error(error: CommandError, timeline: Timeline) -> str:
     """The error, with its timed-out attempts and when their connections were
-    relaxed, in seconds after the timeline started."""
+    relaxed and to which timeout, in seconds after the timeline started."""
     description = f"{error.command} {error.error_type}: {error.message}"
     for attempt in error.timeouts:
         sent = (
@@ -392,8 +409,8 @@ def _describe_error(error: CommandError, timeline: Timeline) -> str:
             else f"{attempt.sent - timeline.started:.1f}s"
         )
         relaxed = [
-            f"{at - timeline.started:.1f}s"
-            for at in relaxed_at.get(id(attempt.connection), ())
+            f"{relax.at - timeline.started:.1f}s to {relax.timeout}s"
+            for relax in relaxations.get(id(attempt.connection), ())
         ]
         description += (
             f" (sent {sent}, timed out {attempt.at - timeline.started:.1f}s, "

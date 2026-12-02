@@ -411,7 +411,7 @@ class TimedOutAttempt:
     sent there.
     at is when it timed out.
     The attempt holds the connection.
-    So the id that relaxed_at records the connection by stays unique while the
+    So the id that relaxations records the connection by stays unique while the
     attempt is kept.
     """
 
@@ -429,18 +429,30 @@ class CommandAttempts:
     timed_out: list[TimedOutAttempt] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class Relaxation:
+    """One relax of the timeout of a connection.
+
+    at is when the client relaxed the connection.
+    timeout is the relaxed timeout, or None if the connection blocks without one.
+    """
+
+    at: float
+    timeout: float | None
+
+
 # The attempts of the command the current thread or task runs. None outside
 # tracking_attempts.
 command_attempts: ContextVar[CommandAttempts | None] = ContextVar(
     "command_attempts", default=None
 )
-# id of a connection -> when the client relaxed the connection's timeout, for every
-# client of the process.
+# id of a connection -> every relax of the connection's timeout, for every client of
+# the process.
 # A maintenance start notification relaxes the connection that got it.
 # A MOVING relaxes every connection of the pool.
 # relaxed_connections keeps the connections, so their ids stay unique.
 # instrument_notifications() resets both.
-relaxed_at: dict[int, list[float]] = defaultdict(list)
+relaxations: dict[int, list[Relaxation]] = defaultdict(list)
 relaxed_connections: dict[int, object] = {}
 
 
@@ -473,10 +485,10 @@ def record_timed_out(connection):
         )
 
 
-def record_relaxed(connection):
-    """Record that the client relaxed the timeout of connection."""
+def record_relaxed(connection, timeout: float | None):
+    """Record that the client relaxed the timeout of connection to timeout."""
     relaxed_connections[id(connection)] = connection
-    relaxed_at[id(connection)].append(_now())
+    relaxations[id(connection)].append(Relaxation(_now(), timeout))
 
 
 def instrument(monkeypatch):
@@ -553,7 +565,7 @@ def instrument_notifications(monkeypatch):
     Call instrument() too: these hooks only add to it.
     They record:
     - when the client relaxes the timeout of a connection (set_tmp_settings with a
-      relaxed timeout), into relaxed_at.
+      relaxed timeout), into relaxations.
     - every send of the command that tracking_attempts tracks
       (send_packed_command).
     - every timeout of that command (send_packed_command and read_response),
@@ -563,7 +575,7 @@ def instrument_notifications(monkeypatch):
     bound to the monitor of the thread that scheduled it.
     So the reconnects that a MOVING schedules are counted for its client.
     """
-    relaxed_at.clear()
+    relaxations.clear()
     relaxed_connections.clear()
     original_set_tmp_settings = MaintNotificationsAbstractConnection.set_tmp_settings
     original_send_packed_command = AbstractConnection.send_packed_command
@@ -572,7 +584,7 @@ def instrument_notifications(monkeypatch):
 
     def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
         if tmp_relaxed_timeout != -1:
-            record_relaxed(self)
+            record_relaxed(self, tmp_relaxed_timeout)
         return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
 
     def send_packed_command(self, command, check_health=True):
