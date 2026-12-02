@@ -171,7 +171,9 @@ class VectorSetCommands(CommandsProtocol):
         if attributes is not None:
             if isinstance(attributes, dict):
                 # transform attributes to json string
-                attributes_json = json.dumps(attributes, ensure_ascii=False)
+                attributes_json = json.dumps(attributes, ensure_ascii=False).encode(
+                    "utf-8"
+                )
             else:
                 attributes_json = attributes
             pieces.extend(["SETATTR", attributes_json])
@@ -499,7 +501,7 @@ class VectorSetCommands(CommandsProtocol):
             attributes_json = "{}"
         elif isinstance(attributes, dict):
             # transform attributes to json string
-            attributes_json = json.dumps(attributes, ensure_ascii=False)
+            attributes_json = json.dumps(attributes, ensure_ascii=False).encode("utf-8")
         else:
             attributes_json = attributes
 

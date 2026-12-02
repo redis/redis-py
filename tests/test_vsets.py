@@ -1318,4 +1318,4 @@ def test_dict_attributes_are_sent_as_utf8_not_escapes(method):
         else:
             vset.vsetattr("cities", "a", {"name": "Zürich"})
     sent = execute_command.call_args.args
-    assert '{"name": "Zürich"}' in sent
+    assert '{"name": "Zürich"}'.encode() in sent
