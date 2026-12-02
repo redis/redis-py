@@ -14,6 +14,7 @@ import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Literal
 
 import pytest
@@ -1087,6 +1088,7 @@ def connections_moved_expectation(
     timeline: Timeline,
     shards: int,
     connected_peers: Callable[[Any], frozenset[str]] = _connected_peers,
+    data_moves: bool = False,
 ) -> Expectation:
     """The operation moves the standalone endpoint to another node, and the client
     loses its connections.
@@ -1096,11 +1098,19 @@ def connections_moved_expectation(
     new node.
     The reconnects are expected dials: validate_connections does not count them,
     and validate checks that the client replaces each lost connection at most once.
-    shards is not used. The parameter is there so that both standalone
-    expectations take the same arguments.
+    shards is the number of shards behind the endpoint.
     connected_peers(client) returns the IPs the client is connected to.
     The default reads a sync client.
     The async suite passes its own.
+
+    data_moves is set when the operation also moves data.
+    A trigger such as maintenance_mode then fails over the moved shards first.
+    A moved shard's old master is made a replica.
+    It answers UNBLOCKED to every command blocked on it, before the endpoint moves.
+    The standalone client raises the reply as a ResponseError.
+    These errors are expected, as in connections_kept_expectation.
+    Each consumer of the blocking workload gets at most one UNBLOCKED for each shard.
+    An operation that only moves the endpoint demotes no master, so it expects none.
     """
 
     def reached(client) -> bool:
@@ -1137,7 +1147,14 @@ def connections_moved_expectation(
             f"other than {sorted(peers)} after the endpoint moved"
         )
 
-    return Expectation(reached, status, validate, expected_dials=expected_dials)
+    return Expectation(
+        reached,
+        status,
+        validate,
+        expected_dials=expected_dials,
+        expected_errors=_is_unblocked_by_failover if data_moves else None,
+        max_expected_errors=BLOCKING_CONSUMERS * shards if data_moves else 0,
+    )
 
 
 # The effect scenarios: each fault injector effect and the expectation the client
@@ -1161,8 +1178,8 @@ STANDALONE_EFFECT_EXPECTATIONS: dict[
     TopologyChangeStandaloneEffects.DATA_MOVEMENT_NO_CONN_DROP: (
         connections_kept_expectation
     ),
-    TopologyChangeStandaloneEffects.DATA_MOVEMENT_CONN_DROP: (
-        connections_moved_expectation
+    TopologyChangeStandaloneEffects.DATA_MOVEMENT_CONN_DROP: partial(
+        connections_moved_expectation, data_moves=True
     ),
     TopologyChangeStandaloneEffects.CONN_DROP: connections_moved_expectation,
 }
