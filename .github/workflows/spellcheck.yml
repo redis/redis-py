@@ -24,7 +24,7 @@ jobs:
           profile-region: us-east-1
           async: true
       - name: Check Spelling
-        uses: rojopolis/spellcheck-github-actions@0.68.0
+        uses: rojopolis/spellcheck-github-actions@1.0.0
         with:
           config_path: .github/spellcheck-settings.yml
           task_name: Markdown
