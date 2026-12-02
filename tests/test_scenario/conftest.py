@@ -46,10 +46,15 @@ DEFAULT_OSS_API_ENDPOINT_NAME = "maint-notifications-oss-api"
 # genuinely dead endpoint fails the run instead of hanging it.
 MULTI_DB_READY_TIMEOUT = 180
 MULTI_DB_READY_INTERVAL = 1
+# How long every Active-Active database must keep answering PING before a test starts.
+# After a long network failure, a database can answer once and then stall for a few
+# seconds while Redis Enterprise recovers it.
+MULTI_DB_STABLE_SECONDS = 10
 
 
 def wait_for_databases_reachable(client_class, urls, client_kwargs):
-    """Block until every Active-Active database answers PING.
+    """Block until every Active-Active database has answered PING for
+    MULTI_DB_STABLE_SECONDS.
 
     The Active-Active tests share one environment and each of them injects a network
     failure into it, so a test can start while the failure the previous one injected is
@@ -61,8 +66,17 @@ def wait_for_databases_reachable(client_class, urls, client_kwargs):
     A plain ``PING`` is the gate rather than a faithful replay of ``PingHealthCheck``:
     the failure these tests inject takes out a whole cluster, so gross reachability is
     the signal, and the client still runs its own health check afterwards.
+
+    One answer is not enough.
+    After a long network failure, a database can answer once and then stall for a few
+    seconds while it recovers.
+    So every database must answer each round for MULTI_DB_STABLE_SECONDS in a row.
+    A round with an unreachable database starts the count again.
+    client_kwargs should bound the PING by the health check timeout, so a database too
+    slow for the client's health check counts as unreachable.
     """
     deadline = monotonic() + MULTI_DB_READY_TIMEOUT
+    reachable_since = None
 
     while True:
         unreachable = {}
@@ -73,16 +87,23 @@ def wait_for_databases_reachable(client_class, urls, client_kwargs):
             if error is not None:
                 unreachable[url] = error
 
-        if not unreachable:
+        now = monotonic()
+
+        if unreachable:
+            reachable_since = None
+            logging.info("Waiting for Active-Active databases: %s", unreachable)
+        elif reachable_since is None:
+            reachable_since = now
+        elif now - reachable_since >= MULTI_DB_STABLE_SECONDS:
             return
 
-        if monotonic() >= deadline:
+        if now >= deadline:
             pytest.fail(
-                f"Active-Active databases still unreachable after "
-                f"{MULTI_DB_READY_TIMEOUT}s: {unreachable}"
+                f"Active-Active databases not reachable for "
+                f"{MULTI_DB_STABLE_SECONDS}s in a row after {MULTI_DB_READY_TIMEOUT}s: "
+                f"{unreachable or 'they answered, but not for long enough'}"
             )
 
-        logging.info("Waiting for Active-Active databases: %s", unreachable)
         sleep(MULTI_DB_READY_INTERVAL)
 
 
@@ -376,7 +397,12 @@ def r_multi_db(
     wait_for_databases_reachable(
         client_class,
         endpoint_config["endpoints"][:2],
-        {"username": username, "password": password},
+        {
+            "username": username,
+            "password": password,
+            "socket_timeout": health_check_timeout,
+            "socket_connect_timeout": health_check_timeout,
+        },
     )
 
     if maint_notifications_config is not None and (

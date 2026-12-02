@@ -26,6 +26,7 @@ from tests.test_scenario.conftest import (
     CLIENT_TIMEOUT,
     MULTI_DB_READY_INTERVAL,
     MULTI_DB_READY_TIMEOUT,
+    MULTI_DB_STABLE_SECONDS,
     RELAXED_TIMEOUT,
     _prepare_ssl_certificates,
     extract_cluster_fqdn,
@@ -40,12 +41,14 @@ from tests.test_asyncio.test_scenario.async_fault_injector_client import (
 
 
 async def wait_for_databases_reachable(client_class, urls, client_kwargs):
-    """Block until every Active-Active database answers PING.
+    """Block until every Active-Active database has answered PING for
+    MULTI_DB_STABLE_SECONDS.
 
     Async mirror of ``tests.test_scenario.conftest.wait_for_databases_reachable``; see
     that docstring for why the wait exists and why a plain ``PING`` is the gate.
     """
     deadline = monotonic() + MULTI_DB_READY_TIMEOUT
+    reachable_since = None
 
     while True:
         unreachable = {}
@@ -56,16 +59,23 @@ async def wait_for_databases_reachable(client_class, urls, client_kwargs):
             if error is not None:
                 unreachable[url] = error
 
-        if not unreachable:
+        now = monotonic()
+
+        if unreachable:
+            reachable_since = None
+            logging.info("Waiting for Active-Active databases: %s", unreachable)
+        elif reachable_since is None:
+            reachable_since = now
+        elif now - reachable_since >= MULTI_DB_STABLE_SECONDS:
             return
 
-        if monotonic() >= deadline:
+        if now >= deadline:
             pytest.fail(
-                f"Active-Active databases still unreachable after "
-                f"{MULTI_DB_READY_TIMEOUT}s: {unreachable}"
+                f"Active-Active databases not reachable for "
+                f"{MULTI_DB_STABLE_SECONDS}s in a row after {MULTI_DB_READY_TIMEOUT}s: "
+                f"{unreachable or 'they answered, but not for long enough'}"
             )
 
-        logging.info("Waiting for Active-Active databases: %s", unreachable)
         await asyncio.sleep(MULTI_DB_READY_INTERVAL)
 
 
@@ -404,7 +414,12 @@ async def r_multi_db(
     await wait_for_databases_reachable(
         client_class,
         endpoint_config["endpoints"][:2],
-        {"username": username, "password": password},
+        {
+            "username": username,
+            "password": password,
+            "socket_timeout": health_check_timeout,
+            "socket_connect_timeout": health_check_timeout,
+        },
     )
 
     if maint_notifications_config is not None and (
