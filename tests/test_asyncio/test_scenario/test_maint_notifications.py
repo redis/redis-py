@@ -1408,13 +1408,10 @@ class TestAsyncClusterClientPushNotificationsHandlingWithEffectTrigger(
         for conn in in_use_connections.values():
             if conn.should_reconnect():
                 marked_conns_for_reconnect += 1
-        # Async-specific: unlike the sync client (which marks only the src node's
-        # connection), the async NodesManager.set_nodes marks ALL preserved nodes'
-        # in-use connections for reconnect on every initialize() — the cluster
-        # topology refresh triggered while handling SMIGRATED defers disconnection
-        # via lazy reconnect since set_nodes is sync. So at least the src node's
-        # connection is marked; in practice every held connection is.
-        assert marked_conns_for_reconnect >= 1
+        # only one connection should be marked for reconnect: the one that
+        # belongs to the node at the src address of the maintenance. The
+        # topology refresh keeps the connections of the other nodes.
+        assert marked_conns_for_reconnect == 1
 
         logging.info("Releasing connections back to the pool...")
         for node, conn in in_use_connections.items():
@@ -1623,10 +1620,11 @@ class TestAsyncClusterClientPushNotificationsHandlingWithEffectTrigger(
         assert conn is not None
         assert conn.should_reconnect() is True
 
-        # Async-specific: the async NodesManager.set_nodes marks all preserved
-        # nodes' in-use connections for reconnect on initialize() (lazy reconnect,
-        # since set_nodes is sync), in addition to the removed node's connection.
-        # So at least the removed node's connection is marked; in practice all are.
+        # The connection of every node at the src address of an SMIGRATED is
+        # marked, the removed node's included. A remove can take several
+        # SMIGRATED notifications from different src nodes, so more than one
+        # connection can be marked. The topology refresh keeps the connections
+        # of the other nodes.
         marked_conns_for_reconnect = 0
         for conn in in_use_connections.values():
             if conn.should_reconnect():

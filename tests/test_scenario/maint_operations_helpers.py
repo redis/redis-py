@@ -8,6 +8,7 @@ async suite shares them. The async base class is in
 tests/test_asyncio/test_scenario/async_maint_operations_helpers.py.
 """
 
+import bisect
 import logging
 import os
 import time
@@ -102,6 +103,9 @@ MAX_TRANSITION_ERROR_RATIO = 0.005
 # A node that keeps its shards needs no new connection; this covers a worker that
 # happens to need one more connection to it while the load shifts.
 STABLE_NODE_DIAL_SLACK = WORKERS
+# A command the old topology routed can still dial a node after the client dropped
+# it, one per worker. Any more means the client keeps sending commands there.
+DROPPED_NODE_DIAL_SLACK = WORKERS
 # A node that joins starts with no connections, and each worker needs at most one.
 JOINING_NODE_MAX_DIALS = 2 * WORKERS + 5
 MAX_DIALS_PER_SECOND = 2 * WORKERS + 5
@@ -498,6 +502,15 @@ def validate_connections(
             f"which kept its shards (at most {STABLE_NODE_DIAL_SLACK})"
         )
 
+    # The client sends a node it dropped no new commands, so it opens no new
+    # connections to it beyond the commands in flight.
+    dropped_dials = _dials_to_dropped_nodes(monitor, after_warmup, end)
+    for address, dials in dropped_dials.items():
+        assert dials <= DROPPED_NODE_DIAL_SLACK, (
+            f"{dials} new connections to node {address} after the client dropped "
+            f"it from its topology (at most {DROPPED_NODE_DIAL_SLACK})"
+        )
+
     peak, peak_at = monitor.peak_second("dial", after_warmup, end, expected_dials)
     assert peak <= MAX_DIALS_PER_SECOND, (
         f"{peak} new connections in one second (at most {MAX_DIALS_PER_SECOND}), "
@@ -539,6 +552,40 @@ def validate_connections(
         assert refreshes <= limit, (
             f"{refreshes} topology refreshes during {name} (at most {limit:.0f})"
         )
+
+
+def _dials_to_dropped_nodes(
+    monitor: ClientMonitor, start: float, end: float
+) -> dict[str, int]:
+    """Count, by node, the dials between start and end to a node the client dropped.
+
+    A dial counts when an earlier snapshot had its node, and neither snapshot
+    around the dial has it.
+    - The snapshot after the dial matters for a node that rejoins: the client
+      dials it before the sampler sees it back.
+    - The dials of a topology refresh do not count. A refresh dials the startup
+      nodes, a dropped one included, and the refreshes are bounded on their own.
+    """
+    snapshots = monitor.snapshots
+    times = [snapshot.at for snapshot in snapshots]
+    first_seen: dict[str, float] = {}
+    for snapshot in snapshots:
+        for name in snapshot.connections:
+            first_seen.setdefault(name, snapshot.at)
+    dials: dict[str, int] = defaultdict(int)
+    for event in monitor.events("dial", start=start, end=end):
+        address = event.address
+        if event.in_refresh or address not in first_seen:
+            continue
+        i = bisect.bisect_right(times, event.at)
+        if i == 0 or i == len(snapshots) or first_seen[address] > event.at:
+            continue
+        if (
+            address not in snapshots[i - 1].connections
+            and address not in snapshots[i].connections
+        ):
+            dials[address] += 1
+    return dict(dials)
 
 
 def reconnects_settled(monitor: ClientMonitor, node: str) -> bool:

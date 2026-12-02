@@ -142,13 +142,20 @@ class ClusterNotificationsScenarioBase(
         # handle it before the checks.
         self._consume_pending_notifications(run.client)
         super()._validate_client_state(run)
+        # Every node is checked, so a failure names all the nodes left out of
+        # their default state, not only the first one.
+        failures: list[str] = []
         for node in list(run.client.nodes_manager.nodes_cache.values()):
             if node.redis_connection is not None:
-                self._validate_default_state(
-                    node.redis_connection,
-                    expected_matching_conns_count="all",
-                    configured_timeout=NOTIFICATIONS_SOCKET_TIMEOUT,
-                )
+                try:
+                    self._validate_default_state(
+                        node.redis_connection,
+                        expected_matching_conns_count="all",
+                        configured_timeout=NOTIFICATIONS_SOCKET_TIMEOUT,
+                    )
+                except AssertionError as e:
+                    failures.append(f"Node {node.name}: {e}")
+        assert not failures, "\n".join(failures)
 
     def _consume_pending_notifications(self, client: RedisCluster):
         """Read the notifications left in the buffers of the client's connections."""

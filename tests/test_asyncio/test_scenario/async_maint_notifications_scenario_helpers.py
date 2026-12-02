@@ -124,8 +124,15 @@ class AsyncClusterNotificationsScenarioBase(
         await self._consume_pending_notifications(run.client)
         await self._wait_for_notification_tasks(run.client)
         await super()._validate_client_state(run)
+        # Every node is checked, so a failure names all the nodes left out of
+        # their default state, not only the first one.
+        failures: list[str] = []
         for node in list(run.client.nodes_manager.nodes_cache.values()):
-            self._validate_node_default_state(node)
+            try:
+                self._validate_node_default_state(node)
+            except AssertionError as e:
+                failures.append(str(e))
+        assert not failures, "\n".join(failures)
 
     async def _wait_for_notification_tasks(self, client: RedisCluster):
         """Wait for the client's background tasks that handle notifications."""
