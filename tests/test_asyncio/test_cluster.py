@@ -13676,6 +13676,28 @@ class TestClusterPubSubWithMocks:
         # Not connected, so the node is not reported unclosed when collected
         connection.is_connected = False
 
+    async def test_aclose_takes_the_pubsub_lock_before_the_shard_state_lock(
+        self,
+    ) -> None:
+        """
+        A re-auth rotation holds _lock and, on reconnect, waits for
+        _shard_state_lock. aclose() must take the locks in the same order, or
+        the two deadlock.
+        """
+        cluster = Mock()
+        pubsub = self._make_pubsub(cluster)
+
+        async with pubsub._lock:
+            closing = asyncio.ensure_future(pubsub.aclose())
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not closing.done()
+            # aclose() is parked on _lock, so it must not hold the shard lock.
+            await asyncio.wait_for(pubsub._shard_state_lock.acquire(), timeout=1.0)
+            pubsub._shard_state_lock.release()
+
+        await asyncio.wait_for(closing, timeout=1.0)
+
     async def test_init_without_node_has_no_connection_pool(self) -> None:
         """
         __init__ without a node must defer connection_pool creation until

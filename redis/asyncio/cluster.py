@@ -3039,8 +3039,8 @@ class ClusterNode:
                     await conn.retry.call_with_retry(
                         lambda: conn.read_response(),
                         lambda error: self._mock(error),
-                        is_retryable=lambda error: not isinstance(
-                            error, AuthenticationError
+                        is_retryable=lambda error: (
+                            not isinstance(error, AuthenticationError)
                         ),
                     )
                 except AuthenticationError as e:
@@ -6923,11 +6923,14 @@ class ClusterPubSub(PubSub):
         # sunsubscribe / get_sharded_message / reinitialize_shard_
         # subscriptions, which all mutate shard_channels,
         # _shard_channel_to_node, and node_pubsub_mapping under this lock.
-        # Without it, super().aclose() rebinds shard_channels and
+        # Without it, _aclose_locked() rebinds shard_channels and
         # pending_unsubscribe_shard_channels in parallel with a concurrent
         # user-coroutine mutation that resumes during one of the awaits
         # below, silently dropping subscription intent.
-        async with self._shard_state_lock:
+        # Take _lock before _shard_state_lock: _re_auth_async holds _lock and
+        # its reconnect replays shard subscriptions, which wait for
+        # _shard_state_lock. The opposite order deadlocks with a rotation.
+        async with self._lock, self._shard_state_lock:
             self._reconcile_tasks.clear()
             # Close all shard pubsub instances first, under the per-node I/O
             # lock so the socket is not torn down beneath a concurrent bounded
@@ -6958,12 +6961,11 @@ class ClusterPubSub(PubSub):
             self._pubsubs_generator = type(self)._pubsubs_generator(  # type: ignore[method-assign]
                 self
             )
-            # Let parent handle self.connection disconnect under the lock
-            # (includes disconnect, release to pool, and clearing
-            # self.connection)
-            await super().aclose()
+            # Let parent disconnect self.connection, release it to the pool and
+            # clear it. _lock is already held, so skip its locking wrapper.
+            await self._aclose_locked()
             # Clear the reverse index so a reused instance doesn't route
-            # against stale mappings. super().aclose() has already cleared
+            # against stale mappings. _aclose_locked() has already cleared
             # shard_channels.
             self._shard_channel_to_node.clear()
 
