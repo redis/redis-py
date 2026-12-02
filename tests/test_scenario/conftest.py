@@ -527,14 +527,21 @@ def get_standalone_client_maint_notifications(
     endpoints_config,
     protocol: int = 3,
     enable_maintenance_notifications: bool = True,
-    endpoint_type: Optional[EndpointType] = None,
+    endpoint_type: EndpointType | None = None,
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
     auth_ssl_client_certs: bool = False,
-    socket_timeout: Optional[float] = None,
+    socket_timeout: float | None = None,
+    socket_connect_timeout: float | None = None,
+    host_config: str | None = None,
 ):
-    """Create Redis stanalone client with maintenance notifications enabled."""
+    """Create a Redis standalone client for the database.
+
+    enable_maintenance_notifications turns maintenance notifications on or off.
+    host_config replaces the host of the endpoint URL, for example with the
+    database's DNS name.
+    """
     # Get credentials from the configuration
     username = endpoints_config.get("username")
     password = endpoints_config.get("password")
@@ -545,7 +552,7 @@ def get_standalone_client_maint_notifications(
         raise ValueError("No endpoints found in configuration")
 
     parsed = urlparse(endpoints[0])
-    host = parsed.hostname
+    host = parsed.hostname if host_config is None else host_config
     port = parsed.port
 
     if not host:
@@ -583,6 +590,7 @@ def get_standalone_client_maint_notifications(
         host=host,
         port=port,
         socket_timeout=CLIENT_TIMEOUT if socket_timeout is None else socket_timeout,
+        socket_connect_timeout=socket_connect_timeout,
         username=username,
         password=password,
         protocol=protocol,  # RESP3 required for push notifications
@@ -591,7 +599,8 @@ def get_standalone_client_maint_notifications(
         **tls_kwargs,
     )
     logging.info(
-        "Redis standalone client created with maintenance notifications enabled"
+        "Redis standalone client created with maintenance notifications "
+        f"{'enabled' if enable_maintenance_notifications else 'disabled'}"
     )
 
     return client
@@ -601,13 +610,14 @@ def get_cluster_client_maint_notifications(
     endpoints_config,
     protocol: int = 3,
     enable_maintenance_notifications: bool = True,
-    endpoint_type: Optional[EndpointType] = None,
+    endpoint_type: EndpointType | None = None,
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
     auth_ssl_client_certs: bool = False,
-    socket_timeout: Optional[float] = None,
-    socket_connect_timeout: Optional[float] = None,
+    socket_timeout: float | None = None,
+    socket_connect_timeout: float | None = None,
+    dynamic_startup_nodes: bool = True,
 ):
     """Create Redis cluster client with maintenance notifications enabled."""
     # Get credentials from the configuration
@@ -666,9 +676,13 @@ def get_cluster_client_maint_notifications(
         protocol=protocol,  # RESP3 required for push notifications
         maint_notifications_config=maintenance_config,
         retry=retry,
+        dynamic_startup_nodes=dynamic_startup_nodes,
         **tls_kwargs,
     )
-    logging.info("Redis cluster client created with maintenance notifications enabled")
+    logging.info(
+        "Redis cluster client created with maintenance notifications "
+        f"{'enabled' if enable_maintenance_notifications else 'disabled'}"
+    )
     logging.info(
         f"Cluster working with the following nodes: {[(node.name, node.server_type) for node in client.get_nodes()]}"
     )

@@ -4,10 +4,12 @@ These tests exercise the pure-Python parsing logic and do not require a
 running Redis server, so they live in the ``fixed_client`` test group.
 """
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from redis import Redis
+from redis.asyncio import Redis as AsyncRedis
 from redis.commands.search import Search
 from redis.commands.search.aggregation import AggregateRequest
 from redis.commands.search.query import Query
@@ -216,6 +218,73 @@ def _make_search():
 
 
 @pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "query, kwargs, expected_args",
+    [
+        pytest.param(
+            AggregateRequest("@price:[$min +inf]").scorer("BM25").dialect(2),
+            {"query_params": {"min": 10}},
+            (
+                "AGGREGATE",
+                "LIMITED",
+                "QUERY",
+                "@price:[$min +inf]",
+                "SCORER",
+                "BM25",
+                "DIALECT",
+                "2",
+                "PARAMS",
+                2,
+                "min",
+                10,
+            ),
+            id="aggregate-with-params",
+        ),
+        pytest.param(
+            AggregateRequest("*").scorer("BM25").dialect(2),
+            {},
+            ("AGGREGATE", "LIMITED", "QUERY", "*", "SCORER", "BM25", "DIALECT", "2"),
+            id="aggregate-without-params",
+        ),
+        pytest.param(
+            Query("@price:[$min +inf]").dialect(2),
+            {"query_params": {"min": 10}},
+            (
+                "SEARCH",
+                "LIMITED",
+                "QUERY",
+                "@price:[$min +inf]",
+                "DIALECT",
+                2,
+                "LIMIT",
+                0,
+                10,
+                "PARAMS",
+                2,
+                "min",
+                10,
+            ),
+            id="search-with-params",
+        ),
+    ],
+)
+class TestProfileCommand:
+    def test_profile(self, query, kwargs, expected_args):
+        client = Redis(protocol=3)
+        with patch.object(client, "execute_command", return_value={}) as execute:
+            client.ft().profile(query, limited=True, **kwargs)
+
+        execute.assert_called_once_with("FT.PROFILE", "idx", *expected_args)
+
+    async def test_async_profile(self, query, kwargs, expected_args):
+        client = AsyncRedis(protocol=3)
+        with patch.object(client, "execute_command", return_value={}) as execute:
+            await client.ft().profile(query, limited=True, **kwargs)
+
+        execute.assert_awaited_once_with("FT.PROFILE", "idx", *expected_args)
+
+
+@pytest.mark.fixed_client
 class TestParseAggregateResp3:
     """Regression tests for ``SearchCommands._parse_aggregate_resp3``.
 
@@ -286,6 +355,21 @@ class TestParseAggregateResp3:
         assert out.cursor is not None
         assert out.cursor.cid == 42
         assert out.rows == [[b"a", b"1"], [b"a", b"2"]]
+
+    def test_null_extra_attributes_row_is_none(self):
+        """A document expiring before the field load gets a null field map,
+        which stays ``None`` as on RESP2. A missing key is an empty row."""
+        res = {
+            b"total_results": 3,
+            b"results": [
+                {b"extra_attributes": {b"title": b"still here"}},
+                {b"extra_attributes": None},
+                {},
+            ],
+        }
+        out = _make_search()._parse_aggregate_resp3(res, query=self._request())
+        assert out.total == 3
+        assert out.rows == [[b"title", b"still here"], None, []]
 
     def test_empty_or_none_response(self):
         """``None`` and an empty dict both yield an empty AggregateResult."""
