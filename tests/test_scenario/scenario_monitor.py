@@ -34,6 +34,7 @@ except ImportError:
     psutil = None
 
 from redis import Redis, RedisCluster
+from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio import RedisCluster as AsyncRedisCluster
 from redis.cluster import NodesManager
 from redis.connection import AbstractConnection, Connection, SSLConnection
@@ -626,7 +627,7 @@ def inject_auth_outage(monkeypatch, outage: AuthOutage):
 # The helpers below treat it as the client's only primary.
 
 
-def _endpoint(client: Redis) -> str:
+def _endpoint(client: Redis | AsyncRedis) -> str:
     """The "host:port" of a standalone client's endpoint.
 
     It is the same address that the client's connections and the instrument()
@@ -636,8 +637,10 @@ def _endpoint(client: Redis) -> str:
     return f"{kwargs['host']}:{kwargs['port']}"
 
 
-def _primaries(client: Redis | RedisCluster | AsyncRedisCluster) -> set[str]:
-    if isinstance(client, Redis):
+def _primaries(
+    client: Redis | AsyncRedis | RedisCluster | AsyncRedisCluster,
+) -> set[str]:
+    if isinstance(client, (Redis, AsyncRedis)):
         return {_endpoint(client)}
     return {node.name for node in client.get_primaries()}
 
@@ -648,7 +651,7 @@ def _slot_owners(client: RedisCluster | AsyncRedisCluster) -> set[str]:
     }
 
 
-def _slot_map(client: RedisCluster) -> dict[int, str]:
+def _slot_map(client: RedisCluster | AsyncRedisCluster) -> dict[int, str]:
     """slot -> the name of the node that owns it, in the client's slot map."""
     return {
         slot: nodes[0].name

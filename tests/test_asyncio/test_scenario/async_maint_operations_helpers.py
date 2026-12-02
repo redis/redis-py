@@ -1,6 +1,7 @@
-"""The async scenario base class of the maintenance operation tests with
-maintenance notifications disabled. The thresholds and the validations are shared
-with the sync suite, in tests/test_scenario/maint_operations_helpers.py.
+"""The async scenario base classes of the maintenance operation tests with
+maintenance notifications disabled. The thresholds, the validations and the
+expectations are shared with the sync suite, in
+tests/test_scenario/maint_operations_helpers.py.
 """
 
 import asyncio
@@ -12,12 +13,13 @@ from typing import Any, Awaitable, Callable, Literal
 import pytest
 import pytest_asyncio
 
-from redis.asyncio import RedisCluster
+from redis.asyncio import Redis, RedisCluster
 from tests.test_asyncio.test_scenario.async_fault_injector_client import (
     AsyncFaultInjectorClient,
 )
 from tests.test_asyncio.test_scenario.async_scenario_monitor import (
     AsyncClientMonitor,
+    _connected_peers,
     _open_sockets,
     _snapshot,
     instrument,
@@ -28,36 +30,52 @@ from tests.test_asyncio.test_scenario.async_scenario_workloads import (
 )
 from tests.test_asyncio.test_scenario.conftest import (
     get_async_cluster_client_maint_notifications,
+    get_async_standalone_client_maint_notifications,
 )
 from tests.test_asyncio.test_scenario.test_maint_notifications import (
     TestAsyncPushNotificationsBase,
 )
+from tests.test_scenario.conftest import CLIENT_TIMEOUT
+from tests.test_scenario.fault_injector_client import (
+    SlotMigrateEffects,
+    TopologyChangeStandaloneEffects,
+)
+from tests.test_scenario.maint_notifications_helpers import KeyGenerationHelpers
 from tests.test_scenario.maint_operations_helpers import (
+    CLUSTER_EFFECT_EXPECTATIONS,
     MIN_RECOVERED_THROUGHPUT_RATIO,
     NODE_MAINTENANCE_ACTIVE_TIMEOUT,
     NODE_MAINTENANCE_OP_TIMEOUT,
+    OPERATE_SECONDS,
     RECOVERY_TIMEOUT,
     SCENARIO_WORKLOADS,
+    STANDALONE_EFFECT_EXPECTATIONS,
     STEADY_SECONDS,
     WARMUP_EXTRA_SECONDS,
     WARMUP_SECONDS,
     WORKERS,
+    Expectation,
     log_summary,
     missing_connections,
+    slots_moved_expectation,
+    throughput_status,
     validate_connections,
     validate_errors,
+    validate_expected_errors,
     validate_final_state,
     validate_held_connections,
     validate_notifications_disabled,
     validate_process_sockets,
     validate_slot_coverage,
     validate_slots,
+    validate_standalone_notifications_disabled,
 )
 from tests.test_scenario.scenario_monitor import (
     Timeline,
     _Event,
     _now,
     _primaries,
+    _slot_map,
     bound_to,
     process_sockets_to,
     unattributed_events,
@@ -70,7 +88,7 @@ class AsyncWorkloadRun:
     """The async counterpart of WorkloadRun in the sync suite."""
 
     name: str
-    client: RedisCluster
+    client: Redis | RedisCluster
     monitor: AsyncClientMonitor
     app: AsyncScenarioApp
     baseline: float = 0.0
@@ -86,10 +104,16 @@ async def collect_async_failure(
         failures.append(f"[{workload}] {e}")
 
 
-class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
+class AsyncMaintScenarioBase(TestAsyncPushNotificationsBase):
     """Runs a scenario: the app in the background, operations in the main task.
 
-    The async counterpart of ClusterMaintScenarioBase in the sync suite.
+    The async counterpart of MaintScenarioBase in the sync suite.
+    The subclasses AsyncClusterMaintScenarioBase and
+    AsyncStandaloneMaintScenarioBase supply the client-specific parts:
+    - _new_client creates the client.
+    - _worker_keys picks the keys of each worker.
+    - _validate_client_state checks the client at the end.
+    - _effect_expectation says what the client must see after an effect.
     """
 
     @pytest_asyncio.fixture(autouse=True)
@@ -101,6 +125,7 @@ class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
         self._endpoint_config = None
         self._runs: list[AsyncWorkloadRun] = []
         self._timeline = Timeline()
+        self._db_config: dict[str, Any] = {}
         self._db_port = 0
         self._nodes_in_maintenance: set[int] = set()
 
@@ -137,13 +162,14 @@ class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
         self,
         monkeypatch,
         db_config: dict[str, Any],
-        dynamic_startup_nodes: bool,
+        **client_kwargs,
     ) -> list[AsyncWorkloadRun]:
         """Create a new database and a client per workload, start the apps and the
         monitors, and warm up.
 
         Returns the workload runs. Each client serves its workload for the whole
         scenario.
+        client_kwargs are passed to _new_client.
         """
         # A database of its own: a unique name and a port RE picks, so nothing an
         # earlier test left behind affects this one.
@@ -153,6 +179,7 @@ class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
         }
         db_config.pop("port", None)
         self._bdb_name = db_config["name"]
+        self._db_config = db_config
         self._endpoint_config = await self.create_db(self._fault_injector, db_config)
         # Every new connection, also to a node that returns from maintenance, must
         # pass AUTH, as in the drill. The fault injector gives every database it
@@ -166,7 +193,7 @@ class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
         # connects and refresh.
         instrument(monkeypatch)
         for name in SCENARIO_WORKLOADS:
-            self._runs.append(await self._new_run(name, dynamic_startup_nodes))
+            self._runs.append(await self._new_run(name, **client_kwargs))
 
         self._timeline = Timeline()
         for run in self._runs:
@@ -204,29 +231,40 @@ class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
                 f"workers still lack: {missing}"
             )
 
-    async def _new_run(
-        self, workload: str, dynamic_startup_nodes: bool
-    ) -> AsyncWorkloadRun:
+    async def _new_client(self, **client_kwargs) -> Redis | RedisCluster:
+        """A client of the database with maintenance notifications disabled."""
+        raise NotImplementedError
+
+    def _worker_keys(
+        self, client: Redis | RedisCluster, prefix: str, index: int
+    ) -> list[str]:
+        """The keys of worker number index (of WORKERS), named with prefix."""
+        raise NotImplementedError
+
+    async def _validate_client_state(self, run: AsyncWorkloadRun):
+        """Check the client's state at the end, after its monitor has stopped."""
+        raise NotImplementedError
+
+    def _effect_expectation(
+        self,
+        effect: SlotMigrateEffects | TopologyChangeStandaloneEffects,
+        before: set[str],
+    ) -> Expectation:
+        """What the client must see after effect.
+
+        before is the result of _common_primaries() from before the operation.
+        """
+        raise NotImplementedError
+
+    async def _new_run(self, workload: str, **client_kwargs) -> AsyncWorkloadRun:
         monitor = AsyncClientMonitor(lambda: _snapshot(client), workload)
         with bound_to(monitor):
-            client = get_async_cluster_client_maint_notifications(
-                endpoints_config=self._endpoint_config,
-                enable_maintenance_notifications=False,
-                dynamic_startup_nodes=dynamic_startup_nodes,
-            )
-            # The async cluster discovers its topology lazily.
-            await client.initialize()
-        validate_notifications_disabled(client)
+            client = await self._new_client(**client_kwargs)
         app = AsyncScenarioApp(
             client,
             ASYNC_WORKLOAD_CLASSES[workload](),
             [
-                keys_on_every_primary(
-                    client,
-                    prefix=f"maint_{workload}_{index}",
-                    index=index,
-                    workers=WORKERS,
-                )
+                self._worker_keys(client, f"maint_{workload}_{index}", index)
                 for index in range(WORKERS)
             ],
             monitor,
@@ -258,7 +296,7 @@ class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
 
     async def _wait_for_recovery(
         self,
-        condition: Callable[[RedisCluster], bool],
+        condition: Callable[[Redis | RedisCluster], bool],
         status: Callable[[AsyncWorkloadRun], str],
     ) -> float:
         """Wait until condition(client) holds and the throughput is back, for every
@@ -323,12 +361,7 @@ class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
                     await run.app.validate()
                     validate_connections(run.monitor, timeline, expected_dials)
                     validate_held_connections(run.monitor, timeline)
-                    validate_slot_coverage(run.monitor, timeline)
-                    validate_final_state(run.monitor)
-                    validate_slots(run.client)
-                    assert await run.client.ping(target_nodes=RedisCluster.PRIMARIES), (
-                        "A primary did not answer PING at the end"
-                    )
+                    await self._validate_client_state(run)
                 if validate_run is not None:
                     validate_run(run)
 
@@ -368,18 +401,19 @@ class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
         if failures:
             pytest.fail("\n".join(failures))
 
-    async def _track_failed_enter(self, action_id: str):
+    async def _track_failed_enter(self, action_id: str, key: str = "node_id"):
         """Hand the node of a failed 'enter' to the cleanup.
 
         An 'enter' that fails may have put its node in maintenance already. The
         fault injector names that node in the output of the failed action.
+        key is the name of the output field that holds the node.
         """
         try:
             status = await self._fault_injector.get_action_status(action_id)
         except Exception as e:
             logging.error(f"Failed to read the node of the failed maintenance: {e}")
             return
-        node_id = (status.get("output") or {}).get("node_id")
+        node_id = (status.get("output") or {}).get(key)
         if node_id is not None:
             self._nodes_in_maintenance.add(node_id)
 
@@ -411,3 +445,195 @@ class AsyncClusterMaintScenarioBase(TestAsyncPushNotificationsBase):
         else:
             self._nodes_in_maintenance.discard(node_id)
         return output
+
+    async def _run_trigger(
+        self,
+        effect: SlotMigrateEffects | TopologyChangeStandaloneEffects,
+        trigger: str,
+    ) -> dict:
+        """Cause effect with trigger through the fault injector, and wait until the
+        action is done.
+
+        If the trigger leaves a node in maintenance, the node is handed to the
+        cleanup. The cleanup takes it out of maintenance after the database is
+        deleted.
+        """
+        action_id = await self._fault_injector.trigger_effect(
+            self._endpoint_config, effect, trigger
+        )
+        try:
+            result = await self._fault_injector.get_operation_result(
+                action_id, timeout=NODE_MAINTENANCE_OP_TIMEOUT
+            )
+        except pytest.fail.Exception:
+            if trigger == "maintenance_mode":
+                await self._track_failed_enter(action_id, key="source_node")
+            raise
+        logging.info(f"{effect.value} {trigger} result: {result}")
+        output = result.get("output", {})
+        if output.get("maintenance_mode") == "on":
+            self._nodes_in_maintenance.add(output["source_node"])
+        return output
+
+    async def _run_operation(
+        self, name: str, operate: Callable[[set[str]], Awaitable[Expectation]]
+    ):
+        """Run one operation, keep the app running for OPERATE_SECONDS, and finish
+        the scenario.
+
+        Call _start_app first, so the app is running.
+        operate(before) runs the operation and returns the Expectation the client
+        must meet. before is the result of _common_primaries() from before the
+        operation.
+        """
+        timeline = self._timeline
+        before = self._common_primaries()
+
+        with timeline.operation(name) as op:
+            expectation = await operate(before)
+        op.settled = await self._wait_for_recovery(
+            expectation.reached,
+            lambda run: (
+                f"{expectation.status(run.client)}, "
+                + throughput_status(run.app.stats, run.baseline)
+            ),
+        )
+        for run in self._runs:
+            logging.info(f"[{run.name}] After {name}: {expectation.status(run.client)}")
+        logging.info(f"Operating for {OPERATE_SECONDS}s")
+        await asyncio.sleep(OPERATE_SECONDS)
+
+        def validate_run(run: AsyncWorkloadRun):
+            expectation.validate(run.monitor, timeline)
+            if expectation.expected_errors is not None:
+                validate_expected_errors(
+                    run.app.stats,
+                    timeline,
+                    expectation.expected_errors,
+                    expectation.max_expected_errors,
+                )
+
+        await self._finish(
+            expectation.expected_errors,
+            validate_run,
+            expectation.expected_dials,
+        )
+
+    async def _run_effect(
+        self,
+        effect: SlotMigrateEffects | TopologyChangeStandaloneEffects,
+        trigger: str,
+    ):
+        """Run one fault injector effect, caused by trigger, as the scenario's
+        only operation. See _run_operation."""
+
+        async def operate(before: set[str]) -> Expectation:
+            # Built before the trigger runs, so it records what the client saw
+            # before the effect.
+            expectation = self._effect_expectation(effect, before)
+            await self._run_trigger(effect, trigger)
+            return expectation
+
+        await self._run_operation(f"{effect.value} by {trigger}", operate)
+
+
+class AsyncClusterMaintScenarioBase(AsyncMaintScenarioBase):
+    """Runs a scenario against async cluster clients (the OSS Cluster API).
+
+    The async counterpart of ClusterMaintScenarioBase in the sync suite.
+    """
+
+    async def _new_client(self, dynamic_startup_nodes: bool = True) -> RedisCluster:
+        client = get_async_cluster_client_maint_notifications(
+            endpoints_config=self._endpoint_config,
+            enable_maintenance_notifications=False,
+            dynamic_startup_nodes=dynamic_startup_nodes,
+        )
+        # The async cluster discovers its topology lazily.
+        await client.initialize()
+        validate_notifications_disabled(client)
+        return client
+
+    def _worker_keys(self, client: RedisCluster, prefix: str, index: int) -> list[str]:
+        return keys_on_every_primary(
+            client, prefix=prefix, index=index, workers=WORKERS
+        )
+
+    async def _validate_client_state(self, run: AsyncWorkloadRun):
+        validate_slot_coverage(run.monitor, self._timeline)
+        validate_final_state(run.monitor)
+        validate_slots(run.client)
+        assert await run.client.ping(target_nodes=RedisCluster.PRIMARIES), (
+            "A primary did not answer PING at the end"
+        )
+
+    def _common_slot_map(self) -> dict[int, str]:
+        """The slot map every client holds; they must all hold the same."""
+        maps = {run.name: _slot_map(run.client) for run in self._runs}
+        common = next(iter(maps.values()))
+        assert all(m == common for m in maps.values()), (
+            f"The clients hold different slot maps: {sorted(maps)}"
+        )
+        return common
+
+    def _effect_expectation(
+        self, effect: SlotMigrateEffects, before: set[str]
+    ) -> Expectation:
+        if effect == SlotMigrateEffects.SLOT_SHUFFLE:
+            return slots_moved_expectation(before, self._common_slot_map())
+        return CLUSTER_EFFECT_EXPECTATIONS[effect](before)
+
+
+class AsyncStandaloneMaintScenarioBase(AsyncMaintScenarioBase):
+    """Runs a scenario against async standalone clients.
+
+    The async counterpart of StandaloneMaintScenarioBase in the sync suite.
+    A standalone database has one proxy endpoint and no OSS Cluster API.
+    The client connects by the endpoint's DNS name. With maintenance notifications
+    disabled, DNS is the only way the client learns that the endpoint moved to
+    another node.
+    """
+
+    async def _new_client(self) -> Redis:
+        dns_name = self._endpoint_config["raw_endpoints"][0].get("dns_name")
+        assert dns_name, (
+            f"The database endpoint has no DNS name: {self._endpoint_config}"
+        )
+        client = get_async_standalone_client_maint_notifications(
+            endpoints_config=self._endpoint_config,
+            enable_maintenance_notifications=False,
+            socket_connect_timeout=CLIENT_TIMEOUT,
+            host_config=dns_name,
+        )
+        validate_standalone_notifications_disabled(client)
+        return client
+
+    def _worker_keys(self, client: Redis, prefix: str, index: int) -> list[str]:
+        # One key in each shard's slot range, so every shard behind the endpoint
+        # gets load.
+        return KeyGenerationHelpers.generate_keys_for_all_shards(
+            self._db_config.get("shards_count", 1), prefix
+        )
+
+    async def _validate_client_state(self, run: AsyncWorkloadRun):
+        validate_final_state(run.monitor)
+        assert await run.client.ping(), "The endpoint did not answer PING at the end"
+
+    def _common_peers(self) -> frozenset[str]:
+        """The IPs every client is connected to; they must all be the same."""
+        peers = {run.name: _connected_peers(run.client) for run in self._runs}
+        common = next(iter(peers.values()))
+        assert all(p == common for p in peers.values()), (
+            f"The clients are connected to different nodes: {peers}"
+        )
+        return common
+
+    def _effect_expectation(
+        self, effect: TopologyChangeStandaloneEffects, before: set[str]
+    ) -> Expectation:
+        return STANDALONE_EFFECT_EXPECTATIONS[effect](
+            self._common_peers(),
+            self._timeline,
+            self._db_config.get("shards_count", 1),
+            connected_peers=_connected_peers,
+        )
