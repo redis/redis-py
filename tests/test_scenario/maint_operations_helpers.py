@@ -20,6 +20,7 @@ import pytest
 
 from redis import Redis, RedisCluster
 from redis._parsers.base import DEMOTED_MASTER_UNBLOCKED_ERROR
+from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio import RedisCluster as AsyncRedisCluster
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS
 from redis.exceptions import AuthenticationError
@@ -635,7 +636,7 @@ def validate_notifications_disabled(client: RedisCluster | AsyncRedisCluster):
     )
 
 
-def validate_standalone_notifications_disabled(client: Redis):
+def validate_standalone_notifications_disabled(client: Redis | AsyncRedis):
     """The standalone client runs without maintenance notifications."""
     pool = client.connection_pool
     assert not pool.maint_notifications_enabled(), (
@@ -909,7 +910,10 @@ def _is_unblocked_by_failover(error: CommandError) -> bool:
 
 
 def connections_kept_expectation(
-    peers: frozenset[str], timeline: Timeline, shards: int
+    peers: frozenset[str],
+    timeline: Timeline,
+    shards: int,
+    connected_peers: Callable[[Any], frozenset[str]] = _connected_peers,
 ) -> Expectation:
     """The operation moves data behind the standalone endpoint, and the client
     keeps its connections.
@@ -919,6 +923,9 @@ def connections_kept_expectation(
     timeline is not used. The parameter is there so that both standalone
     expectations take the same arguments.
     shards is the number of shards behind the endpoint.
+    connected_peers(client) returns the IPs the client is connected to.
+    The default reads a sync client.
+    The async suite passes its own.
 
     A moved shard's old master is made a replica.
     It answers UNBLOCKED to every command blocked on it, such as a BLPOP.
@@ -934,9 +941,7 @@ def connections_kept_expectation(
         return True
 
     def status(client) -> str:
-        return (
-            f"connected to {sorted(_connected_peers(client))}, before {sorted(peers)}"
-        )
+        return f"connected to {sorted(connected_peers(client))}, before {sorted(peers)}"
 
     def validate(monitor: ClientMonitor, timeline: Timeline):
         start, end = timeline.transition_windows()[-1]
@@ -960,7 +965,10 @@ def connections_kept_expectation(
 
 
 def connections_moved_expectation(
-    peers: frozenset[str], timeline: Timeline, shards: int
+    peers: frozenset[str],
+    timeline: Timeline,
+    shards: int,
+    connected_peers: Callable[[Any], frozenset[str]] = _connected_peers,
 ) -> Expectation:
     """The operation moves the standalone endpoint to another node, and the client
     loses its connections.
@@ -972,16 +980,17 @@ def connections_moved_expectation(
     and validate checks that the client replaces each lost connection at most once.
     shards is not used. The parameter is there so that both standalone
     expectations take the same arguments.
+    connected_peers(client) returns the IPs the client is connected to.
+    The default reads a sync client.
+    The async suite passes its own.
     """
 
     def reached(client) -> bool:
-        current = _connected_peers(client)
+        current = connected_peers(client)
         return bool(current) and not current & peers
 
     def status(client) -> str:
-        return (
-            f"connected to {sorted(_connected_peers(client))}, before {sorted(peers)}"
-        )
+        return f"connected to {sorted(connected_peers(client))}, before {sorted(peers)}"
 
     def expected_dials(event: _Event) -> bool:
         start, end = timeline.transition_windows()[-1]
@@ -1029,7 +1038,7 @@ CLUSTER_EFFECT_EXPECTATIONS: dict[
 CLUSTER_EFFECTS = [*CLUSTER_EFFECT_EXPECTATIONS, SlotMigrateEffects.SLOT_SHUFFLE]
 STANDALONE_EFFECT_EXPECTATIONS: dict[
     TopologyChangeStandaloneEffects,
-    Callable[[frozenset[str], Timeline, int], Expectation],
+    Callable[..., Expectation],
 ] = {
     TopologyChangeStandaloneEffects.DATA_MOVEMENT_NO_CONN_DROP: (
         connections_kept_expectation

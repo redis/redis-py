@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 from time import monotonic
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator
 from urllib.parse import urlparse
 
 import pytest
@@ -165,15 +165,21 @@ def _get_async_client_maint_notifications(
     endpoints_config,
     protocol: int = 3,
     enable_maintenance_notifications: bool = True,
-    endpoint_type: Optional[EndpointType] = None,
+    endpoint_type: EndpointType | None = None,
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
     auth_ssl_client_certs: bool = False,
-    socket_timeout: Optional[float] = None,
-    host_config: Optional[str] = None,
+    socket_timeout: float | None = None,
+    socket_connect_timeout: float | None = None,
+    host_config: str | None = None,
 ) -> Redis:
-    """Create async Redis client with maintenance notifications enabled."""
+    """Create an async Redis client for the database.
+
+    enable_maintenance_notifications turns maintenance notifications on or off.
+    host_config replaces the host of the endpoint URL, for example with the
+    database's DNS name.
+    """
     username = endpoints_config.get("username")
     password = endpoints_config.get("password")
 
@@ -215,6 +221,7 @@ def _get_async_client_maint_notifications(
         host=host,
         port=port,
         socket_timeout=CLIENT_TIMEOUT if socket_timeout is None else socket_timeout,
+        socket_connect_timeout=socket_connect_timeout,
         username=username,
         password=password,
         protocol=protocol,
@@ -228,14 +235,21 @@ def get_async_standalone_client_maint_notifications(
     endpoints_config,
     protocol: int = 3,
     enable_maintenance_notifications: bool = True,
-    endpoint_type: Optional[EndpointType] = None,
+    endpoint_type: EndpointType | None = None,
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
     auth_ssl_client_certs: bool = False,
-    socket_timeout: Optional[float] = None,
+    socket_timeout: float | None = None,
+    socket_connect_timeout: float | None = None,
+    host_config: str | None = None,
 ) -> Redis:
-    """Create async Redis standalone client with maintenance notifications enabled."""
+    """Create an async Redis standalone client for the database.
+
+    enable_maintenance_notifications turns maintenance notifications on or off.
+    host_config replaces the host of the endpoint URL, for example with the
+    database's DNS name.
+    """
     return _get_async_client_maint_notifications(
         endpoints_config=endpoints_config,
         protocol=protocol,
@@ -246,6 +260,8 @@ def get_async_standalone_client_maint_notifications(
         disable_retries=disable_retries,
         auth_ssl_client_certs=auth_ssl_client_certs,
         socket_timeout=socket_timeout,
+        socket_connect_timeout=socket_connect_timeout,
+        host_config=host_config,
     )
 
 
