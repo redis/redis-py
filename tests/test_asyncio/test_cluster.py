@@ -13698,6 +13698,36 @@ class TestClusterPubSubWithMocks:
 
         await asyncio.wait_for(closing, timeout=1.0)
 
+    async def test_aclose_finishes_the_teardown_when_cancelled(self) -> None:
+        """
+        A cancel that lands while the connection is being released must not
+        leave it checked out: the teardown runs shielded, as PubSub.aclose().
+        """
+        pubsub = self._make_pubsub(Mock())
+        release_started = asyncio.Event()
+        may_finish = asyncio.Event()
+        released = []
+
+        async def release(connection):
+            release_started.set()
+            await may_finish.wait()
+            released.append(connection)
+
+        connection = mock.AsyncMock(spec=Connection)
+        connection.deregister_connect_callback = Mock()
+        pubsub.connection = connection
+        pubsub.connection_pool = Mock(release=release)
+
+        closing = asyncio.ensure_future(pubsub.aclose())
+        await asyncio.wait_for(release_started.wait(), timeout=1.0)
+        closing.cancel()
+        may_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await closing
+
+        assert released == [connection]
+        assert pubsub.connection is None
+
     async def test_init_without_node_has_no_connection_pool(self) -> None:
         """
         __init__ without a node must defer connection_pool creation until

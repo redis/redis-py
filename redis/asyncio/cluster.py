@@ -6898,9 +6898,10 @@ class ClusterPubSub(PubSub):
         # instance, not a shared pool connection from the ClusterNode.
         return self.connection
 
-    async def aclose(self) -> None:
+    async def _aclose(self) -> None:
         """
-        Disconnect the pubsub connection.
+        Disconnect the pubsub connection. ``PubSub.aclose()`` runs this shielded
+        from cancellation.
         """
         # Cancel and gather in-flight reconciliation tasks BEFORE acquiring
         # _shard_state_lock. The tasks themselves take that lock inside
