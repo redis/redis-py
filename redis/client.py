@@ -1917,8 +1917,9 @@ class PubSub:
         return thread
 
 
-# Longest PubSubWorkerThread waits for a subscription before re-checking stop().
-WORKER_UNSUBSCRIBED_WAIT_TICK_SECONDS = 0.1
+# Longest a PubSubWorkerThread waits in one get_message() call before it
+# re-checks stop(), whether it is waiting for a subscription or for a message.
+WORKER_WAIT_TICK_SECONDS = 0.1
 
 
 class PubSubWorkerThread(threading.Thread):
@@ -1944,15 +1945,12 @@ class PubSubWorkerThread(threading.Thread):
 
     def run(self) -> None:
         pubsub = self.pubsub
+        # Neither the wait for a subscription nor the socket read can be
+        # interrupted by stop(), so wait in short ticks and re-check _running.
+        timeout = self.sleep_time
+        if timeout is None or timeout > WORKER_WAIT_TICK_SECONDS:
+            timeout = WORKER_WAIT_TICK_SECONDS
         while self._running.is_set():
-            timeout = self.sleep_time
-            # An unsubscribed get_message parks on subscribed_event for the whole
-            # timeout, which stop() cannot interrupt. Wait in short ticks so the
-            # loop re-checks _running.
-            if not getattr(pubsub, "subscribed", True) and (
-                timeout is None or timeout > WORKER_UNSUBSCRIBED_WAIT_TICK_SECONDS
-            ):
-                timeout = WORKER_UNSUBSCRIBED_WAIT_TICK_SECONDS
             try:
                 if not self.sharded_pubsub:
                     pubsub.get_message(ignore_subscribe_messages=True, timeout=timeout)
@@ -1968,6 +1966,10 @@ class PubSubWorkerThread(threading.Thread):
 
     def stop(self, timeout: Optional[float] = None) -> None:
         """Wait for the worker to finish after clearing the running flag.
+
+        The worker re-checks the flag at least every 0.1 seconds, so it exits
+        within that time plus any running message handler or reconnect,
+        whatever ``sleep_time`` is.
 
         timeout bounds that wait. None waits until the worker exits.
         The wait is skipped when stop() runs on the worker thread.
