@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -64,6 +65,11 @@ from .socket import SERVER_CLOSED_CONNECTION_ERROR, SocketBuffer
 # user push handler may raise it after the frame was fully consumed, and that
 # must not tear down a healthy connection.
 UNRECOVERABLE_PARSE_ERRORS = (InvalidResponse, UnicodeDecodeError, RecursionError)
+
+# Reading a reply that is already buffered never suspends, so the async parsers
+# yield to the event loop every this many values of a reply (#4722). Replies
+# with fewer values never yield.
+_REPLY_YIELD_MIN_VALUES = 1000
 
 
 def _parse_int(value: bytes, raw: bytes) -> int:
@@ -570,7 +576,13 @@ class AsyncPushNotificationsParser(Protocol):
 class _AsyncRESPBase(AsyncBaseParser):
     """Base class for async resp parsing"""
 
-    __slots__ = AsyncBaseParser.__slots__ + ("encoder", "_buffer", "_pos", "_chunks")
+    __slots__ = AsyncBaseParser.__slots__ + (
+        "encoder",
+        "_buffer",
+        "_pos",
+        "_chunks",
+        "_values",
+    )
 
     def __init__(self, socket_read_size: int):
         super().__init__(socket_read_size)
@@ -578,6 +590,7 @@ class _AsyncRESPBase(AsyncBaseParser):
         self._buffer = b""
         self._chunks = []
         self._pos = 0
+        self._values = 0
 
     def _clear(self):
         self._buffer = b""
@@ -624,6 +637,16 @@ class _AsyncRESPBase(AsyncBaseParser):
         # buffered bytes. Preserve dirty-connection detection for the Python
         # parser and fail loudly if the private buffer API changes.
         return bool(self._stream._buffer)
+
+    async def _yield_to_event_loop(self) -> None:
+        """Let other tasks run in the middle of a large reply.
+
+        The connection can be closed while this task waits. The rest of the
+        reply would then come from a closed connection, so stop reading it.
+        """
+        await asyncio.sleep(0)
+        if not self._connected:
+            raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
 
     async def _read(self, length: int) -> bytes:
         """
