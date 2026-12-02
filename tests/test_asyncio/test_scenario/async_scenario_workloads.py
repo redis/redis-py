@@ -6,8 +6,13 @@ client instance. Each workload runs the same commands as its sync counterpart.
 import asyncio
 from typing import Awaitable, Callable
 
-from redis.asyncio import RedisCluster
-from tests.test_scenario.scenario_monitor import ClientMonitor, _now, bound_to
+from redis.asyncio import Redis, RedisCluster
+from tests.test_scenario.scenario_monitor import (
+    ClientMonitor,
+    _now,
+    bound_to,
+    counting_drops,
+)
 from tests.test_scenario.scenario_workloads import (
     BLOCKING_PRODUCER_PAUSE_SECONDS,
     BLOCKING_TIMEOUT,
@@ -17,6 +22,7 @@ from tests.test_scenario.scenario_workloads import (
     QueueStats,
     SimpleWorkload,
     WorkloadStats,
+    max_applied,
     validate_counter,
     validate_queue,
 )
@@ -142,11 +148,19 @@ class AsyncBlockingWorkload(AsyncWorkload):
             queue = BlockingWorkload.queue(key)
             value = f"{worker}-{iteration}"
             started = _now()
-            try:
-                await app.run("RPUSH", lambda c: c.rpush(queue, value))
+            with counting_drops() as drops:
+                try:
+                    await app.run("RPUSH", lambda c: c.rpush(queue, value))
+                    acked = True
+                except Exception:
+                    acked = False
+            if acked:
                 queues.pushed[queue].add(value)
-            except Exception:
+            else:
                 queues.push_ambiguous[queue].add(value)
+            copies = max_applied(acked, drops[0])
+            if copies > 1:
+                queues.push_copies[queue][value] = copies
             queues.push_spans[queue][value] = (started, _now())
         await asyncio.sleep(BLOCKING_PRODUCER_PAUSE_SECONDS)
 
@@ -155,13 +169,17 @@ class AsyncBlockingWorkload(AsyncWorkload):
         for key in keys:
             queue = BlockingWorkload.queue(key)
             started = _now()
-            try:
-                reply = await app.run(
-                    "BLPOP", lambda c: c.blpop([queue], timeout=BLOCKING_TIMEOUT)
-                )
-            except Exception:
-                queues.pop_ambiguous[queue] += 1
-                continue
+            with counting_drops() as drops:
+                try:
+                    reply = await app.run(
+                        "BLPOP", lambda c: c.blpop([queue], timeout=BLOCKING_TIMEOUT)
+                    )
+                except Exception:
+                    queues.pop_ambiguous[queue] += max(1, drops[0])
+                    continue
+            if drops[0]:
+                # An attempt before the one that answered may have taken a value
+                queues.pop_ambiguous[queue] += drops[0]
             if reply is not None:
                 value = reply[1].decode() if isinstance(reply[1], bytes) else reply[1]
                 queues.popped[queue].append(value)
@@ -196,7 +214,7 @@ class AsyncScenarioApp:
 
     def __init__(
         self,
-        client: RedisCluster,
+        client: Redis | RedisCluster,
         workload: AsyncWorkload,
         keys: list[list[str]],
         monitor: ClientMonitor,
@@ -221,7 +239,9 @@ class AsyncScenarioApp:
         await asyncio.gather(*self._tasks)
         self._tasks = []
 
-    async def run(self, command: str, call: Callable[[RedisCluster], Awaitable]):
+    async def run(
+        self, command: str, call: Callable[[Redis | RedisCluster], Awaitable]
+    ):
         try:
             result = await call(self.client)
             self.stats.ok()
@@ -231,15 +251,25 @@ class AsyncScenarioApp:
             raise
 
     async def counted(
-        self, command: str, counter: str, call: Callable[[RedisCluster], Awaitable]
+        self,
+        command: str,
+        counter: str,
+        call: Callable[[Redis | RedisCluster], Awaitable],
     ):
-        """Run an increment of counter and record whether it was acknowledged."""
-        try:
-            await self.run(command, call)
-            self.stats.acked[counter] += 1
-        except Exception:
-            self.stats.ambiguous[counter] += 1
-            raise
+        """Run an increment of counter and record whether it was acknowledged.
+
+        Also record how many times it may have been applied: the client sends it
+        again after a dropped connection; see counting_drops.
+        """
+        with counting_drops() as drops:
+            try:
+                await self.run(command, call)
+            except Exception:
+                self.stats.ambiguous[counter] += max(1, drops[0])
+                raise
+        self.stats.acked[counter] += 1
+        if drops[0]:
+            self.stats.retried[counter] += drops[0]
 
     async def _worker(self, index: int):
         iteration = 0

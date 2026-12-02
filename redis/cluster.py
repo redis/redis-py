@@ -811,12 +811,18 @@ _EVERY_NODE_POLICIES = frozenset(
 
 def _should_request_refresh(reinitialize_steps: int, reinitialize_counter: int) -> bool:
     """
-    Whether the error just counted reached the ``reinitialize_steps`` threshold,
-    so a topology refresh should be asked for. With ``reinitialize_steps`` 1 a
-    refresh is asked for on every MOVED error, with 0 never on MOVED errors. A
-    negative value works like its absolute value.
+    Whether the errors counted reached the ``reinitialize_steps`` threshold, so a
+    topology refresh should be asked for.
+    With ``reinitialize_steps`` 1 a refresh is asked for on every MOVED error.
+    With 0 it is never asked for on MOVED errors.
+    A negative value works like its absolute value.
+
+    The counter can be past the threshold, not only at it. Threads that share a
+    client add to the counter between another thread's increment and its check.
+    Every caller resets the counter once this returns True.
     """
-    return bool(reinitialize_steps) and reinitialize_counter % reinitialize_steps == 0
+    steps = abs(reinitialize_steps)
+    return bool(steps) and reinitialize_counter >= steps
 
 
 def _is_unblocked_by_failover(error: Any) -> bool:
@@ -1577,7 +1583,6 @@ class RedisCluster(
         self.node_flags = self.__class__.NODE_FLAGS.copy()
         self.read_from_replicas = read_from_replicas
         self.load_balancing_strategy = load_balancing_strategy
-        self.reinitialize_counter = 0
         self.reinitialize_steps = reinitialize_steps
         if event_dispatcher is None:
             self._event_dispatcher = EventDispatcher()
@@ -2048,6 +2053,21 @@ class RedisCluster(
             key_prefix=key_prefix,
             ignore_subscribe_messages=ignore_subscribe_messages,
         )
+
+    @property
+    def reinitialize_counter(self) -> int:
+        """
+        The MOVED errors counted towards ``reinitialize_steps``.
+
+        The counter lives on the NodesManager.
+        So the client and every pipeline that shares the client's NodesManager
+        count on the same counter, however the pipeline was built.
+        """
+        return self.nodes_manager._reinitialize_counter
+
+    @reinitialize_counter.setter
+    def reinitialize_counter(self, value: int) -> None:
+        self.nodes_manager._reinitialize_counter = value
 
     def pipeline(self, transaction=None, shard_hint=None):
         """
@@ -3485,6 +3505,11 @@ class NodesManager:
         # the error does not keep the frames of that refresh alive. See
         # _error_to_raise.
         self._last_refresh_unreachable_args: Optional[Tuple[Any, ...]] = None
+        # The MOVED errors counted towards reinitialize_steps, read and written
+        # through RedisCluster.reinitialize_counter.
+        # It lives here so that the client and every pipeline that shares this
+        # NodesManager count on one counter, however the pipeline was built.
+        self._reinitialize_counter = 0
         # A refresh requested by an error path and not run yet; the next
         # command runs it once it is due. All written under _lock.
         self._refresh_requested = False
@@ -6022,7 +6047,8 @@ class ClusterPipeline(RedisCluster):
         self.command_flags = self.__class__.COMMAND_FLAGS.copy()
         self.node_flags = self.__class__.NODE_FLAGS.copy()
         self.cluster_response_callbacks = cluster_response_callbacks
-        self.reinitialize_counter = 0
+        # reinitialize_counter is not set here: it lives on the shared
+        # NodesManager (see RedisCluster.reinitialize_counter).
         self.reinitialize_steps = reinitialize_steps
         if retry is not None:
             self.retry = retry
@@ -7189,17 +7215,40 @@ class PipelineStrategy(AbstractStrategy):
             # If a lot of commands have failed, we'll be setting the
             # flag to rebuild the slots table from scratch.
             # So MOVED errors should correct themselves fairly quickly.
-            self._pipe.reinitialize_counter += 1
-            if _should_request_refresh(
-                self._pipe.reinitialize_steps, self._pipe.reinitialize_counter
-            ):
-                # Ask for a refresh of the topology and run it before the
-                # commands are sent again, once due. When it is not due it
-                # stays asked for, and a later command runs it.
-                self._nodes_manager._request_refresh()
-                self._nodes_manager._run_requested_refresh(self._pipe.retry)
-                if is_default_node:
-                    self._pipe.replace_default_node()
+            #
+            # Patch the slot of every MOVED reply first, as a command sent on
+            # its own does. The resend then goes to the node that owns the
+            # slot now, and does not collect the same MOVED again and count it
+            # a second time. An ASK is not patched: it moves one key, not the
+            # slot. Each slot is patched once, however many commands it holds.
+            patched_slots = set()
+            for node_name, n in nodes.items():
+                for cmd in n.commands:
+                    error = cmd.result
+                    if (
+                        isinstance(error, MovedError)
+                        and error.slot_id not in patched_slots
+                    ):
+                        patched_slots.add(error.slot_id)
+                        _fill_missing_redirect_host(error, node_objs[node_name].host)
+                        self._nodes_manager.move_slot(error)
+            if patched_slots:
+                # Each moved slot counts once towards reinitialize_steps, as
+                # the MOVED of a command sent on its own does. Other errors are
+                # not counted: a connection error asked for its own refresh
+                # above.
+                self._pipe.reinitialize_counter += len(patched_slots)
+                if _should_request_refresh(
+                    self._pipe.reinitialize_steps, self._pipe.reinitialize_counter
+                ):
+                    # Ask for a refresh of the topology and run it before the
+                    # commands are sent again, once due. When it is not due it
+                    # stays asked for, and a later command runs it.
+                    self._nodes_manager._request_refresh()
+                    self._pipe.reinitialize_counter = 0
+                    self._nodes_manager._run_requested_refresh(self._pipe.retry)
+                    if is_default_node:
+                        self._pipe.replace_default_node()
             # A split MULTI_SHARD command resends only the slots that failed, and a
             # command sent to several nodes asks only the nodes that have not answered
             fanned_out_by_position = {

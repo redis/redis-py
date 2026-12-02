@@ -2597,6 +2597,58 @@ class TestTopologyRefreshPacing:
         warn.assert_not_called()
 
     @pytest.mark.fixed_client
+    async def test_pipeline_moved_patches_the_slot_and_counts_on_the_client(
+        self,
+    ) -> None:
+        """
+        A MOVED in a pipeline patches the slot before the command is resent, so
+        the resend goes to the new owner.
+        Each moved slot counts once on the client's counter. Reaching the
+        threshold asks for a refresh and resets the counter.
+        """
+        r = await get_mocked_redis_client(
+            host=default_host, port=default_port, reinitialize_steps=5
+        )
+        owner = r.get_node_from_key("foo")
+        other = next(
+            key
+            for key in (f"key{i}" for i in range(1000))
+            if r.keyslot(key) != r.keyslot("foo")
+            and r.get_node_from_key(key).name == owner.name
+        )
+        slots = [r.keyslot("foo"), r.keyslot(other)]
+        new_owner = next(n for n in r.get_primaries() if n.name != owner.name)
+
+        async def execute_pipeline(node, commands):
+            for cmd in commands:
+                slot = r.keyslot(cmd.args[1])
+                cmd.result = MovedError(f"{slot} {new_owner.host}:{new_owner.port}")
+            return True
+
+        r.reinitialize_counter = 3
+        with (
+            mock.patch.object(
+                ClusterNode,
+                "execute_pipeline",
+                autospec=True,
+                side_effect=execute_pipeline,
+            ),
+            mock.patch.object(
+                r, "execute_command", mock.AsyncMock(return_value=b"value")
+            ) as resend,
+        ):
+            assert await r.pipeline().get("foo").get(other).execute() == [
+                b"value",
+                b"value",
+            ]
+
+        assert resend.await_count == 2
+        for slot in slots:
+            assert r.nodes_manager.slots_cache[slot][0].name == new_owner.name
+        assert r._initialize is True
+        assert r.reinitialize_counter == 0
+
+    @pytest.mark.fixed_client
     @pytest.mark.parametrize("due", [True, False])
     @pytest.mark.parametrize("redirect", [True, False])
     async def test_transaction_threshold_asks_for_a_refresh(
@@ -5313,7 +5365,7 @@ class TestRedisClusterObjMocked:
         redirects = []
 
         async def execute_command(node, *args, **kwargs):
-            calls.append((node, args[0]))
+            calls.append((node, args[0], kwargs.get("asking", False)))
             if node is origin:
                 redirects.append(error(f"{slot} :{target.port}"))
                 raise redirects[-1]
@@ -5324,10 +5376,7 @@ class TestRedisClusterObjMocked:
         ):
             assert await rc.get("foo") == b"value"
 
-        expected = [(origin, "GET"), (target, "GET")]
-        if error is AskError:
-            expected.insert(1, (target, "ASKING"))
-        assert calls == expected
+        assert calls == [(origin, "GET", False), (target, "GET", error is AskError)]
         assert [redirect.node_addr for redirect in redirects] == [
             (origin.host, target.port)
         ]
@@ -5357,7 +5406,7 @@ class TestRedisClusterObjMocked:
         calls = []
 
         async def execute_command(node, *args, **kwargs):
-            calls.append((node, args[0]))
+            calls.append((node, args[0], kwargs.get("asking", False)))
             if node is origin:
                 # A node redirects to the port it advertises, not the remapped one
                 raise error(f"{slot} :{target.port - offset}")
@@ -5368,10 +5417,83 @@ class TestRedisClusterObjMocked:
         ):
             assert await rc.get("foo") == b"value"
 
-        expected = [(origin, "GET"), (target, "GET")]
-        if error is AskError:
-            expected.insert(1, (target, "ASKING"))
-        assert calls == expected
+        assert calls == [(origin, "GET", False), (target, "GET", error is AskError)]
+
+        await rc.aclose()
+
+    async def test_ask_redirect_sends_asking_on_the_command_connection(self) -> None:
+        """
+        ASKING is a one-shot allowance on the connection that sends it, so the
+        redirected command has to follow it on that same connection. With more
+        than one idle connection on the target node, an ASKING sent as its own
+        pooled command is granted on one connection while the command goes out
+        on another, which the node then answers with MOVED.
+        """
+        rc = await get_mocked_redis_client(host=default_host, port=default_port)
+        slot = rc.keyslot("foo")
+        origin = rc.get_node_from_key("foo")
+        target = next(node for node in rc.get_primaries() if node is not origin)
+        mock_node_resp_exc(origin, AskError(f"{slot} {target.host}:{target.port}"))
+        sends = []
+        connections = []
+        for index in range(2):
+            connection = mock.AsyncMock(spec=Connection)
+            connection._resp2_fallback = False
+            connection.is_connected = True
+            connection.should_reconnect.return_value = False
+            connection.pack_command.side_effect = lambda *args: args
+            connection.send_command.side_effect = (
+                lambda *args, _index=index, **kwargs: sends.append((_index, args))
+            )
+            connection.send_packed_command.side_effect = (
+                lambda packed, _index=index, **kwargs: sends.append((_index, packed))
+            )
+            # the ASKING reply, then the command reply
+            connection.read_response.side_effect = ["OK", b"value"]
+            connections.append(connection)
+        target._free.clear()
+        target._free.extend(connections)
+
+        assert await rc.get("foo") == b"value"
+
+        # ASKING first, then the command, both on the connection acquire_connection
+        # handed out
+        assert sends == [(0, ("ASKING",)), (0, ("GET", "foo"))]
+        assert connections[0].read_response.await_count == 2
+        assert not connections[1].read_response.await_count
+        assert sorted(map(id, target._free)) == sorted(map(id, connections))
+
+        await rc.aclose()
+
+    async def test_ask_redirect_does_not_send_the_command_if_asking_fails(self) -> None:
+        """
+        ASKING's reply is read before the redirected command is sent, so a
+        failed ASKING (NOPERM here) leaves the command unsent: a write such as
+        INCR must not be applied when the caller gets an error. The connection
+        has no reply queued on it either, so it goes back to the free queue.
+        """
+        rc = await get_mocked_redis_client(host=default_host, port=default_port)
+        slot = rc.keyslot("foo")
+        origin = rc.get_node_from_key("foo")
+        target = next(node for node in rc.get_primaries() if node is not origin)
+        mock_node_resp_exc(origin, AskError(f"{slot} {target.host}:{target.port}"))
+        connection = mock.AsyncMock(spec=Connection)
+        connection._resp2_fallback = False
+        connection.is_connected = True
+        connection.should_reconnect.return_value = False
+        connection.read_response.side_effect = NoPermissionError(
+            "NOPERM this user has no permissions to run the 'asking' command"
+        )
+        target._free.clear()
+        target._free.append(connection)
+
+        with pytest.raises(NoPermissionError):
+            await rc.get("foo")
+
+        connection.send_command.assert_awaited_once_with("ASKING")
+        assert not connection.send_packed_command.await_count
+        assert connection.read_response.await_count == 1
+        assert list(target._free) == [connection]
 
         await rc.aclose()
 

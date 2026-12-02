@@ -39,6 +39,7 @@ from redis.cluster import (
     NodesManager,
     RedisCluster,
     _can_be_resent_after_failover,
+    _should_request_refresh,
     _shows_failover,
     _resolve_localhost,
     get_node_name,
@@ -7155,6 +7156,86 @@ class TestTopologyRefreshPacing:
         else:
             init.assert_not_called()
             assert nm._refresh_requested is True
+
+    @pytest.mark.fixed_client
+    def test_pipeline_moved_patches_the_slot_and_counts_on_the_client(self):
+        """
+        A MOVED in a pipeline patches the slot before the command is resent, so
+        the resend goes to the new owner.
+        Each moved slot counts once on the client's counter, which creating a
+        pipeline does not reset. Reaching the threshold asks for a refresh and
+        resets the counter.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, reinitialize_steps=5
+        )
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        owner = rc.get_node_from_key("foo")
+        other = next(
+            key
+            for key in (f"key{i}" for i in range(1000))
+            if rc.keyslot(key) != rc.keyslot("foo")
+            and rc.get_node_from_key(key).name == owner.name
+        )
+        slots = [rc.keyslot("foo"), rc.keyslot(other)]
+        new_owner = next(n for n in rc.get_primaries() if n.name != owner.name)
+        moved = [
+            MovedError(f"{slot} {new_owner.host}:{new_owner.port}") for slot in slots
+        ]
+        rc.reinitialize_counter = 3
+        pipe = rc.pipeline()
+        assert pipe.reinitialize_counter == 3
+        with (
+            patch("redis.cluster.get_connection"),
+            patch.object(Redis, "parse_response", side_effect=moved),
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+            patch.object(
+                pipe, "parent_execute_command", return_value=b"value"
+            ) as resend,
+        ):
+            assert pipe.get("foo").get(other).execute() == [b"value", b"value"]
+
+        assert resend.call_count == 2
+        for slot in slots:
+            assert nm.slots_cache[slot][0].name == new_owner.name
+        init.assert_called_once()
+        assert rc.reinitialize_counter == 0
+
+    @pytest.mark.fixed_client
+    def test_pipeline_built_directly_counts_on_the_shared_counter(self):
+        """
+        A pipeline built without RedisCluster.pipeline, as the JSON and
+        TimeSeries pipelines are, counts on the counter of the NodesManager it
+        shares with the client.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        rc.reinitialize_counter = 3
+        pipe = ClusterPipeline(
+            nodes_manager=rc.nodes_manager, commands_parser=rc.commands_parser
+        )
+        assert pipe.reinitialize_counter == 3
+        pipe.reinitialize_counter += 1
+        assert rc.reinitialize_counter == 4
+
+    @pytest.mark.parametrize(
+        "steps, counter, expected",
+        [
+            (5, 4, False),
+            (5, 5, True),
+            # Another thread added to the counter before this one checked it
+            (5, 6, True),
+            (-5, 6, True),
+            (1, 1, True),
+            (0, 7, False),
+        ],
+    )
+    def test_should_request_refresh(self, steps, counter, expected):
+        """
+        The threshold is reached at reinitialize_steps errors and stays reached
+        past it, so a crossing another thread raced past is not skipped.
+        """
+        assert _should_request_refresh(steps, counter) is expected
 
     @pytest.mark.fixed_client
     def test_pipeline_connection_error_tries_the_failed_node_last(self):
