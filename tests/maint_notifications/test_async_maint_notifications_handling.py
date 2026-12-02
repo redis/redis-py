@@ -324,12 +324,15 @@ async def test_async_parser_routes_maintenance_push_notifications_to_connection_
 
 @pytest.mark.fixed_client
 @pytest.mark.asyncio
-async def test_async_parser_routes_smigrated_to_cluster_handler_only():
+async def test_async_parser_routes_smigrated_to_connection_and_cluster_handlers():
     """
-    SMIGRATED goes to the cluster handler alone: its topology refresh marks the
-    node's connections for reconnect, and the relaxation SMIGRATING applied to
-    a connection ends - and is reported as completed - when the connection is
-    disconnected, not when this connection happens to read the SMIGRATED.
+    SMIGRATED goes to the connection handler and to the cluster handler, as on
+    the sync client.
+
+    The connection that reads the SMIGRATED ends the relaxation SMIGRATING
+    applied to it, and reports it as completed. The topology refresh of the
+    cluster handler keeps the connections of the nodes that stay, so nothing
+    else would end it. A later disconnect reports no second completion.
     """
     listener = _RecordingListener()
     config = _config_with_listener(listener)
@@ -355,9 +358,12 @@ async def test_async_parser_routes_smigrated_to_cluster_handler_only():
             ["SMIGRATED", 1, [["127.0.0.1:6379", "127.0.0.1:6380", "1-100"]]]
         )
         cluster_handler.assert_awaited_once()
-        assert connection.maintenance_state == MaintenanceState.MAINTENANCE
-        assert connection.socket_timeout == RELAXED_TIMEOUT
-        assert [type(e) for e in listener.events] == [MaintenanceStartedEvent]
+        assert connection.maintenance_state == MaintenanceState.NONE
+        assert connection.socket_timeout == DEFAULT_SOCKET_TIMEOUT
+        assert [type(e) for e in listener.events] == [
+            MaintenanceStartedEvent,
+            MaintenanceCompletedEvent,
+        ]
 
         await connection.disconnect()
 
@@ -631,7 +637,7 @@ def _make_async_oss_handler():
     # focuses purely on how src/dest addresses are parsed.
     cluster_client.nodes_manager.get_node.return_value = None
     cluster_client.nodes_manager.nodes_cache.values.return_value = []
-    cluster_client.nodes_manager.initialize = AsyncMock()
+    cluster_client._refresh_topology = AsyncMock()
     config = MaintNotificationsConfig(enabled=True)
     return AsyncOSSMaintNotificationsHandler(cluster_client, config), cluster_client
 
@@ -650,7 +656,7 @@ async def test_async_handle_smigrated_parses_ipv4_addresses():
     cluster_client.nodes_manager.get_node.assert_called_once_with(
         host="127.0.0.1", port=6379
     )
-    cluster_client.nodes_manager.initialize.assert_called_once_with(
+    cluster_client._refresh_topology.assert_called_once_with(
         additional_startup_nodes_info=[("127.0.0.1", 6380)],
     )
 
@@ -671,7 +677,7 @@ async def test_async_handle_smigrated_parses_ipv6_addresses():
     cluster_client.nodes_manager.get_node.assert_called_once_with(
         host="2001:db8::1", port=6379
     )
-    cluster_client.nodes_manager.initialize.assert_called_once_with(
+    cluster_client._refresh_topology.assert_called_once_with(
         additional_startup_nodes_info=[("2001:db8::2", 6380)],
     )
 
