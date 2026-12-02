@@ -1863,10 +1863,9 @@ class PubSub:
             else:
                 handler = self.channels.get(message["channel"], None)
             if handler:
-                if inspect.iscoroutinefunction(handler):
-                    await handler(message)
-                else:
-                    handler(message)
+                result = handler(message)
+                if inspect.isawaitable(result):
+                    await result
                 return None
         elif message_type != "pong":
             # this is a subscribe/unsubscribe message. ignore if we don't

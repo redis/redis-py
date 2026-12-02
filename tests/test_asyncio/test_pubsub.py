@@ -1060,6 +1060,36 @@ class TestPubSubResubscribeMocked:
 
 @pytest.mark.onlynoncluster
 class TestPubSubMessages:
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("handler_type", ["sync", "async", "async_callable"])
+    async def test_get_message_dispatches_handler(self, handler_type, recwarn):
+        received = []
+
+        def sync_handler(message):
+            received.append(message["data"])
+
+        async def async_handler(message):
+            received.append(message["data"])
+
+        class AsyncHandler:
+            async def __call__(self, message):
+                received.append(message["data"])
+
+        handlers = {
+            "sync": sync_handler,
+            "async": async_handler,
+            "async_callable": AsyncHandler(),
+        }
+        pubsub = PubSub(MagicMock(), encoder=Encoder("utf-8", "strict", False))
+        pubsub.channels[b"channel"] = handlers[handler_type]
+        pubsub.parse_response = AsyncMock(
+            return_value=[b"message", b"channel", b"hello"]
+        )
+
+        assert await pubsub.get_message() is None
+        assert received == [b"hello"]
+        assert not any(issubclass(w.category, RuntimeWarning) for w in recwarn)
+
     def setup_method(self, method):
         self.message = None
 
