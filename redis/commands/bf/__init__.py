@@ -28,6 +28,34 @@ def _parse_topk_items(response, **kwargs):
     return parse_to_list(response, decoder=str_if_bytes)
 
 
+def _to_bool_list(response, **kwargs):
+    """Map the 0/1 elements of a reply to booleans, as RESP3 sends them.
+
+    Other elements, such as error replies, are kept as the server sent them.
+    """
+    return [bool(item) if isinstance(item, int) else item for item in response]
+
+
+def _to_int_list(response, **kwargs):
+    """Map the boolean elements of a RESP3 reply to the 1/0 RESP2 sends."""
+    return [int(item) if isinstance(item, bool) else item for item in response]
+
+
+def _cf_insert_to_bool_list(response, **kwargs):
+    """Like _to_bool_list for CF.INSERT, where RESP2 sends -1 for a full filter."""
+    return [
+        (item != -1 and bool(item)) if isinstance(item, int) else item
+        for item in response
+    ]
+
+
+def _cf_insert_to_int_list(response, **kwargs):
+    """Map a RESP3 CF.INSERT reply to RESP2's 1, or -1 for a full filter."""
+    return [
+        (1 if item else -1) if isinstance(item, bool) else item for item in response
+    ]
+
+
 def _parse_topk_info_resp2_unified(response):
     """Parse TOPK.INFO, whose decay is a double RESP2 sends as a bulk string."""
     info = TopKInfo(response)
@@ -185,6 +213,7 @@ class _TOPKBloomBase(TOPKCommands, AbstractBloom):
         _RESP3_MODULE_CALLBACKS = {}
         _RESP2_UNIFIED_MODULE_CALLBACKS = {
             TOPK_INFO: _parse_topk_info_resp2_unified,
+            TOPK_QUERY: _to_bool_list,
         }
         _RESP3_UNIFIED_MODULE_CALLBACKS = {
             TOPK_INFO: TopKInfo,
@@ -194,6 +223,7 @@ class _TOPKBloomBase(TOPKCommands, AbstractBloom):
             TOPK_INCRBY: _parse_topk_items,
             TOPK_INFO: TopKInfo,
             TOPK_LIST: _parse_topk_items,
+            TOPK_QUERY: _to_int_list,
         }
 
         self.client = client
@@ -236,12 +266,28 @@ class _CFBloomBase(CFCommands, AbstractBloom):
             CF_INFO: CFInfo,
         }
         _RESP3_MODULE_CALLBACKS = {}
-        _RESP2_UNIFIED_MODULE_CALLBACKS = dict(_RESP2_MODULE_CALLBACKS)
+        # CF.INSERT answers -1 on RESP2 and false on RESP3 for a full filter.
+        # CF.INSERTNX answers integers on both protocols, so it has no entry.
+        _RESP2_UNIFIED_MODULE_CALLBACKS = {
+            **_RESP2_MODULE_CALLBACKS,
+            CF_ADD: bool,
+            CF_ADDNX: bool,
+            CF_EXISTS: bool,
+            CF_DEL: bool,
+            CF_INSERT: _cf_insert_to_bool_list,
+            CF_MEXISTS: _to_bool_list,
+        }
         _RESP3_UNIFIED_MODULE_CALLBACKS = {
             CF_INFO: CFInfo,
         }
         _RESP3_TO_RESP2_LEGACY_MODULE_CALLBACKS = {
             CF_INFO: CFInfo,
+            CF_ADD: int,
+            CF_ADDNX: int,
+            CF_EXISTS: int,
+            CF_DEL: int,
+            CF_INSERT: _cf_insert_to_int_list,
+            CF_MEXISTS: _to_int_list,
         }
 
         self.client = client
@@ -350,12 +396,26 @@ class _BFBloomBase(BFCommands, AbstractBloom):
             BF_INFO: BFInfo,
         }
         _RESP3_MODULE_CALLBACKS = {}
-        _RESP2_UNIFIED_MODULE_CALLBACKS = dict(_RESP2_MODULE_CALLBACKS)
+        # RESP2 answers 1/0 and RESP3 booleans. Unified responses are booleans
+        # on both protocols, and the default client keeps the RESP2 integers.
+        _RESP2_UNIFIED_MODULE_CALLBACKS = {
+            **_RESP2_MODULE_CALLBACKS,
+            BF_ADD: bool,
+            BF_EXISTS: bool,
+            BF_MADD: _to_bool_list,
+            BF_INSERT: _to_bool_list,
+            BF_MEXISTS: _to_bool_list,
+        }
         _RESP3_UNIFIED_MODULE_CALLBACKS = {
             BF_INFO: BFInfo,
         }
         _RESP3_TO_RESP2_LEGACY_MODULE_CALLBACKS = {
             BF_INFO: BFInfo,
+            BF_ADD: int,
+            BF_EXISTS: int,
+            BF_MADD: _to_int_list,
+            BF_INSERT: _to_int_list,
+            BF_MEXISTS: _to_int_list,
         }
 
         self.client = client

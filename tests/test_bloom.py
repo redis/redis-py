@@ -6,6 +6,12 @@ import redis
 import redis.asyncio
 import redis.commands.bf
 from redis.client import NEVER_DECODE
+from redis.commands.bf import (
+    _cf_insert_to_bool_list,
+    _cf_insert_to_int_list,
+    _to_bool_list,
+    _to_int_list,
+)
 from redis.exceptions import RedisError
 
 from .conftest import (
@@ -781,3 +787,75 @@ def test_topk_info_unified_responses(request, stack_url, protocol):
         # The decay is a double, which RESP2 sends as a bulk string.
         assert info["decay"] == 0.9
         assert type(info["decay"]) is float
+
+
+class TestBloomBooleanReplyShapes:
+    """Server-free checks of the reply shapes of the boolean Bloom commands."""
+
+    @pytest.mark.parametrize(
+        "helper, reply, expected",
+        [
+            (_to_bool_list, [1, 0, True, False], [True, False, True, False]),
+            (_to_int_list, [True, False, 1, 0], [1, 0, 1, 0]),
+            (_cf_insert_to_bool_list, [1, -1, True, False], [True, False, True, False]),
+            (_cf_insert_to_int_list, [True, False, 1, -1], [1, -1, 1, -1]),
+        ],
+    )
+    def test_list_helpers(self, helper, reply, expected):
+        result = helper(reply)
+        assert result == expected
+        assert [type(item) for item in result] == [type(item) for item in expected]
+
+    @pytest.mark.parametrize(
+        "helper",
+        [
+            _to_bool_list,
+            _to_int_list,
+            _cf_insert_to_bool_list,
+            _cf_insert_to_int_list,
+        ],
+    )
+    def test_list_helpers_keep_other_elements(self, helper):
+        error = redis.ResponseError("boom")
+        assert helper([error, b"x"]) == [error, b"x"]
+
+    @pytest.mark.parametrize(
+        "client_kwargs, scalar, array, cf_insert",
+        [
+            ({}, int, _to_int_list, _cf_insert_to_int_list),
+            ({"protocol": 2}, None, None, None),
+            ({"protocol": 3}, None, None, None),
+            (
+                {"protocol": 2, "legacy_responses": False},
+                bool,
+                _to_bool_list,
+                _cf_insert_to_bool_list,
+            ),
+            ({"protocol": 3, "legacy_responses": False}, None, None, None),
+        ],
+        ids=["default", "resp2", "resp3", "resp2-unified", "resp3-unified"],
+    )
+    def test_registered_callbacks(self, client_kwargs, scalar, array, cf_insert):
+        client = redis.Redis(**client_kwargs)
+        callbacks = client.response_callbacks
+        # None means the server's reply is kept as is: 1/0 on RESP2, bool on RESP3.
+        expected = {
+            "BF.ADD": scalar,
+            "BF.EXISTS": scalar,
+            "CF.ADD": scalar,
+            "CF.ADDNX": scalar,
+            "CF.EXISTS": scalar,
+            "CF.DEL": scalar,
+            "BF.MADD": array,
+            "BF.INSERT": array,
+            "BF.MEXISTS": array,
+            "CF.MEXISTS": array,
+            "TOPK.QUERY": array,
+            "CF.INSERT": cf_insert,
+        }
+        client.bf()
+        client.cf()
+        client.topk()
+        for command, callback in expected.items():
+            assert callbacks.get(command) is callback, command
+        assert "CF.INSERTNX" not in callbacks

@@ -349,6 +349,14 @@ Probabilistic
      - The decay is a float, as on RESP3.
      - ``info.decay == "0.9"``
      - ``info.decay == 0.9``
+   * - ``BF.ADD``, ``BF.EXISTS``, ``CF.ADD``, ``CF.ADDNX``, ``CF.EXISTS``, ``CF.DEL``
+     - Replies are booleans on both protocols.
+     - ``1``
+     - ``True``
+   * - ``BF.MADD``, ``BF.INSERT``, ``BF.MEXISTS``, ``CF.INSERT``, ``CF.MEXISTS``, ``TOPK.QUERY``
+     - Elements are booleans on both protocols. ``CF.INSERT`` maps ``-1`` (full filter) to ``False``.
+     - ``[1, 0]``
+     - ``[True, False]``
 
 Vector Sets
 ^^^^^^^^^^^
