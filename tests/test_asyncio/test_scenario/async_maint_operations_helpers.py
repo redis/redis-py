@@ -114,7 +114,14 @@ class AsyncMaintScenarioBase(TestAsyncPushNotificationsBase):
     - _worker_keys picks the keys of each worker.
     - _validate_client_state checks the client at the end.
     - _effect_expectation says what the client must see after an effect.
+
+    A suite with maintenance notifications on changes the class attributes, the
+    hooks (_instrument) and the error checks (_validate_errors).
     """
+
+    # The workloads the app runs, and how long it keeps running after an effect.
+    workloads: list[str] = SCENARIO_WORKLOADS
+    operate_seconds: float = OPERATE_SECONDS
 
     @pytest_asyncio.fixture(autouse=True)
     async def setup_and_cleanup(
@@ -191,8 +198,8 @@ class AsyncMaintScenarioBase(TestAsyncPushNotificationsBase):
 
         # The hooks go in first, so each monitor also sees its client's first
         # connects and refresh.
-        instrument(monkeypatch)
-        for name in SCENARIO_WORKLOADS:
+        self._instrument(monkeypatch)
+        for name in self.workloads:
             self._runs.append(await self._new_run(name, **client_kwargs))
 
         self._timeline = Timeline()
@@ -230,6 +237,18 @@ class AsyncMaintScenarioBase(TestAsyncPushNotificationsBase):
                 f"Warm-up extended by {_now() - started:.0f}s; connections the "
                 f"workers still lack: {missing}"
             )
+
+    def _instrument(self, monkeypatch):
+        """Install the hooks that feed the monitors; see instrument()."""
+        instrument(monkeypatch)
+
+    def _validate_errors(
+        self,
+        run: AsyncWorkloadRun,
+        expected_errors: Callable[[CommandError], bool] | None,
+    ):
+        """Check the app's errors; see validate_errors."""
+        validate_errors(run.app.stats, self._timeline, expected_errors)
 
     async def _new_client(self, **client_kwargs) -> Redis | RedisCluster:
         """A client of the database with maintenance notifications disabled."""
@@ -357,7 +376,7 @@ class AsyncMaintScenarioBase(TestAsyncPushNotificationsBase):
 
             async def check(run=run):
                 with bound_to(run.monitor):
-                    validate_errors(run.app.stats, timeline, expected_errors)
+                    self._validate_errors(run, expected_errors)
                     await run.app.validate()
                     validate_connections(run.monitor, timeline, expected_dials)
                     validate_held_connections(run.monitor, timeline)
@@ -478,7 +497,7 @@ class AsyncMaintScenarioBase(TestAsyncPushNotificationsBase):
     async def _run_operation(
         self, name: str, operate: Callable[[set[str]], Awaitable[Expectation]]
     ):
-        """Run one operation, keep the app running for OPERATE_SECONDS, and finish
+        """Run one operation, keep the app running for operate_seconds, and finish
         the scenario.
 
         Call _start_app first, so the app is running.
@@ -500,8 +519,8 @@ class AsyncMaintScenarioBase(TestAsyncPushNotificationsBase):
         )
         for run in self._runs:
             logging.info(f"[{run.name}] After {name}: {expectation.status(run.client)}")
-        logging.info(f"Operating for {OPERATE_SECONDS}s")
-        await asyncio.sleep(OPERATE_SECONDS)
+        logging.info(f"Operating for {self.operate_seconds}s")
+        await asyncio.sleep(self.operate_seconds)
 
         def validate_run(run: AsyncWorkloadRun):
             expectation.validate(run.monitor, timeline)

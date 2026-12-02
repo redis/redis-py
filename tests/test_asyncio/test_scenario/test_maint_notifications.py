@@ -11,7 +11,6 @@ import pytest
 import pytest_asyncio
 
 from redis.asyncio import Redis, RedisCluster
-from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.maint_notifications import (
     EndpointType,
     MaintenanceState,
@@ -40,7 +39,6 @@ from tests.test_scenario.fault_injector_client import (
     TopologyChangeStandaloneEffects,
 )
 from tests.test_scenario.maint_notifications_helpers import (
-    KeyGenerationHelpers,
     generate_params,
     is_endpoint_configured_correctly,
 )
@@ -64,13 +62,6 @@ RESHARD_SMIGRATING_TIMEOUT = int(SLOT_SHUFFLE_TIMEOUT / 2)
 RESHARD_OP_TIMEOUT = 600
 DEFAULT_TRIGGER_OP_TIMEOUT = 180
 RESHARD_TEST_TIMEOUT = RESHARD_OP_TIMEOUT + SMIGRATED_TIMEOUT + 180
-# The server sends the closing SMIGRATED when the reshard completes, so the command tasks keep
-# running this long after the trigger reports the effect as done. That way a command handles it, as
-# it would in an application under load, instead of it waiting in the buffers of idle connections.
-POST_EFFECT_COMMANDS_DURATION = 5
-# Upper bound for the command tasks, in case the test never signals that the effect is done. It
-# covers the longest reshard plus the post-effect run, and stays below RESHARD_TEST_TIMEOUT.
-COMMANDS_EXECUTION_TIMEOUT = RESHARD_OP_TIMEOUT + POST_EFFECT_COMMANDS_DURATION + 60
 
 DEFAULT_BIND_TTL = 15
 DEFAULT_STANDALONE_CLIENT_SOCKET_TIMEOUT = 1
@@ -1188,112 +1179,6 @@ class TestAsyncStandaloneClientPushNotificationsHandlingWithEffectTrigger(
         self.maintenance_ops_tasks.remove(trigger_task)
 
 
-class TestAsyncStandaloneClientCommandsExecutionWithPushNotificationsWithEffectTrigger(
-    TestAsyncStandaloneClientPushNotificationsWithEffectTriggerBase
-):
-    # TODO: re-enable TopologyChangeStandaloneEffects.DNS_RESOLUTION_CHANGE once the
-    # effect is troubleshooted and fixed.
-    @pytest.mark.timeout(300)
-    @pytest.mark.parametrize(
-        "effect_name, trigger, db_config, db_name, endpoint_type",
-        generate_params(
-            _FAULT_INJECTOR_STANDALONE_CLIENT,
-            [
-                TopologyChangeStandaloneEffects.DATA_MOVEMENT_NO_CONN_DROP,
-                TopologyChangeStandaloneEffects.DATA_MOVEMENT_CONN_DROP,
-                TopologyChangeStandaloneEffects.CONN_DROP,
-                # TopologyChangeStandaloneEffects.DNS_RESOLUTION_CHANGE,
-            ],
-            endpoint_types=[
-                EndpointType.EXTERNAL_FQDN,
-                EndpointType.EXTERNAL_IP,
-                EndpointType.NONE,
-            ],
-        ),
-    )
-    async def test_command_execution_during_maintenance(
-        self,
-        fault_injector_client: AsyncFaultInjectorClient,
-        effect_name: TopologyChangeStandaloneEffects,
-        trigger: str,
-        db_config: dict[str, Any],
-        db_name: str,
-        endpoint_type: EndpointType,
-    ):
-        errors = asyncio.Queue()
-        if isinstance(fault_injector_client, AsyncProxyServerFaultInjector):
-            execution_duration = 20
-        else:
-            execution_duration = 60
-
-        logging.info(f"DB name: {db_name}")
-        logging.info(f"Testing timeout handling for endpoint type: {endpoint_type}")
-        client, db_endpoint_config = await self.setup_env(
-            fault_injector_client, db_config, endpoint_type=endpoint_type
-        )
-
-        async def execute_commands(duration: int):
-            start = time.time()
-            while time.time() - start < duration:
-                try:
-                    await client.set("key", "value")
-                    await client.get("key")
-                except Exception as e:
-                    logging.error(
-                        f"Error in task {asyncio.current_task().get_name()}: {e}"
-                    )
-                    await errors.put(
-                        f"Command failed in task "
-                        f"{asyncio.current_task().get_name()}: {e}"
-                    )
-                await asyncio.sleep(0.001)
-            logging.debug(f"{asyncio.current_task().get_name()}: task ended")
-
-        tasks = [
-            asyncio.create_task(
-                execute_commands(execution_duration), name=f"cmd_task_{i}"
-            )
-            for i in range(10)
-        ]
-
-        logging.info("Waiting for tasks to start and have a few cycles executed ...")
-        await asyncio.sleep(3)
-
-        logging.info("Executing FI command that triggers the desired effect...")
-        trigger_task = asyncio.create_task(
-            self._trigger_effect(
-                fault_injector_client,
-                db_endpoint_config,
-                effect_name,
-                trigger,
-            )
-        )
-        self.maintenance_ops_tasks.append(trigger_task)
-
-        await asyncio.gather(*tasks)
-
-        # Drain first so the command errors are logged even if awaiting the
-        # trigger task or the state assertion below raises.
-        collected_errors = self._drain_command_errors(errors, "command execution tasks")
-
-        await trigger_task
-        self.maintenance_ops_tasks.remove(trigger_task)
-
-        # "all" rather than a hard-coded 10: the pool size is emergent from the
-        # task count, so pinning the number fails on an extra connection even
-        # when every connection is in the expected state - and passes when one
-        # of eleven is not.
-        await self._validate_default_state(
-            client,
-            expected_matching_conns_count="all",
-            configured_timeout=DEFAULT_STANDALONE_CLIENT_SOCKET_TIMEOUT,
-        )
-
-        self._fail_on_collected_command_errors(
-            collected_errors, "command execution tasks"
-        )
-
-
 class TestAsyncClusterClientPushNotificationsWithEffectTriggerBase(
     TestAsyncPushNotificationsBase
 ):
@@ -1751,165 +1636,3 @@ class TestAsyncClusterClientPushNotificationsHandlingWithEffectTrigger(
         logging.info("Releasing connections back to the pool...")
         for node, conn in in_use_connections.items():
             node.release(conn)
-
-
-class TestAsyncClusterClientCommandsExecutionWithPushNotificationsWithEffectTrigger(
-    TestAsyncClusterClientPushNotificationsWithEffectTriggerBase
-):
-    @pytest.mark.timeout(
-        RESHARD_TEST_TIMEOUT
-    )  # sized for slow ASM reshard, see RESHARD_OP_TIMEOUT
-    @pytest.mark.parametrize(
-        "effect_name, trigger, db_config, db_name",
-        generate_params(
-            _FAULT_INJECTOR_CLIENT_OSS_API,
-            [
-                SlotMigrateEffects.SLOT_SHUFFLE,
-                SlotMigrateEffects.REMOVE,
-                SlotMigrateEffects.ADD,
-            ],
-        ),
-    )
-    async def test_command_execution_during_slot_shuffle_no_node_replacement(
-        self,
-        fault_injector_client_oss_api: AsyncFaultInjectorClient,
-        effect_name: SlotMigrateEffects,
-        trigger: str,
-        db_config: dict[str, Any],
-        db_name: str,
-    ):
-        """Commands keep succeeding while slots migrate between nodes."""
-        logging.info(f"DB name: {db_name}")
-
-        client, cluster_endpoint_config = await self.setup_env(
-            fault_injector_client_oss_api, db_config
-        )
-
-        shards_count = db_config["shards_count"]
-        logging.info(f"Shards count: {shards_count}")
-
-        errors = asyncio.Queue()
-
-        # Warm up the per-node connection pools with a single sequential pass over
-        # all shards before launching the concurrent load. The async client runs on
-        # one event loop, so a burst of concurrent cold connects to the (remote)
-        # cluster nodes would starve each other's connect-timeout budget and fail
-        # before any migration begins. Connecting sequentially gives each node an
-        # uncontended connect window; the concurrent tasks then reuse the pooled
-        # connections. (The sync test gets this for free via thread parallelism.)
-        logging.info("Warming up connection pools to all shards...")
-        warmup_keys = KeyGenerationHelpers.generate_keys_for_all_shards(
-            shards_count,
-            prefix=f"warmup_{effect_name}_{trigger}_key",
-        )
-        for key in warmup_keys:
-            await client.set(key, "value")
-            await client.get(key)
-
-        # Pre-generate each task's key set BEFORE launching the concurrent tasks.
-        # generate_keys_for_all_shards brute-forces CRC16 (~16k iterations/key) and
-        # is fully synchronous. Calling it inside each task would run that CPU work
-        # on the event loop right as the tasks start, stalling the single loop
-        # during the connection-establishment burst and causing spurious connect
-        # timeouts. (The sync test is immune: each worker is its own OS thread.)
-        task_names = [f"cmd_execution_{i}" for i in range(10)]
-        keys_by_task = {
-            name: KeyGenerationHelpers.generate_keys_for_all_shards(
-                shards_count,
-                prefix=f"{name}_{effect_name}_{trigger}_key",
-            )
-            for name in task_names
-        }
-
-        # Set a few seconds after the effect has completed: the tasks run
-        # through the whole maintenance however long the reshard takes, and
-        # stop then. The timeout only stops them if it is never set.
-        effect_done = asyncio.Event()
-
-        async def execute_commands(timeout: int, task_name: str):
-            start = time.time()
-            executed_commands_count = 0
-            keys_for_all_shards = keys_by_task[task_name]
-            while not effect_done.is_set() and time.time() - start < timeout:
-                for key in keys_for_all_shards:
-                    try:
-                        await client.set(key, "value")
-                        await client.get(key)
-                        executed_commands_count += 2
-                    except Exception as e:
-                        logging.error(f"Error in task {task_name}: {e}")
-                        await errors.put(f"Command failed in task {task_name}: {e}")
-                await asyncio.sleep(0.001)
-            logging.debug(f"{task_name}: task ended")
-
-        tasks = [
-            asyncio.create_task(
-                execute_commands(COMMANDS_EXECUTION_TIMEOUT, name),
-                name=name,
-            )
-            for name in task_names
-        ]
-
-        logging.info("Waiting for tasks to start and have a few cycles executed ...")
-        await asyncio.sleep(3)
-
-        logging.info("Executing FI command that triggers the desired effect...")
-        trigger_task = asyncio.create_task(
-            self._trigger_effect(
-                fault_injector_client_oss_api,
-                cluster_endpoint_config,
-                effect_name,
-                trigger,
-                timeout=RESHARD_OP_TIMEOUT,
-            )
-        )
-        self.maintenance_ops_tasks.append(trigger_task)
-
-        # Wait without raising: a failed trigger must still stop the command
-        # tasks, or gathering them would never return.
-        await asyncio.wait([trigger_task])
-        await asyncio.sleep(POST_EFFECT_COMMANDS_DURATION)
-        effect_done.set()
-        await asyncio.gather(*tasks)
-
-        await trigger_task
-        self.maintenance_ops_tasks.remove(trigger_task)
-
-        # Drain any in-flight topology-update tasks before consuming buffers.
-        await self._drain_maint_notification_tasks(client)
-
-        # Consume all node connection buffers to validate no notifications were
-        # left unconsumed.
-        logging.info(
-            "Consuming all buffers to validate no notifications were left unconsumed..."
-        )
-        # Snapshot the node list before iterating: the awaits in this loop
-        # (sleep + read_response) yield to the event loop, where reading a push
-        # notification can schedule a background topology-update task that
-        # mutates nodes_cache (set_nodes with remove_old=True), causing
-        # "dictionary changed size during iteration". Same reason the inner loop
-        # snapshots node._connections.
-        for node in list(client.nodes_manager.nodes_cache.values()):
-            for conn in list(node._connections):
-                if conn.is_connected:
-                    # Async can_read() is non-blocking (it only checks the buffer),
-                    # unlike the sync can_read(timeout=...). Give any in-flight push
-                    # data a moment to land before draining the buffer.
-                    await asyncio.sleep(0.2)
-                    try:
-                        while await conn.can_read():
-                            await conn.read_response(push_request=True)
-                    except RedisConnectionError:
-                        # remove/failover migrations close connections to the
-                        # removed/failed-over node server-side. async can_read()
-                        # reports buffered data first, then raises on EOF (a
-                        # closed connection must not be reused), and
-                        # read_response() hits "Connection closed by server" if
-                        # the close lands mid-read. A closed connection has
-                        # nothing left to drain — this is expected during the
-                        # migration, not an unconsumed push.
-                        pass
-            logging.info(f"Consumed all buffers for node: {node.name}")
-        logging.info("All buffers consumed.")
-
-        self._fail_on_command_errors(errors, "command execution tasks")

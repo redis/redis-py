@@ -59,6 +59,7 @@ from tests.test_scenario.scenario_monitor import (
     bound_to,
     instrument,
     process_sockets_to,
+    relaxed_at,
     unattributed_events,
 )
 from tests.test_scenario.scenario_workloads import (
@@ -335,6 +336,97 @@ def validate_expected_errors(
     assert len(errors) <= limit, (
         f"{len(errors)} expected errors, more than {limit}: "
         + "; ".join(f"{e.command} {e.error_type}: {e.message}" for e in errors[:5])
+    )
+
+
+def is_best_effort_timeout(error: CommandError, timeline: Timeline) -> bool:
+    """Whether error is a timeout that maintenance notifications allow.
+
+    The client relaxes the timeout of a connection when it processes a
+    maintenance notification.
+    A command already sent on the connection may still time out: relaxing the
+    timeout of a command in flight is best effort.
+    So a TimeoutError is allowed if:
+    - it happens during an operation, and
+    - every attempt of the command that timed out was sent on its connection
+      before the client relaxed that connection, during the same operation.
+    A timeout is not allowed on a connection the client did not relax during the
+    operation, or for an attempt sent after the connection was relaxed.
+    The hooks of instrument_notifications() record the attempts and the
+    relaxations.
+    """
+    if error.error_type != "TimeoutError" or not error.timeouts:
+        return False
+    window = next(
+        (
+            (start, end)
+            for start, end in timeline.transition_windows()
+            if start <= error.at <= end
+        ),
+        None,
+    )
+    if window is None:
+        return False
+    start, end = window
+    return all(
+        attempt.sent is not None
+        and any(
+            max(start, attempt.sent) <= relaxed <= end
+            for relaxed in relaxed_at.get(id(attempt.connection), ())
+        )
+        for attempt in error.timeouts
+    )
+
+
+def _describe_error(error: CommandError, timeline: Timeline) -> str:
+    """The error, with its timed-out attempts and when their connections were
+    relaxed, in seconds after the timeline started."""
+    description = f"{error.command} {error.error_type}: {error.message}"
+    for attempt in error.timeouts:
+        sent = (
+            "never"
+            if attempt.sent is None
+            else f"{attempt.sent - timeline.started:.1f}s"
+        )
+        relaxed = [
+            f"{at - timeline.started:.1f}s"
+            for at in relaxed_at.get(id(attempt.connection), ())
+        ]
+        description += (
+            f" (sent {sent}, timed out {attempt.at - timeline.started:.1f}s, "
+            f"connection relaxed at {relaxed or 'never'})"
+        )
+    return description
+
+
+def validate_errors_with_notifications(
+    stats: WorkloadStats,
+    timeline: Timeline,
+    expected: Callable[[CommandError], bool] | None = None,
+):
+    """Check the app's errors with maintenance notifications on.
+
+    No command may fail, apart from the timeouts is_best_effort_timeout allows.
+    expected marks the errors a scenario causes on purpose.
+    They are left out here, and the scenario validates them itself.
+    """
+    best_effort: list[CommandError] = []
+    rejected: list[CommandError] = []
+    for error in stats.errors:
+        if expected is not None and expected(error):
+            continue
+        if is_best_effort_timeout(error, timeline):
+            best_effort.append(error)
+        else:
+            rejected.append(error)
+    logging.info(
+        f"{len(best_effort)} timeouts of commands sent before the client relaxed "
+        f"their connection"
+    )
+    assert not rejected, (
+        f"{len(rejected)} error(s) besides the timeouts of commands sent before the "
+        f"client relaxed their connection: "
+        + "; ".join(_describe_error(e, timeline) for e in rejected[:5])
     )
 
 
@@ -934,6 +1026,10 @@ def connections_kept_expectation(
     These errors are expected.
     Each consumer of the blocking workload is blocked on one queue at a time.
     So it gets at most one UNBLOCKED for each shard.
+
+    A command that times out drops its connection.
+    Those drops are not counted: the scenario validates the timeouts themselves.
+    Only the hooks of instrument_notifications() record the timeouts.
     """
 
     def reached(client) -> bool:
@@ -946,9 +1042,11 @@ def connections_kept_expectation(
     def validate(monitor: ClientMonitor, timeline: Timeline):
         start, end = timeline.transition_windows()[-1]
         drops = monitor.count("drop", start=start, end=end)
-        assert drops <= NODE_CONNECTION_SLACK, (
+        timed_out = monitor.count("timed_out", start=start, end=end)
+        assert drops - timed_out <= NODE_CONNECTION_SLACK, (
             f"{drops} connections dropped during {timeline.operations[-1].name}, "
-            f"which keeps them (at most {NODE_CONNECTION_SLACK})"
+            f"{timed_out} of them by a timeout, which keeps them (at most "
+            f"{NODE_CONNECTION_SLACK} more)"
         )
         final = frozenset(monitor.snapshots[-1].peers)
         assert final == peers, (
@@ -1079,8 +1177,8 @@ def collect_failure(failures: list[str], workload: str, check: Callable[[], None
 class MaintScenarioBase(TestPushNotificationsBase):
     """Runs a scenario: the app in the background, operations in the main thread.
 
-    The app runs every workload of SCENARIO_WORKLOADS at the same time, each on a
-    client and with a monitor of its own, so each client is validated on its own.
+    The app runs every workload of workloads at the same time, each on a client and
+    with a monitor of its own, so each client is validated on its own.
     A scenario calls _start_app, runs its operations on self._timeline, then calls
     _finish, which runs the steady window, the shared validations and the close.
     _run_operation does all of that after _start_app, for a scenario of one
@@ -1092,7 +1190,14 @@ class MaintScenarioBase(TestPushNotificationsBase):
     - _worker_keys picks the keys of each worker.
     - _validate_client_state checks the client at the end.
     - _effect_expectation says what the client must see after an effect.
+
+    A suite with maintenance notifications on changes the class attributes, the
+    hooks (_instrument) and the error checks (_validate_errors).
     """
+
+    # The workloads the app runs, and how long it keeps running after an effect.
+    workloads: list[str] = SCENARIO_WORKLOADS
+    operate_seconds: float = OPERATE_SECONDS
 
     @pytest.fixture(autouse=True)
     def setup_and_cleanup(self, fault_injector_client_oss_api: FaultInjectorClient):
@@ -1167,8 +1272,8 @@ class MaintScenarioBase(TestPushNotificationsBase):
 
         # The hooks go in first, so each monitor also sees its client's first
         # connects and refresh.
-        instrument(monkeypatch)
-        for name in SCENARIO_WORKLOADS:
+        self._instrument(monkeypatch)
+        for name in self.workloads:
             self._runs.append(self._new_run(name, **client_kwargs))
 
         self._timeline = Timeline()
@@ -1206,6 +1311,18 @@ class MaintScenarioBase(TestPushNotificationsBase):
                 f"Warm-up extended by {_now() - started:.0f}s; connections the "
                 f"workers still lack: {missing}"
             )
+
+    def _instrument(self, monkeypatch):
+        """Install the hooks that feed the monitors; see instrument()."""
+        instrument(monkeypatch)
+
+    def _validate_errors(
+        self,
+        run: WorkloadRun,
+        expected_errors: Callable[[CommandError], bool] | None,
+    ):
+        """Check the app's errors; see validate_errors."""
+        validate_errors(run.app.stats, self._timeline, expected_errors)
 
     def _new_client(self, **client_kwargs) -> Redis | RedisCluster:
         """A client of the database with maintenance notifications disabled."""
@@ -1333,7 +1450,7 @@ class MaintScenarioBase(TestPushNotificationsBase):
 
             def check(run=run):
                 with bound_to(run.monitor):
-                    validate_errors(run.app.stats, timeline, expected_errors)
+                    self._validate_errors(run, expected_errors)
                     run.app.validate()
                     validate_connections(run.monitor, timeline, expected_dials)
                     validate_held_connections(run.monitor, timeline)
@@ -1445,7 +1562,7 @@ class MaintScenarioBase(TestPushNotificationsBase):
         return output
 
     def _run_operation(self, name: str, operate: Callable[[set[str]], Expectation]):
-        """Run one operation, keep the app running for OPERATE_SECONDS, and finish
+        """Run one operation, keep the app running for operate_seconds, and finish
         the scenario.
 
         Call _start_app first, so the app is running.
@@ -1467,8 +1584,8 @@ class MaintScenarioBase(TestPushNotificationsBase):
         )
         for run in self._runs:
             logging.info(f"[{run.name}] After {name}: {expectation.status(run.client)}")
-        logging.info(f"Operating for {OPERATE_SECONDS}s")
-        time.sleep(OPERATE_SECONDS)
+        logging.info(f"Operating for {self.operate_seconds}s")
+        time.sleep(self.operate_seconds)
 
         def validate_run(run: WorkloadRun):
             expectation.validate(run.monitor, timeline)

@@ -10,8 +10,13 @@ from typing import Callable
 
 from redis.asyncio import Redis, RedisCluster
 from redis.asyncio.cluster import NodesManager
-from redis.asyncio.connection import AbstractConnection, Connection
-from redis.exceptions import AuthenticationError, MovedError
+from redis.asyncio.connection import (
+    AbstractConnection,
+    AsyncMaintNotificationsAbstractConnection,
+    Connection,
+)
+from redis.exceptions import AuthenticationError, MovedError, TimeoutError
+from redis.utils import SENTINEL
 from tests.test_scenario.scenario_monitor import (
     AUTH_REJECTED_MESSAGE,
     MONITOR_INTERVAL_SECONDS,
@@ -23,7 +28,12 @@ from tests.test_scenario.scenario_monitor import (
     _now,
     _primaries,
     record,
+    record_relaxed,
+    record_sent,
+    record_timed_out,
     refreshing,
+    relaxed_at,
+    relaxed_connections,
     unattributed_events,
 )
 
@@ -105,6 +115,47 @@ def instrument(monkeypatch):
     monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
     monkeypatch.setattr(NodesManager, "initialize", initialize)
     monkeypatch.setattr(NodesManager, "move_slot", move_slot)
+
+
+def instrument_notifications(monkeypatch):
+    """The async counterpart of instrument_notifications in the sync suite.
+
+    The pool handler schedules its deferred work as tasks, which inherit the
+    monitor binding of the task that scheduled them, so no hook is needed for it.
+    """
+    relaxed_at.clear()
+    relaxed_connections.clear()
+    original_set_tmp_settings = (
+        AsyncMaintNotificationsAbstractConnection.set_tmp_settings
+    )
+    original_send_packed_command = AbstractConnection.send_packed_command
+    original_read_response = AbstractConnection.read_response
+
+    def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
+        if tmp_relaxed_timeout != -1:
+            record_relaxed(self)
+        return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
+
+    async def send_packed_command(self, command, check_health=True):
+        record_sent(self)
+        try:
+            return await original_send_packed_command(self, command, check_health)
+        except TimeoutError:
+            record_timed_out(self)
+            raise
+
+    async def read_response(self, *args, **kwargs):
+        try:
+            return await original_read_response(self, *args, **kwargs)
+        except TimeoutError:
+            record_timed_out(self)
+            raise
+
+    monkeypatch.setattr(
+        AsyncMaintNotificationsAbstractConnection, "set_tmp_settings", set_tmp_settings
+    )
+    monkeypatch.setattr(AbstractConnection, "send_packed_command", send_packed_command)
+    monkeypatch.setattr(AbstractConnection, "read_response", read_response)
 
 
 def inject_auth_outage(monkeypatch, outage: AuthOutage):

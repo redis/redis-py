@@ -12,6 +12,7 @@ from tests.test_scenario.scenario_monitor import (
     _now,
     bound_to,
     counting_drops,
+    tracking_attempts,
 )
 from tests.test_scenario.scenario_workloads import (
     BLOCKING_PRODUCER_PAUSE_SECONDS,
@@ -242,13 +243,14 @@ class AsyncScenarioApp:
     async def run(
         self, command: str, call: Callable[[Redis | RedisCluster], Awaitable]
     ):
-        try:
-            result = await call(self.client)
-            self.stats.ok()
-            return result
-        except Exception as e:
-            self.stats.failed(command, e)
-            raise
+        with tracking_attempts() as attempts:
+            try:
+                result = await call(self.client)
+                self.stats.ok()
+                return result
+            except Exception as e:
+                self.stats.failed(command, e, attempts.timed_out)
+                raise
 
     async def counted(
         self,
