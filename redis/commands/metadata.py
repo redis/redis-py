@@ -33,11 +33,14 @@ against a live
 was checked against and the entries that diverge on purpose, before editing it by hand.
 """
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import Enum
 from types import MappingProxyType
+
+from redis.utils import SENTINEL
 
 __all__ = [
     "AsyncBaseMetadataResolver",
@@ -212,6 +215,118 @@ commands under their lowercased prefix (``"json"``, ``"ts"``, ``"ft"``), and con
 subcommands under their space-joined name (``"memory usage"``), which is the form
 ``execute_command`` receives as ``args[0]``.
 """
+
+
+# Where each blocking command carries its block time, and the factor that converts it
+# to seconds. The server holds the reply to these commands for up to the block time, so
+# the client must not give up on the reply after ``socket_timeout`` alone (#2807).
+#
+# The position indexes the arguments after the command name, so -1 is the last one.
+# None stands for the value that follows the ``BLOCK`` token, which XREAD and XREADGROUP
+# carry only when they block.
+#
+# The table is static and keyed by command name rather than hung off the ``is_blocking``
+# records above: those come from ``COMMAND INFO``, which is not always fetched, and no
+# server reply says where a command carries its block time.
+_BLOCK_TIME_ARGUMENTS: Mapping[str, tuple[int | None, float]] = MappingProxyType(
+    {
+        "BLPOP": (-1, 1.0),
+        "BRPOP": (-1, 1.0),
+        "BRPOPLPUSH": (-1, 1.0),
+        "BLMOVE": (-1, 1.0),
+        # BLMOVEM source destination LEFT|RIGHT LEFT|RIGHT timeout [COUNT|EXACTLY ...]
+        "BLMOVEM": (4, 1.0),
+        "BZPOPMIN": (-1, 1.0),
+        "BZPOPMAX": (-1, 1.0),
+        "BLMPOP": (0, 1.0),
+        "BZMPOP": (0, 1.0),
+        "XREAD": (None, 0.001),
+        "XREADGROUP": (None, 0.001),
+        "WAIT": (-1, 0.001),
+        "WAITAOF": (-1, 0.001),
+    }
+)
+
+
+def _upper_token(arg: object) -> str | None:
+    if isinstance(arg, str):
+        return arg.upper()
+    if isinstance(arg, bytes):
+        return arg.decode("latin-1").upper()
+    return None
+
+
+def _block_time_seconds(args: tuple) -> float | None:
+    """Return the block time a command carries, in seconds.
+
+    Args:
+        args: The command as ``execute_command`` receives it, name first.
+
+    Returns:
+        The block time, or None when the command is not a blocking command, does not
+        block (XREAD without ``BLOCK``), or carries no valid block time. An invalid block
+        time is left for the server to reject.
+    """
+    spec = _BLOCK_TIME_ARGUMENTS.get(_upper_token(args[0]))
+    if spec is None:
+        return None
+    position, scale = spec
+    if position is None:
+        # Scan the options up to STREAMS, past XREADGROUP's group and consumer
+        # names, so a name that reads ``BLOCK`` is not taken for the option.
+        value = None
+        index = 1
+        while index < len(args) - 1:
+            token = _upper_token(args[index])
+            if token == "STREAMS":
+                break
+            if token == "BLOCK":
+                value = args[index + 1]
+                break
+            index += 3 if token == "GROUP" else 1
+        if value is None:
+            return None
+    else:
+        index = position + 1 if position >= 0 else len(args) + position
+        if index < 1 or index >= len(args):
+            return None
+        value = args[index]
+    try:
+        block_time = float(value) * scale
+    except (TypeError, ValueError):
+        return None
+    if block_time < 0 or not math.isfinite(block_time):
+        return None
+    return block_time
+
+
+def _block_read_timeout(args: tuple, connection: object) -> float | None | object:
+    """Return the read timeout for the reply to a command.
+
+    A blocking command is read with its block time plus ``socket_timeout``, so the
+    network allowance still applies once the server stops blocking. The connection's
+    current ``socket_timeout`` is used, so a timeout relaxed for maintenance is
+    included. It is read only for a blocking command.
+
+    Args:
+        args: The command as ``execute_command`` receives it, name first.
+        connection: The connection the command was sent on.
+
+    Returns:
+        ``SENTINEL`` when the read keeps ``socket_timeout``: the command does not block,
+        or ``socket_timeout`` is None and the read already has no deadline. None when
+        the block time is 0, so the server blocks until data arrives and the read must
+        too. Otherwise, the read timeout in seconds.
+    """
+    block_time = _block_time_seconds(args)
+    if block_time is None:
+        return SENTINEL
+    socket_timeout = connection.socket_timeout
+    if socket_timeout is None:
+        return SENTINEL
+    if block_time == 0:
+        return None
+    return block_time + socket_timeout
 
 
 def _lowercase_keyed(

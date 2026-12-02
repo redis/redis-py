@@ -54,6 +54,7 @@ from redis.commands.metadata import (
     RequestPolicy,
     ResponsePolicy,
     StaticMetadataResolver,
+    _block_read_timeout,
 )
 from redis.commands.policies import PolicyResolver, StaticPolicyResolver
 from redis.connection import (
@@ -2899,7 +2900,12 @@ class RedisCluster(
                     kwargs.pop("keys", None)
                 else:
                     connection.send_command(*args, **kwargs)
-                    response = redis_node.parse_response(connection, command, **kwargs)
+                    response = redis_node.parse_response(
+                        connection,
+                        command,
+                        _read_timeout=_block_read_timeout(args, connection),
+                        **kwargs,
+                    )
 
                     # Remove keys entry, it needs only for cache.
                     kwargs.pop("keys", None)

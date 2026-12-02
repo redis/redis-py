@@ -16,6 +16,8 @@ from redis.commands.metadata import (
     _DEFAULT_KEYED_METADATA,
     _DEFAULT_KEYLESS_METADATA,
     _MEMO_MAX_ENTRIES,
+    _block_read_timeout,
+    _block_time_seconds,
     _is_replica_safe,
     _is_trackable_read,
     _METADATA_BY_REQUEST_POLICY,
@@ -41,7 +43,7 @@ from redis.commands.policies import (
     PolicyResolver,
     StaticPolicyResolver,
 )
-from redis.utils import str_if_bytes
+from redis.utils import SENTINEL, str_if_bytes
 from tests.conftest import skip_if_server_version_lt
 
 # The server the static table was generated from.
@@ -2283,3 +2285,83 @@ class TestStaticMetadataAgainstServer:
 
         # Unknown to the table and to the server.
         assert resolver.resolve("nosuchmodule.nosuchcommand") is None
+
+
+class TestBlockTime:
+    @pytest.mark.parametrize(
+        "args, expected",
+        [
+            (("BLPOP", "a", "b", 5), 5),
+            (("blpop", "a", 0), 0),
+            ((b"BRPOP", b"a", b"1.5"), 1.5),
+            (("BRPOPLPUSH", "a", "b", 2), 2),
+            (("BLMOVE", "a", "b", "LEFT", "RIGHT", 2), 2),
+            (("BLMOVEM", "a", "b", "LEFT", "RIGHT", 3, "COUNT", 2, "OBO"), 3),
+            (("BZPOPMIN", "z", 0.5), 0.5),
+            (("BZPOPMAX", "z", 4), 4),
+            (("BLMPOP", 2, 2, "a", "b", "LEFT", "COUNT", 7), 2),
+            (("BZMPOP", 0.5, 1, "z", "MIN"), 0.5),
+            (("XREAD", "COUNT", 1, b"BLOCK", "2000", "STREAMS", "s", "$"), 2),
+            (("XREAD", "block", 0, "STREAMS", "s", "$"), 0),
+            (("XREADGROUP", "GROUP", "g", "c", "BLOCK", 1500, "STREAMS", "s"), 1.5),
+            (("WAIT", 1, 1500), 1.5),
+            (("WAITAOF", 0, 1, 250), 0.25),
+        ],
+    )
+    def test_block_time_seconds(self, args, expected):
+        assert _block_time_seconds(args) == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ("GET", "k"),
+            ("LPOP", "a"),
+            ("BLPOP",),
+            ("BLMOVEM", "a", "b"),
+            ("BLPOP", "a", "soon"),
+            ("BLPOP", "a", -1),
+            ("BLPOP", "a", "inf"),
+            ("BLPOP", "a", None),
+            # XREAD carries a block time only with BLOCK, and only before STREAMS.
+            ("XREAD", "COUNT", 1, "STREAMS", "s", "$"),
+            ("XREAD", "STREAMS", "BLOCK", "0"),
+            ("XREAD", "BLOCK"),
+            # Group and consumer names are not options, even when they read BLOCK.
+            ("XREADGROUP", "GROUP", "BLOCK", "5", "STREAMS", "s", ">"),
+        ],
+    )
+    def test_no_block_time(self, args):
+        assert _block_time_seconds(args) is None
+
+    def test_group_name_block_does_not_hide_the_option(self):
+        args = ("XREADGROUP", "GROUP", "BLOCK", "5", "BLOCK", 100, "STREAMS", "s")
+        assert _block_time_seconds(args) == pytest.approx(0.1)
+
+    def test_read_timeout_is_block_time_plus_socket_timeout(self):
+        assert _block_read_timeout(
+            ("BLPOP", "a", 3), Mock(socket_timeout=0.5)
+        ) == pytest.approx(3.5)
+        assert _block_read_timeout(
+            ("WAIT", 1, 100), Mock(socket_timeout=2)
+        ) == pytest.approx(2.1)
+
+    def test_block_time_zero_reads_without_deadline(self):
+        assert _block_read_timeout(("BLPOP", "a", 0), Mock(socket_timeout=0.5)) is None
+
+    @pytest.mark.parametrize(
+        "args, socket_timeout",
+        [
+            (("BLPOP", "a", 3), None),
+            (("BLPOP", "a", 0), None),
+            (("GET", "k"), 0.5),
+            (("BLPOP", "a", "soon"), 0.5),
+        ],
+    )
+    def test_read_timeout_unchanged(self, args, socket_timeout):
+        assert (
+            _block_read_timeout(args, Mock(socket_timeout=socket_timeout)) is SENTINEL
+        )
+
+    def test_non_blocking_command_does_not_read_the_connection(self):
+        # Test doubles and custom connections need not define socket_timeout.
+        assert _block_read_timeout(("GET", "k"), object()) is SENTINEL

@@ -49,6 +49,7 @@ from redis.asyncio.connection import (
     ConnectionPool,
     SSLConnection,
     UnixDomainSocketConnection,
+    _read_blocking_response,
 )
 from redis.asyncio.lock import Lock
 from redis.asyncio.observability.recorder import (
@@ -71,6 +72,7 @@ from redis.commands import (
     list_or_args,
 )
 from redis.commands.helpers import parse_pubsub_subscriptions, pubsub_subscription_args
+from redis.commands.metadata import _block_read_timeout
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
 from redis.driver_info import DriverInfo, resolve_driver_info
 from redis.event import (
@@ -918,7 +920,12 @@ class Redis(
             key, fieldset_name, values = himport_set
             return await self._himport_execute_set(conn, key, fieldset_name, values)
         await conn.send_command(*args)
-        return await self.parse_response(conn, command_name, **options)
+        return await self.parse_response(
+            conn,
+            command_name,
+            _read_timeout=_block_read_timeout(args, conn),
+            **options,
+        )
 
     async def _himport_reconcile_discards(self, conn):
         """Delegate to the shared async HIMPORT executor."""
@@ -1034,7 +1041,12 @@ class Redis(
                     await pool.release(conn)
 
     async def parse_response(
-        self, connection: Connection, command_name: Union[str, bytes], **options
+        self,
+        connection: Connection,
+        command_name: Union[str, bytes],
+        *,
+        _read_timeout: float | None | object = SENTINEL,
+        **options,
     ):
         """Parses a response from the Redis server"""
         try:
@@ -1043,8 +1055,12 @@ class Redis(
                 options.pop(NEVER_DECODE)
                 if command_name == "INFO":
                     response = decode_info(response, self.get_encoder())
-            else:
+            elif _read_timeout is SENTINEL:
                 response = await connection.read_response()
+            else:
+                # The read deadline of a blocking command, from
+                # ``_block_read_timeout``.
+                response = await _read_blocking_response(connection, _read_timeout)
         except ResponseError:
             if EMPTY_RESPONSE in options:
                 return options[EMPTY_RESPONSE]

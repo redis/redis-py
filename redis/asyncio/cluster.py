@@ -65,6 +65,7 @@ from redis.asyncio.connection import (
     Connection,
     ConnectionPoolInterface,
     SSLConnection,
+    _read_blocking_response,
     parse_url,
 )
 from redis.asyncio.lock import Lock
@@ -126,6 +127,7 @@ from redis.commands.metadata import (
     CommandPolicies,
     RequestPolicy,
     ResponsePolicy,
+    _block_read_timeout,
 )
 from redis.commands.policies import AsyncPolicyResolver, AsyncStaticPolicyResolver
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
@@ -2804,7 +2806,12 @@ class ClusterNode:
                 self._free.extend(connections)
 
     async def parse_response(
-        self, connection: Connection, command: str, **kwargs: Any
+        self,
+        connection: Connection,
+        command: str,
+        *,
+        _read_timeout: float | None | object = SENTINEL,
+        **kwargs: Any,
     ) -> Any:
         try:
             if NEVER_DECODE in kwargs:
@@ -2812,8 +2819,12 @@ class ClusterNode:
                 kwargs.pop(NEVER_DECODE)
                 if command == "INFO":
                     response = decode_info(response, self.get_encoder())
-            else:
+            elif _read_timeout is SENTINEL:
                 response = await connection.read_response()
+            else:
+                # The read deadline of a blocking command, from
+                # ``_block_read_timeout``.
+                response = await _read_blocking_response(connection, _read_timeout)
         except ResponseError:
             if EMPTY_RESPONSE in kwargs:
                 return kwargs[EMPTY_RESPONSE]
@@ -2877,7 +2888,12 @@ class ClusterNode:
             await connection.send_packed_command(connection.pack_command(*args))
 
             # Read response
-            return await self.parse_response(connection, args[0], **kwargs)
+            return await self.parse_response(
+                connection,
+                args[0],
+                _read_timeout=_block_read_timeout(args, connection),
+                **kwargs,
+            )
         except ResponseError as e:
             if _is_unblocked_by_failover(e):
                 # The server closes the connection after this reply

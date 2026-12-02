@@ -44,7 +44,7 @@ from redis.commands import (
 )
 from redis.commands.core import Script
 from redis.commands.helpers import parse_pubsub_subscriptions, pubsub_subscription_args
-from redis.commands.metadata import MetadataResolver
+from redis.commands.metadata import MetadataResolver, _block_read_timeout
 from redis.connection import (
     AbstractConnection,
     Connection,
@@ -906,7 +906,12 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             key, fieldset_name, values = himport_set
             return self._himport_execute_set(conn, key, fieldset_name, values)
         conn.send_command(*args, **options)
-        return self.parse_response(conn, command_name, **options)
+        return self.parse_response(
+            conn,
+            command_name,
+            _read_timeout=_block_read_timeout(args, conn),
+            **options,
+        )
 
     def _himport_reconcile_discards(self, conn):
         """Delegate to the shared sync HIMPORT executor."""
@@ -1015,7 +1020,9 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 if not self.connection:
                     pool.release(conn)
 
-    def parse_response(self, connection, command_name, **options):
+    def parse_response(
+        self, connection, command_name, *, _read_timeout=SENTINEL, **options
+    ):
         """Parses a response from the Redis server"""
         try:
             if NEVER_DECODE in options:
@@ -1023,8 +1030,13 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 options.pop(NEVER_DECODE)
                 if command_name == "INFO":
                     response = decode_info(response, self.get_encoder())
-            else:
+            elif _read_timeout is SENTINEL:
                 response = connection.read_response()
+            else:
+                # The read deadline of a blocking command, from
+                # ``_block_read_timeout``. A read that times out disconnects,
+                # so a late reply never reaches the next command.
+                response = connection.read_response(timeout=_read_timeout)
         except ResponseError:
             if EMPTY_RESPONSE in options:
                 return options[EMPTY_RESPONSE]
