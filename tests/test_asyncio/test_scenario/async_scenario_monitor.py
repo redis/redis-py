@@ -1,12 +1,14 @@
 """The async counterparts of the client monitor and the client-side fault hooks in
 tests/test_scenario/scenario_monitor.py: the sampler is a task on the event loop,
 and the instrumentation wraps the asyncio connection and nodes manager classes.
+As in the sync suite, a standalone client's endpoint is its only primary.
 """
 
 import asyncio
+from collections import Counter
 from typing import Callable
 
-from redis.asyncio import RedisCluster
+from redis.asyncio import Redis, RedisCluster
 from redis.asyncio.cluster import NodesManager
 from redis.asyncio.connection import AbstractConnection, Connection
 from redis.exceptions import AuthenticationError, MovedError
@@ -16,6 +18,7 @@ from tests.test_scenario.scenario_monitor import (
     AuthOutage,
     ClientMonitor,
     ClientSnapshot,
+    _endpoint,
     _mapped_slots,
     _now,
     _primaries,
@@ -117,8 +120,16 @@ def inject_auth_outage(monkeypatch, outage: AuthOutage):
     )
 
 
-def _client_connections(client: RedisCluster) -> list:
-    """Every connection the client's nodes and startup nodes hold."""
+def _client_connections(client: Redis | RedisCluster) -> list:
+    """Every connection the client holds.
+
+    A standalone client has one pool.
+    A cluster client has the connections of every node and startup node.
+    """
+    if isinstance(client, Redis):
+        # No await, so no other task changes the pool meanwhile.
+        pool = client.connection_pool
+        return [*pool._get_free_connections(), *pool._get_in_use_connections()]
     # A startup node is often the same object as a node of the topology.
     nodes = {
         id(node): node
@@ -130,20 +141,55 @@ def _client_connections(client: RedisCluster) -> list:
     return [conn for node in nodes.values() for conn in node._connections]
 
 
-def _open_sockets(client: RedisCluster) -> int:
+def _open_sockets(client: Redis | RedisCluster) -> int:
     return sum(1 for conn in _client_connections(client) if conn.is_connected)
 
 
-def _connections_to(client: RedisCluster, address: str) -> int:
-    """The connected sockets the client holds to address. A connection whose
-    connect failed stays with the node, disconnected, so it is not counted."""
+def _connections_to(client: Redis | RedisCluster, address: str) -> int:
+    """The connected sockets the client holds to address.
+
+    A connection whose connect failed stays with its node, disconnected.
+    In a standalone client, it stays in the pool.
+    Such a connection is not counted.
+    """
+    if isinstance(client, Redis):
+        return _open_sockets(client) if address == _endpoint(client) else 0
     node = client.get_node(node_name=address)
     if node is None:
         return 0
     return sum(1 for conn in node._connections if conn.is_connected)
 
 
-def _snapshot(client: RedisCluster) -> ClientSnapshot:
+def _peers(connections: list) -> dict[str, int]:
+    """Count the connections by the IP they are connected to."""
+    return dict(
+        Counter(peer for peer in (c.getpeername() for c in connections) if peer)
+    )
+
+
+def _connected_peers(client: Redis) -> frozenset[str]:
+    """The IPs the standalone client is connected to."""
+    return frozenset(_snapshot(client).peers)
+
+
+def _standalone_snapshot(client: Redis) -> ClientSnapshot:
+    connections = _client_connections(client)
+    endpoint = _endpoint(client)
+    connected = sum(1 for conn in connections if conn.is_connected)
+    return ClientSnapshot(
+        _now(),
+        frozenset({endpoint}),
+        {endpoint: len(connections)},
+        {endpoint: connected},
+        connected,
+        0,
+        _peers(connections),
+    )
+
+
+def _snapshot(client: Redis | RedisCluster) -> ClientSnapshot:
+    if isinstance(client, Redis):
+        return _standalone_snapshot(client)
     nodes = list(client.nodes_manager.nodes_cache.items())
     return ClientSnapshot(
         _now(),
