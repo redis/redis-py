@@ -8,7 +8,7 @@ the effect, and its final state.
 tests/test_scenario/maint_notifications_scenario_helpers.py says what differs with
 maintenance notifications on.
 The main difference is in the errors: no command may fail, apart from a timeout of a
-command sent before the client relaxed the timeout of its connection.
+command in flight when the client relaxed the timeout of its connection.
 """
 
 import logging

@@ -20,6 +20,7 @@ What differs:
 from typing import Any, Callable
 
 from redis import Redis, RedisCluster
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.maint_notifications import EndpointType
 from tests.test_scenario.conftest import (
     get_cluster_client_maint_notifications,
@@ -156,5 +157,10 @@ class ClusterNotificationsScenarioBase(
                 continue
             for conn in self._get_all_connections_in_pool(node.redis_connection):
                 if conn._sock:
-                    while conn.can_read(timeout=0.2):
-                        conn.read_response(push_request=True)
+                    try:
+                        while conn.can_read(timeout=0.2):
+                            conn.read_response(push_request=True)
+                    except RedisConnectionError:
+                        # The server closes the connections to a removed node. A
+                        # closed connection has nothing left to read.
+                        pass

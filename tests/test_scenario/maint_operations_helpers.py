@@ -348,10 +348,13 @@ def is_best_effort_timeout(error: CommandError, timeline: Timeline) -> bool:
     timeout of a command in flight is best effort.
     So a TimeoutError is allowed if:
     - it happens during an operation, and
-    - every attempt of the command that timed out was sent on its connection
-      before the client relaxed that connection, during the same operation.
+    - the client relaxed the connection of every attempt that timed out while the
+      attempt was in flight: after it was sent and before it timed out, during the
+      same operation.
     A timeout is not allowed on a connection the client did not relax during the
     operation, or for an attempt sent after the connection was relaxed.
+    A relax after the attempt timed out does not count either.
+    It could not help the attempt, which had already failed.
     The hooks of instrument_notifications() record the attempts and the
     relaxations.
     """
@@ -371,7 +374,7 @@ def is_best_effort_timeout(error: CommandError, timeline: Timeline) -> bool:
     return all(
         attempt.sent is not None
         and any(
-            max(start, attempt.sent) <= relaxed <= end
+            max(start, attempt.sent) <= relaxed <= min(end, attempt.at)
             for relaxed in relaxed_at.get(id(attempt.connection), ())
         )
         for attempt in error.timeouts
@@ -420,12 +423,12 @@ def validate_errors_with_notifications(
         else:
             rejected.append(error)
     logging.info(
-        f"{len(best_effort)} timeouts of commands sent before the client relaxed "
+        f"{len(best_effort)} timeouts of commands in flight when the client relaxed "
         f"their connection"
     )
     assert not rejected, (
-        f"{len(rejected)} error(s) besides the timeouts of commands sent before the "
-        f"client relaxed their connection: "
+        f"{len(rejected)} error(s) besides the timeouts of commands in flight when "
+        f"the client relaxed their connection: "
         + "; ".join(_describe_error(e, timeline) for e in rejected[:5])
     )
 
