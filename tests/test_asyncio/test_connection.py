@@ -553,6 +553,31 @@ async def test_disconnect_at_reply_yield_stops_the_read(parser_class, protocol):
 
 
 @pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class, protocol", ASYNC_PYTHON_PARSERS)
+@pytest.mark.parametrize("timeout", (0, 0.001))
+async def test_read_with_timeout_returns_a_buffered_large_reply(
+    parser_class, protocol, timeout
+):
+    """
+    A read with a timeout returns None when the timeout expires, and the next
+    read parses the reply again from its start. A yield would let the timeout
+    stop every such read at the same point, so these reads never yield and a
+    reply that is already buffered is returned at once. A later read without a
+    timeout (math.inf, as PubSub.listen() reads) yields again.
+    """
+    elements = 20 * _REPLY_YIELD_MIN_VALUES
+    conn = _buffered_connection(parser_class, _array_reply(elements) * 2, protocol)
+
+    response, turns = await _count_loop_turns(conn.read_response(timeout=timeout))
+    assert response == [b"x"] * elements
+    assert turns == 0
+
+    response, turns = await _count_loop_turns(conn.read_response(timeout=math.inf))
+    assert response == [b"x"] * elements
+    assert turns == (elements + 1) // _REPLY_YIELD_MIN_VALUES
+
+
+@pytest.mark.fixed_client
 @pytest.mark.parametrize(
     "parser_class",
     [_AsyncRESP2Parser, _AsyncRESP3Parser, _AsyncHiredisParser],

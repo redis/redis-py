@@ -582,6 +582,7 @@ class _AsyncRESPBase(AsyncBaseParser):
         "_pos",
         "_chunks",
         "_values",
+        "may_yield",
     )
 
     def __init__(self, socket_read_size: int):
@@ -591,6 +592,8 @@ class _AsyncRESPBase(AsyncBaseParser):
         self._chunks = []
         self._pos = 0
         self._values = 0
+        # Set by Connection for each read: off for a read with a user timeout
+        self.may_yield = True
 
     def _clear(self):
         self._buffer = b""
@@ -639,11 +642,17 @@ class _AsyncRESPBase(AsyncBaseParser):
         return bool(self._stream._buffer)
 
     async def _yield_to_event_loop(self) -> None:
-        """Let other tasks run in the middle of a large reply.
+        """Let other tasks run in the middle of a large reply, if allowed.
+
+        A read with a user timeout does not yield: when the timeout expires it
+        returns None, and the next read parses the reply again from its start,
+        so every read would stop at the same yield.
 
         The connection can be closed while this task waits. The rest of the
         reply would then come from a closed connection, so stop reading it.
         """
+        if not self.may_yield:
+            return
         await asyncio.sleep(0)
         if not self._connected:
             raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
