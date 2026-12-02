@@ -2597,6 +2597,58 @@ class TestTopologyRefreshPacing:
         warn.assert_not_called()
 
     @pytest.mark.fixed_client
+    async def test_pipeline_moved_patches_the_slot_and_counts_on_the_client(
+        self,
+    ) -> None:
+        """
+        A MOVED in a pipeline patches the slot before the command is resent, so
+        the resend goes to the new owner.
+        Each moved slot counts once on the client's counter. Reaching the
+        threshold asks for a refresh and resets the counter.
+        """
+        r = await get_mocked_redis_client(
+            host=default_host, port=default_port, reinitialize_steps=5
+        )
+        owner = r.get_node_from_key("foo")
+        other = next(
+            key
+            for key in (f"key{i}" for i in range(1000))
+            if r.keyslot(key) != r.keyslot("foo")
+            and r.get_node_from_key(key).name == owner.name
+        )
+        slots = [r.keyslot("foo"), r.keyslot(other)]
+        new_owner = next(n for n in r.get_primaries() if n.name != owner.name)
+
+        async def execute_pipeline(node, commands):
+            for cmd in commands:
+                slot = r.keyslot(cmd.args[1])
+                cmd.result = MovedError(f"{slot} {new_owner.host}:{new_owner.port}")
+            return True
+
+        r.reinitialize_counter = 3
+        with (
+            mock.patch.object(
+                ClusterNode,
+                "execute_pipeline",
+                autospec=True,
+                side_effect=execute_pipeline,
+            ),
+            mock.patch.object(
+                r, "execute_command", mock.AsyncMock(return_value=b"value")
+            ) as resend,
+        ):
+            assert await r.pipeline().get("foo").get(other).execute() == [
+                b"value",
+                b"value",
+            ]
+
+        assert resend.await_count == 2
+        for slot in slots:
+            assert r.nodes_manager.slots_cache[slot][0].name == new_owner.name
+        assert r._initialize is True
+        assert r.reinitialize_counter == 0
+
+    @pytest.mark.fixed_client
     @pytest.mark.parametrize("due", [True, False])
     @pytest.mark.parametrize("redirect", [True, False])
     async def test_transaction_threshold_asks_for_a_refresh(
@@ -9645,6 +9697,65 @@ class TestNodesManager:
         assert active_conn in node._free
         assert free_conn.reconnect is False
         assert active_conn.reconnect is False
+
+    @pytest.mark.fixed_client
+    async def test_set_nodes_retires_removed_node(self) -> None:
+        """
+        A command that took a node before the refresh removed it can still
+        connect again afterwards. The removed node is retired, so it closes that
+        connection on release instead of keeping it open until the node is
+        garbage collected. The node that stays is not retired.
+        """
+
+        class FakeConnection:
+            def __init__(self, **kwargs: Any) -> None:
+                self.is_connected = False
+
+            def should_reconnect(self) -> bool:
+                return False
+
+            def extract_connection_details(self) -> str:
+                return "fake connection details"
+
+            async def disconnect(self, nowait: bool = False) -> None:
+                self.is_connected = False
+
+        removed = ClusterNode(default_host, 7000, connection_class=FakeConnection)
+        kept = ClusterNode(default_host, 7001, connection_class=FakeConnection)
+        nodes_manager = NodesManager(
+            startup_nodes=[removed, kept],
+            require_full_coverage=False,
+            connection_kwargs={},
+        )
+        nodes_manager.nodes_cache = {removed.name: removed, kept.name: kept}
+
+        nodes_manager.set_nodes(
+            nodes_manager.nodes_cache, {kept.name: kept}, remove_old=True
+        )
+        await asyncio.gather(*nodes_manager._background_tasks)
+
+        assert removed._retired is True
+        assert kept._retired is False
+
+        # A connection opened on the removed node after the refresh, which the
+        # command connects
+        late_conn = removed.acquire_connection()
+        late_conn.is_connected = True
+        removed.release(late_conn)
+        await asyncio.gather(*removed._background_tasks)
+
+        assert late_conn.is_connected is False
+        assert late_conn in removed._free
+
+        kept_conn = kept.acquire_connection()
+        kept_conn.is_connected = True
+        kept.release(kept_conn)
+
+        assert kept._background_tasks == set()
+        assert kept_conn.is_connected is True
+        assert kept_conn in kept._free
+
+        await kept.disconnect()
 
     @pytest.mark.fixed_client
     async def test_refresh_keeps_connections_of_nodes_that_switch_roles(
