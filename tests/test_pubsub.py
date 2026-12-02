@@ -2080,6 +2080,32 @@ class TestPubSubWorkerThread:
         assert not pubsub_thread.is_alive()
 
     @pytest.mark.parametrize("sharded_pubsub", [False, True])
+    def test_stop_does_not_wait_sleep_time_when_unsubscribed(self, sharded_pubsub):
+        # An unsubscribed get_message waits on subscribed_event for its whole
+        # timeout, so stop() must not depend on that wait ending.
+        never_subscribed = threading.Event()
+        waiting = threading.Event()
+
+        def get_message(ignore_subscribe_messages=False, timeout=0.0):
+            waiting.set()
+            never_subscribed.wait(timeout)
+
+        pubsub = mock.Mock(subscribed=False)
+        pubsub.get_message = pubsub.get_sharded_message = get_message
+        thread = redis.client.PubSubWorkerThread(
+            pubsub, sleep_time=30, daemon=True, sharded_pubsub=sharded_pubsub
+        )
+        thread.start()
+        try:
+            assert waiting.wait(timeout=2.0)
+            start = time.monotonic()
+            thread.stop(timeout=5.0)
+            assert time.monotonic() - start < 2.0
+            assert not thread.is_alive()
+        finally:
+            never_subscribed.set()
+
+    @pytest.mark.parametrize("sharded_pubsub", [False, True])
     @pytest.mark.parametrize("timeout", [None, 0.01])
     def test_stop_before_run_does_not_restart_worker(self, sharded_pubsub, timeout):
         entered = threading.Event()

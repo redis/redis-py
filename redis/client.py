@@ -1917,6 +1917,10 @@ class PubSub:
         return thread
 
 
+# Longest PubSubWorkerThread waits for a subscription before re-checking stop().
+WORKER_UNSUBSCRIBED_WAIT_TICK_SECONDS = 0.1
+
+
 class PubSubWorkerThread(threading.Thread):
     def __init__(
         self,
@@ -1940,16 +1944,21 @@ class PubSubWorkerThread(threading.Thread):
 
     def run(self) -> None:
         pubsub = self.pubsub
-        sleep_time = self.sleep_time
         while self._running.is_set():
+            timeout = self.sleep_time
+            # An unsubscribed get_message parks on subscribed_event for the whole
+            # timeout, which stop() cannot interrupt. Wait in short ticks so the
+            # loop re-checks _running.
+            if not getattr(pubsub, "subscribed", True) and (
+                timeout is None or timeout > WORKER_UNSUBSCRIBED_WAIT_TICK_SECONDS
+            ):
+                timeout = WORKER_UNSUBSCRIBED_WAIT_TICK_SECONDS
             try:
                 if not self.sharded_pubsub:
-                    pubsub.get_message(
-                        ignore_subscribe_messages=True, timeout=sleep_time
-                    )
+                    pubsub.get_message(ignore_subscribe_messages=True, timeout=timeout)
                 else:
                     pubsub.get_sharded_message(
-                        ignore_subscribe_messages=True, timeout=sleep_time
+                        ignore_subscribe_messages=True, timeout=timeout
                     )
             except BaseException as e:
                 if self.exception_handler is None:
