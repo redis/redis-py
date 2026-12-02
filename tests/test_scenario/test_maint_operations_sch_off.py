@@ -1,9 +1,9 @@
-"""Cluster client behavior during maintenance operations, with maintenance
-notifications (Smart Client Handoffs) disabled.
+"""Cluster and standalone client behavior during maintenance operations, with
+maintenance notifications (Smart Client Handoffs) disabled.
 
 The client gets no maintenance notifications, so it learns about every topology
-change only from MOVED replies and connection errors, as a client of a deployment
-without SCH does. Every scenario follows the same pattern:
+change only from MOVED replies, connection errors and DNS, as a client of a
+deployment without SCH does. Every scenario follows the same pattern:
 
 - The app, a set of background workers, runs its workloads across all shards for
   the whole scenario, the way a production application does. Every scenario runs
@@ -17,6 +17,8 @@ without SCH does. Every scenario follows the same pattern:
 - Each client has a monitor of its own, which collects what the client does while
   the app runs: every new connection, failed connect and topology refresh, and,
   sampled every 0.1 seconds, the client's primaries and its connections per node.
+  A standalone client has one endpoint, which the monitor treats as its only
+  primary. The monitor also samples the IPs the client's connections go to.
 
 After a steady window with no operation, the shared validations check four things
 for each client, and report the failures of all the clients together:
@@ -28,12 +30,14 @@ for each client, and report the failures of all the clients together:
   (RedisClusterUnreachableError), handshake failures (AuthenticationError), a close
   timeout of a replaced socket, and any non-Redis error fail the test anywhere. A
   connection or timeout error is allowed only while an operation is in progress,
-  and only in a small share of the commands. Counters show whether a write ran
-  twice.
+  and only in a small share of the commands. Counters and queues show whether a
+  write was lost or ran twice. A write the client sent again after a dropped
+  connection may run once more for each drop, which is allowed for.
 - Recovery. The client routes to the new topology within a bounded time, and the
   throughput comes back.
-- A good final state. The client maps every slot, holds connections to every
-  primary, every primary answers, and close() leaves no socket open.
+- A good final state. A cluster client maps every slot. The client holds
+  connections to every primary, every primary answers, and close() leaves no
+  socket open.
 
 Each scenario adds its own checks on top. The scenarios:
 
@@ -51,6 +55,26 @@ Each scenario adds its own checks on top. The scenarios:
   AuthenticationError, as the drill's returning node rejected the database's
   credentials. Each client gets the whole outage, from its own first connection.
   The rejection comes from a test hook on the handshake, not from the server.
+- A fault injector effect (CLUSTER_EFFECT_PARAMS, STANDALONE_EFFECT_PARAMS). Each
+  effect runs once for every trigger the fault injector offers for it, as a single
+  operation. The cluster effects run against a cluster client, and the standalone
+  effects against a standalone client. The app keeps running for OPERATE_SECONDS
+  on the topology the effect left.
+  What the client must see depends on the effect:
+  - remove: one node leaves the cluster client's topology.
+  - add: one node joins the topology, and gets only the connections the app needs.
+  - remove-add: one node of the topology is replaced by a new one.
+  - slot-shuffle: slots move between the nodes, and the nodes stay the same. Each
+    client must route by the new slot map.
+  - data_movement_no_conn_drop: the standalone client keeps its connections.
+    A moved shard's old master is made a replica, and answers UNBLOCKED to the
+    commands blocked on it. The standalone client raises that reply, so a few
+    BLPOP errors during the operation are expected.
+  - data_movement_conn_drop and conn_drop: the endpoint moves to another node, and
+    the standalone client loses its connections. The client replaces each lost
+    connection at most once, and ends connected only to the new node.
+  The standalone dns_resolution_change effect does not run yet; see
+  STANDALONE_EFFECT_EXPECTATIONS.
 """
 
 import logging
@@ -59,20 +83,25 @@ from typing import Any
 
 import pytest
 
+from tests.test_scenario.fault_injector_client import (
+    SlotMigrateEffects,
+    TopologyChangeStandaloneEffects,
+)
 from tests.test_scenario.maint_operations_helpers import (
+    CLUSTER_EFFECT_PARAMS,
     FAILBACK_TEST_TIMEOUT,
     HOLD_SECONDS,
     NODE_MAINTENANCE_DB_CONFIGS,
-    OPERATE_SECONDS,
     SINGLE_OPERATION_TEST_TIMEOUT,
     SINGLE_OPERATIONS,
+    STANDALONE_EFFECT_PARAMS,
     ClusterMaintScenarioBase,
+    StandaloneMaintScenarioBase,
     WorkloadRun,
     Expectation,
     node_removed_expectation,
     reconnects_settled,
     recovery_status,
-    throughput_status,
     validate_auth_outage,
     validate_failback_topology,
     validate_joining_node,
@@ -103,7 +132,9 @@ class TestClusterNodeMaintenanceFailbackSchOff(ClusterMaintScenarioBase):
         """
         if outage is not None:
             inject_auth_outage(monkeypatch, outage)
-        runs = self._start_app(monkeypatch, db_config, dynamic_startup_nodes)
+        runs = self._start_app(
+            monkeypatch, db_config, dynamic_startup_nodes=dynamic_startup_nodes
+        )
         timeline = self._timeline
         before = self._common_primaries()
 
@@ -241,26 +272,56 @@ class TestClusterSingleOperationSchOff(ClusterMaintScenarioBase):
     ):
         """One operation under load causes no connection storm, and the client
         keeps serving on the topology the operation left."""
-        runs = self._start_app(monkeypatch, db_config, dynamic_startup_nodes)
-        timeline = self._timeline
-        before = self._common_primaries()
-
-        with timeline.operation(operation) as op:
-            expectation = getattr(self, f"_operate_{operation}")(before)
-        op.settled = self._wait_for_recovery(
-            expectation.reached,
-            lambda run: (
-                f"{expectation.status(run.client)}, "
-                + throughput_status(run.app.stats, run.baseline)
-            ),
+        self._start_app(
+            monkeypatch, db_config, dynamic_startup_nodes=dynamic_startup_nodes
         )
-        for run in runs:
-            logging.info(
-                f"[{run.name}] After {operation}: {expectation.status(run.client)}"
-            )
-        logging.info(f"Operating for {OPERATE_SECONDS}s")
-        time.sleep(OPERATE_SECONDS)
+        self._run_operation(operation, getattr(self, f"_operate_{operation}"))
 
-        self._finish(
-            validate_run=lambda run: expectation.validate(run.monitor, timeline)
-        )
+
+class TestClusterEffectSchOff(ClusterMaintScenarioBase):
+    """Every fault injector effect on a cluster client, with SCH disabled.
+
+    The effect runs once and is not undone, as in TestClusterSingleOperationSchOff.
+    The seed endpoint is the only startup node, as in the drill.
+    """
+
+    @pytest.mark.timeout(SINGLE_OPERATION_TEST_TIMEOUT)
+    @pytest.mark.parametrize("effect, trigger, db_config", CLUSTER_EFFECT_PARAMS)
+    def test_effect_without_connection_storm(
+        self,
+        monkeypatch,
+        effect: SlotMigrateEffects,
+        trigger: str,
+        db_config: dict[str, Any],
+    ):
+        """The effect under load causes no connection storm.
+
+        The client follows the effect as its expectation says, and keeps serving on
+        the new topology.
+        """
+        self._start_app(monkeypatch, db_config, dynamic_startup_nodes=False)
+        self._run_effect(effect, trigger)
+
+
+class TestStandaloneEffectSchOff(StandaloneMaintScenarioBase):
+    """Every fault injector effect on a standalone client, with SCH disabled.
+
+    The effect runs once and is not undone, as in TestClusterSingleOperationSchOff.
+    """
+
+    @pytest.mark.timeout(SINGLE_OPERATION_TEST_TIMEOUT)
+    @pytest.mark.parametrize("effect, trigger, db_config", STANDALONE_EFFECT_PARAMS)
+    def test_effect_without_connection_storm(
+        self,
+        monkeypatch,
+        effect: TopologyChangeStandaloneEffects,
+        trigger: str,
+        db_config: dict[str, Any],
+    ):
+        """The effect under load causes no connection storm.
+
+        The client follows the effect as its expectation says, and keeps serving on
+        the new topology.
+        """
+        self._start_app(monkeypatch, db_config)
+        self._run_effect(effect, trigger)

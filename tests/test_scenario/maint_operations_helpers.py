@@ -1,4 +1,4 @@
-"""Thresholds, validations and the scenario base class of the maintenance operation
+"""Thresholds, validations and the scenario base classes of the maintenance operation
 tests with maintenance notifications disabled
 (tests/test_scenario/test_maint_operations_sch_off.py, which describes the scenario
 pattern and the checks).
@@ -12,24 +12,33 @@ import logging
 import os
 import time
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Callable, Literal
 
 import pytest
 
-from redis import RedisCluster
+from redis import Redis, RedisCluster
+from redis._parsers.base import DEMOTED_MASTER_UNBLOCKED_ERROR
 from redis.asyncio import RedisCluster as AsyncRedisCluster
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS
 from redis.exceptions import AuthenticationError
 from tests.test_scenario.conftest import (
     _FAULT_INJECTOR_CLIENT_OSS_API,
+    _FAULT_INJECTOR_STANDALONE_CLIENT,
+    CLIENT_TIMEOUT,
     get_cluster_client_maint_notifications,
+    get_standalone_client_maint_notifications,
 )
 from tests.test_scenario.fault_injector_client import (
     FaultInjectorClient,
     SlotMigrateEffects,
+    TopologyChangeStandaloneEffects,
 )
-from tests.test_scenario.maint_notifications_helpers import generate_params
+from tests.test_scenario.maint_notifications_helpers import (
+    KeyGenerationHelpers,
+    generate_params,
+)
 from tests.test_scenario.scenario_monitor import (
     AUTH_OUTAGE_SECONDS,
     TRANSITION_MARGIN,
@@ -43,6 +52,7 @@ from tests.test_scenario.scenario_monitor import (
     _now,
     _open_sockets,
     _primaries,
+    _slot_map,
     _slot_owners,
     _snapshot,
     bound_to,
@@ -81,6 +91,8 @@ RECOVERY_TIMEOUT = 60
 # workers' reconnects to count as done; see reconnects_settled.
 RECONNECT_QUIET_SECONDS = 10
 WORKERS = 10
+# The odd workers of the blocking workload, which block on BLPOP.
+BLOCKING_CONSUMERS = WORKERS // 2
 # Starting thresholds, to be tightened from the numbers every run logs.
 MAX_TRANSITION_ERROR_RATIO = 0.005
 # A node that keeps its shards needs no new connection; this covers a worker that
@@ -155,37 +167,90 @@ SINGLE_OPERATION_TEST_TIMEOUT = (
 )
 
 
-def _node_maintenance_db_configs() -> list:
-    """The database shapes of the node maintenance scenarios, as pytest params.
+def _should_skip_db_config(db_config: dict[str, Any]) -> bool:
+    """Return True if the scenario tests should not run against db_config.
 
-    IP endpoints, as the drill's client saw them, in plain TCP and TLS: the drill's
-    application used TLS, which makes every reconnect a TLS handshake. Hostname
-    endpoints and mTLS do not change the reconnect logic under test, and every run
-    of this suite is several minutes long. The database is replicated, as
-    production databases are: the maintenance then fails the node's masters over to
-    their replicas before it moves the shards away.
+    For each trigger, the fault injector lists several database configs.
+    _node_maintenance_db_configs and _effect_params build their pytest params from
+    those lists, and leave out every config for which this returns True.
+
+    A config is skipped if:
+    - it enforces mTLS (enforce_client_authentication is enabled), or
+    - it is a cluster database whose endpoints are not IPs, for example hostname
+      endpoints.
+    These do not change the reconnect logic under test, and every run of this
+    suite takes several minutes.
+
+    So the tests run against:
+    - every standalone database (oss_cluster is False). It has no OSS Cluster API
+      endpoint type. Its client connects by the endpoint's DNS name.
+    - every cluster database with IP endpoints, as the drill's client saw them.
+    Both plain TCP and TLS are kept. The drill's application used TLS, which makes
+    every reconnect a TLS handshake.
     """
-    configs = []
-    for _, _, db_config, _ in generate_params(
-        _FAULT_INJECTOR_CLIENT_OSS_API,
-        [SlotMigrateEffects.REMOVE],
-        include_tls=True,
-        triggers=["maintenance_mode"],
-    ):
-        if db_config.get("oss_cluster_api_preferred_endpoint_type") != "ip":
-            continue
-        if db_config.get("enforce_client_authentication") == "enabled":
-            continue
-        tls = db_config.get("tls_mode") == "enabled"
-        configs.append(
-            pytest.param(
-                {**db_config, "replication": True}, id="tls" if tls else "no_tls"
-            )
+    if db_config.get("enforce_client_authentication") == "enabled":
+        return True
+    if db_config.get("oss_cluster") is False:
+        return False
+    return db_config.get("oss_cluster_api_preferred_endpoint_type") != "ip"
+
+
+def _tls_id(db_config: dict[str, Any]) -> str:
+    return "tls" if db_config.get("tls_mode") == "enabled" else "no_tls"
+
+
+def _node_maintenance_db_configs() -> list:
+    """The database configs of the node maintenance scenarios, as pytest params.
+
+    Configs for which _should_skip_db_config returns True are left out.
+    The database is replicated, as production databases are. The maintenance then
+    fails the node's masters over to their replicas before it moves the shards
+    away.
+    """
+    return [
+        pytest.param({**db_config, "replication": True}, id=_tls_id(db_config))
+        for _, _, db_config, _ in generate_params(
+            _FAULT_INJECTOR_CLIENT_OSS_API,
+            [SlotMigrateEffects.REMOVE],
+            include_tls=True,
+            triggers=["maintenance_mode"],
         )
-    return configs
+        if not _should_skip_db_config(db_config)
+    ]
 
 
 NODE_MAINTENANCE_DB_CONFIGS = _node_maintenance_db_configs()
+
+
+def _effect_params(
+    fault_injector: FaultInjectorClient,
+    effects: list[SlotMigrateEffects | TopologyChangeStandaloneEffects],
+) -> list:
+    """Build the (effect, trigger, db_config) pytest params of the effect scenarios.
+
+    For each effect, every trigger the fault injector offers is included.
+    For each trigger, every database config the fault injector lists for it is
+    included, unless _should_skip_db_config skips it.
+    The config is used as the fault injector gives it, because a trigger may need
+    a given shard count, placement or replication.
+    The maintenance_mode trigger is included too. That is safe here, because the
+    cleanup deletes the database before it takes the node out of maintenance.
+    """
+    return [
+        pytest.param(
+            effect,
+            trigger,
+            db_config,
+            id=f"{effect.value}-{trigger}-{_tls_id(db_config)}",
+        )
+        for effect, trigger, db_config, _ in generate_params(
+            fault_injector,
+            effects,
+            include_tls=True,
+            include_maintenance_mode=True,
+        )
+        if not _should_skip_db_config(db_config)
+    ]
 
 
 # The validations shared by every scenario, for both stacks.
@@ -249,6 +314,29 @@ def validate_errors(
         )
 
 
+def validate_expected_errors(
+    stats: WorkloadStats,
+    timeline: Timeline,
+    expected: Callable[[CommandError], bool],
+    limit: int,
+):
+    """Check the app errors a scenario causes on purpose, which validate_errors
+    leaves out.
+
+    Each must happen during an operation, and there may be at most limit of them.
+    """
+    errors = [e for e in stats.errors if expected(e)]
+    outside = [e for e in errors if not timeline.in_transition(e.at)]
+    assert not outside, (
+        f"{len(outside)} expected error(s) outside the operations: "
+        + "; ".join(f"{e.command} {e.error_type}: {e.message}" for e in outside[:5])
+    )
+    assert len(errors) <= limit, (
+        f"{len(errors)} expected errors, more than {limit}: "
+        + "; ".join(f"{e.command} {e.error_type}: {e.message}" for e in errors[:5])
+    )
+
+
 def phases_at(timeline: Timeline, at: float) -> list[str]:
     """The phases of the timeline the one second that starts at at overlaps."""
     return [
@@ -275,8 +363,9 @@ def validate_connections(
 ):
     """Bound the new connections and refreshes.
 
-    expected_dials marks the new connections a scenario causes on purpose. They
-    are left out of the peak per second, and the scenario validates them itself.
+    expected_dials marks the new connections a scenario causes on purpose.
+    They are not counted against the stable nodes or in the peak per second.
+    The scenario validates them itself.
     """
     after_warmup = timeline.warmed_up
     end = timeline.steady_done
@@ -285,7 +374,10 @@ def validate_connections(
     # failed connect to a returning node tore down the healthy nodes' connections
     # too.
     stable = monitor.stable_nodes(after_warmup, end)
-    stable_dials = monitor.by_address("dial", after_warmup, end)
+    stable_dials: dict[str, int] = defaultdict(int)
+    for event in monitor.events("dial", start=after_warmup, end=end):
+        if expected_dials is None or not expected_dials(event):
+            stable_dials[event.address or ""] += 1
     for address in stable:
         assert stable_dials.get(address, 0) <= STABLE_NODE_DIAL_SLACK, (
             f"{stable_dials.get(address, 0)} new connections to node {address}, "
@@ -374,6 +466,15 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     consumer of the blocking workload spends most of its time blocked on one node.
     The connections the workers still lacked then (missing_connections) come
     later without replacing any, so each limit above allows them too.
+    The limits also allow the connections to a primary that joined the topology for
+    good, as an added node does. Each worker with a key on it needs one new
+    connection, which replaces none.
+
+    A primary that left the topology and came back, as a node does on failback,
+    starts again with no connections.
+    The client then opens to it only as many as its workers use at the same time.
+    For the blocking workload that can be fewer than after the warm-up, so the
+    steady lower bound counts only the connections to the primaries that never left.
     """
     baseline_snapshots = [s for s in monitor.snapshots if s.at <= timeline.warmed_up]
     assert baseline_snapshots, "No snapshot of the client before the warm-up ended"
@@ -388,9 +489,23 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     # A node that left the topology for good, as a node left in maintenance does,
     # takes the connections the client held to it along.
     removed = warm.primaries - steady[-1].primaries
+    added = steady[-1].primaries - warm.primaries
     steady_baseline = baseline - sum(warm.sockets.get(n, 0) for n in removed)
+    # A node that left and came back holds only what the workers' concurrency
+    # needs, so its warm-up connections are not required back.
+    returned = (
+        warm.primaries
+        & steady[-1].primaries
+        & {
+            n
+            for c in monitor.changes_between(timeline.warmed_up, timeline.steady_done)
+            for n in c.removed
+        }
+    )
+    stayed_baseline = steady_baseline - sum(warm.sockets.get(n, 0) for n in returned)
     missing = missing_connections(warm, warm.primaries)
     steady_missing = missing_connections(warm, warm.primaries - removed)
+    joining = WORKERS * len(added)
     new = monitor.count(
         "dial", start=timeline.warmed_up, end=timeline.steady_done
     ) - monitor.count(
@@ -400,21 +515,24 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     peak = max(run, key=lambda s: s.open_sockets)
     logging.info(
         f"Held connections: {baseline} after the warm-up ({steady_baseline} without "
-        f"the removed nodes {sorted(removed)}), {missing} short of what the "
-        f"workers need, peak {peak.open_sockets}, steady "
+        f"the removed nodes {sorted(removed)}, {stayed_baseline} also without the "
+        f"returned nodes {sorted(returned)}), {missing} short of what the "
+        f"workers need, up to {joining} to the added nodes {sorted(added)}, peak "
+        f"{peak.open_sockets}, steady "
         f"{min(s.open_sockets for s in steady)}-"
         f"{max(s.open_sockets for s in steady)}; after the warm-up {new} new and "
         f"{lost} lost"
     )
 
-    total_limit = baseline + missing + TOTAL_CONNECTION_SLACK
+    total_limit = baseline + missing + joining + TOTAL_CONNECTION_SLACK
     node_limit = WORKERS + NODE_CONNECTION_SLACK
     for snapshot in run:
         assert snapshot.open_sockets <= total_limit, (
             f"The client held {snapshot.open_sockets} connections at "
             f"{snapshot.at - timeline.started:.1f}s, more than the "
             f"{baseline} it held after the warm-up, plus the {missing} the workers "
-            f"still lacked, plus {TOTAL_CONNECTION_SLACK}"
+            f"still lacked, plus up to {joining} to the added nodes, plus "
+            f"{TOTAL_CONNECTION_SLACK}"
         )
         crowded = {n: c for n, c in snapshot.sockets.items() if c > node_limit}
         assert not crowded, (
@@ -424,23 +542,24 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
 
     low = min(s.open_sockets for s in steady)
     high = max(s.open_sockets for s in steady)
-    assert steady_baseline - TOTAL_CONNECTION_SLACK <= low and (
-        high <= steady_baseline + steady_missing + TOTAL_CONNECTION_SLACK
+    assert stayed_baseline - TOTAL_CONNECTION_SLACK <= low and (
+        high <= steady_baseline + steady_missing + joining + TOTAL_CONNECTION_SLACK
     ), (
-        f"The client held {low}-{high} connections in the steady window, not the "
-        f"{steady_baseline} it held after the warm-up to the nodes still in its "
-        f"topology, plus up to the {steady_missing} the workers still lacked to "
-        f"them"
+        f"The client held {low}-{high} connections in the steady window, not at "
+        f"least the {stayed_baseline} it held after the warm-up to the nodes that "
+        f"never left its topology, and not at most the {steady_baseline} to the "
+        f"nodes still in it, plus up to the {steady_missing} the workers still "
+        f"lacked to them, plus up to {joining} to the added nodes"
     )
     assert high - low <= STEADY_CONNECTION_DRIFT, (
         f"The held connections still moved between {low} and {high} in the "
         f"steady window"
     )
 
-    assert new <= lost + missing + CHURN_SLACK, (
-        f"{new} new connections after the warm-up, but only {lost} were lost and "
-        f"the workers lacked {missing}: the client opened {new - lost - missing} "
-        f"more than it needed"
+    assert new <= lost + missing + joining + CHURN_SLACK, (
+        f"{new} new connections after the warm-up, but only {lost} were lost, "
+        f"the workers lacked {missing} and the added nodes need up to {joining}: "
+        f"the client opened {new - lost - missing - joining} more than it needed"
     )
 
 
@@ -512,6 +631,17 @@ def validate_notifications_disabled(client: RedisCluster | AsyncRedisCluster):
         "The client has maintenance notifications enabled"
     )
     assert client._oss_cluster_maint_notifications_handler is None, (
+        "The client has a maintenance notifications handler"
+    )
+
+
+def validate_standalone_notifications_disabled(client: Redis):
+    """The standalone client runs without maintenance notifications."""
+    pool = client.connection_pool
+    assert not pool.maint_notifications_enabled(), (
+        "The client has maintenance notifications enabled"
+    )
+    assert pool._maint_notifications_pool_handler is None, (
         "The client has a maintenance notifications handler"
     )
 
@@ -621,11 +751,20 @@ class Expectation:
     reached(client) tells when the client has caught up with the operation,
     status(client) describes the client for a failure message, and validate runs
     on the monitor and the timeline after the scenario.
+    expected_dials marks the new connections the operation causes on purpose.
+    validate checks them itself, and validate_connections does not count them.
+    expected_errors marks the app errors the operation causes on purpose.
+    validate_errors does not count them.
+    validate_expected_errors checks them instead: each must happen during an
+    operation, and there may be at most max_expected_errors of them.
     """
 
     reached: Callable[[Any], bool]
     status: Callable[[Any], str]
     validate: Callable[[ClientMonitor, Timeline], None]
+    expected_dials: Callable[[_Event], bool] | None = None
+    expected_errors: Callable[[CommandError], bool] | None = None
+    max_expected_errors: int = 0
 
 
 def node_removed_expectation(before: set[str]) -> Expectation:
@@ -655,12 +794,263 @@ def node_removed_expectation(before: set[str]) -> Expectation:
     return Expectation(reached, status, validate)
 
 
+def node_added_expectation(before: set[str]) -> Expectation:
+    """The operation adds exactly one node to the client's topology."""
+
+    def reached(client) -> bool:
+        primaries = _primaries(client)
+        return len(primaries) == len(before) + 1 and primaries > before
+
+    def status(client) -> str:
+        return f"primaries {sorted(_primaries(client))}, before {sorted(before)}"
+
+    def validate(monitor: ClientMonitor, timeline: Timeline):
+        changes = monitor.changes_between(timeline.warmed_up, timeline.steady_done)
+        assert len(changes) == 1 and not changes[0].removed, (
+            f"Expected one node to join the client's topology once, got {changes}"
+        )
+        assert len(changes[0].added) == 1 and not changes[0].added & before, (
+            f"Expected exactly one node besides {sorted(before)} to join, got "
+            f"{changes[0]}"
+        )
+        final = monitor.snapshots[-1].primaries
+        assert final == before | changes[0].added, (
+            f"The client ends with primaries {sorted(final)}, expected "
+            f"{sorted(before | changes[0].added)}"
+        )
+        (node,) = changes[0].added
+        validate_joining_node(
+            monitor, timeline.operations[-1].started, timeline.steady_done, node
+        )
+
+    return Expectation(reached, status, validate)
+
+
+def node_replaced_expectation(before: set[str]) -> Expectation:
+    """The operation replaces exactly one node of the topology with a new node.
+
+    The client may see the two changes at once or one after the other.
+    """
+
+    def reached(client) -> bool:
+        primaries = _primaries(client)
+        return len(primaries - before) == 1 and len(before - primaries) == 1
+
+    def status(client) -> str:
+        return f"primaries {sorted(_primaries(client))}, before {sorted(before)}"
+
+    def validate(monitor: ClientMonitor, timeline: Timeline):
+        changes = monitor.changes_between(timeline.warmed_up, timeline.steady_done)
+        added = [node for change in changes for node in change.added]
+        removed = [node for change in changes for node in change.removed]
+        assert len(added) == 1 and len(removed) == 1, (
+            f"Expected one node to leave the client's topology once and one to join "
+            f"it once, got {changes}"
+        )
+        assert removed[0] in before and added[0] not in before, (
+            f"Expected one of {sorted(before)} to be replaced by a new node, got "
+            f"{changes}"
+        )
+        expected = (before - set(removed)) | set(added)
+        final = monitor.snapshots[-1].primaries
+        assert final == expected, (
+            f"The client ends with primaries {sorted(final)}, expected "
+            f"{sorted(expected)}"
+        )
+        validate_joining_node(
+            monitor, timeline.operations[-1].started, timeline.steady_done, added[0]
+        )
+
+    return Expectation(reached, status, validate)
+
+
+def slots_moved_expectation(before: set[str], slots: dict[int, str]) -> Expectation:
+    """The operation moves slots between the nodes, and the nodes stay the same.
+
+    slots is the slot map every client held before the operation.
+    reached is true once the client's nodes are unchanged and its slot map differs
+    from slots. _wait_for_recovery waits for reached, so after it every client has
+    followed the move.
+    """
+
+    def reached(client) -> bool:
+        return _primaries(client) == before and _slot_map(client) != slots
+
+    def status(client) -> str:
+        current = _slot_map(client)
+        moved = sum(1 for slot, owner in current.items() if slots.get(slot) != owner)
+        return (
+            f"primaries {sorted(_primaries(client))}, before {sorted(before)}, "
+            f"{moved} slots moved"
+        )
+
+    def validate(monitor: ClientMonitor, timeline: Timeline):
+        changes = monitor.changes_between(timeline.warmed_up, timeline.steady_done)
+        assert not changes, (
+            f"Expected the client's topology to keep its nodes, got {changes}"
+        )
+        final = monitor.snapshots[-1].primaries
+        assert final == before, (
+            f"The client ends with primaries {sorted(final)}, expected {sorted(before)}"
+        )
+
+    return Expectation(reached, status, validate)
+
+
+def _connected_peers(client: Redis) -> frozenset[str]:
+    return frozenset(_snapshot(client).peers)
+
+
+def _is_unblocked_by_failover(error: CommandError) -> bool:
+    """Whether error is the UNBLOCKED reply of a master that was made a replica."""
+    return error.error_type == "ResponseError" and error.message.startswith(
+        DEMOTED_MASTER_UNBLOCKED_ERROR
+    )
+
+
+def connections_kept_expectation(
+    peers: frozenset[str], timeline: Timeline, shards: int
+) -> Expectation:
+    """The operation moves data behind the standalone endpoint, and the client
+    keeps its connections.
+
+    peers is the set of IPs the client was connected to before the operation.
+    The client must stay connected to them.
+    timeline is not used. The parameter is there so that both standalone
+    expectations take the same arguments.
+    shards is the number of shards behind the endpoint.
+
+    A moved shard's old master is made a replica.
+    It answers UNBLOCKED to every command blocked on it, such as a BLPOP.
+    The proxy keeps the client's connection.
+    The standalone client raises the reply as a ResponseError.
+    These errors are expected.
+    Each consumer of the blocking workload is blocked on one queue at a time.
+    So it gets at most one UNBLOCKED for each shard.
+    """
+
+    def reached(client) -> bool:
+        # Nothing to wait for: the client keeps its connections.
+        return True
+
+    def status(client) -> str:
+        return (
+            f"connected to {sorted(_connected_peers(client))}, before {sorted(peers)}"
+        )
+
+    def validate(monitor: ClientMonitor, timeline: Timeline):
+        start, end = timeline.transition_windows()[-1]
+        drops = monitor.count("drop", start=start, end=end)
+        assert drops <= NODE_CONNECTION_SLACK, (
+            f"{drops} connections dropped during {timeline.operations[-1].name}, "
+            f"which keeps them (at most {NODE_CONNECTION_SLACK})"
+        )
+        final = frozenset(monitor.snapshots[-1].peers)
+        assert final == peers, (
+            f"The client ends connected to {sorted(final)}, expected {sorted(peers)}"
+        )
+
+    return Expectation(
+        reached,
+        status,
+        validate,
+        expected_errors=_is_unblocked_by_failover,
+        max_expected_errors=BLOCKING_CONSUMERS * shards,
+    )
+
+
+def connections_moved_expectation(
+    peers: frozenset[str], timeline: Timeline, shards: int
+) -> Expectation:
+    """The operation moves the standalone endpoint to another node, and the client
+    loses its connections.
+
+    peers is the set of IPs the client was connected to before the operation.
+    The client reconnects through the endpoint's DNS name, which now points to the
+    new node.
+    The reconnects are expected dials: validate_connections does not count them,
+    and validate checks that the client replaces each lost connection at most once.
+    shards is not used. The parameter is there so that both standalone
+    expectations take the same arguments.
+    """
+
+    def reached(client) -> bool:
+        current = _connected_peers(client)
+        return bool(current) and not current & peers
+
+    def status(client) -> str:
+        return (
+            f"connected to {sorted(_connected_peers(client))}, before {sorted(peers)}"
+        )
+
+    def expected_dials(event: _Event) -> bool:
+        start, end = timeline.transition_windows()[-1]
+        return event.kind == "dial" and start <= event.at <= end
+
+    def validate(monitor: ClientMonitor, timeline: Timeline):
+        name = timeline.operations[-1].name
+        start, end = timeline.transition_windows()[-1]
+        drops = monitor.count("drop", start=start, end=end)
+        assert drops, f"The client lost no connection during {name}, which drops them"
+        dials = monitor.count("dial", start=start, end=end)
+        failed = monitor.count("dial_failure", start=start, end=end)
+        assert dials - failed <= drops + NODE_CONNECTION_SLACK, (
+            f"{dials - failed} new connections during {name}, but only {drops} were "
+            f"lost (at most {NODE_CONNECTION_SLACK} more)"
+        )
+        peak, peak_at = monitor.peak_second("dial", start, end)
+        assert peak <= MAX_DIALS_PER_SECOND, (
+            f"{peak} new connections in one second during {name} (at most "
+            f"{MAX_DIALS_PER_SECOND}), {peak_at - start:.1f}s into it: "
+            + second_activity(monitor, peak_at)
+        )
+        final = frozenset(monitor.snapshots[-1].peers)
+        assert final and not final & peers, (
+            f"The client ends connected to {sorted(final)}, expected only nodes "
+            f"other than {sorted(peers)} after the endpoint moved"
+        )
+
+    return Expectation(reached, status, validate, expected_dials=expected_dials)
+
+
+# The effect scenarios: each fault injector effect and the expectation the client
+# must meet after it.
+# slot-shuffle is not in the table, because its expectation also needs the slot map
+# from before the operation. ClusterMaintScenarioBase._effect_expectation builds it.
+# The standalone dns_resolution_change effect does not run. As in the SCH-on suite,
+# it is skipped until the effect itself is troubleshot and fixed.
+CLUSTER_EFFECT_EXPECTATIONS: dict[
+    SlotMigrateEffects, Callable[[set[str]], Expectation]
+] = {
+    SlotMigrateEffects.REMOVE: node_removed_expectation,
+    SlotMigrateEffects.ADD: node_added_expectation,
+    SlotMigrateEffects.REMOVE_ADD: node_replaced_expectation,
+}
+CLUSTER_EFFECTS = [*CLUSTER_EFFECT_EXPECTATIONS, SlotMigrateEffects.SLOT_SHUFFLE]
+STANDALONE_EFFECT_EXPECTATIONS: dict[
+    TopologyChangeStandaloneEffects,
+    Callable[[frozenset[str], Timeline, int], Expectation],
+] = {
+    TopologyChangeStandaloneEffects.DATA_MOVEMENT_NO_CONN_DROP: (
+        connections_kept_expectation
+    ),
+    TopologyChangeStandaloneEffects.DATA_MOVEMENT_CONN_DROP: (
+        connections_moved_expectation
+    ),
+    TopologyChangeStandaloneEffects.CONN_DROP: connections_moved_expectation,
+}
+CLUSTER_EFFECT_PARAMS = _effect_params(_FAULT_INJECTOR_CLIENT_OSS_API, CLUSTER_EFFECTS)
+STANDALONE_EFFECT_PARAMS = _effect_params(
+    _FAULT_INJECTOR_STANDALONE_CLIENT, list(STANDALONE_EFFECT_EXPECTATIONS)
+)
+
+
 @dataclass
 class WorkloadRun:
     """One workload of a scenario, on a client and with a monitor of its own."""
 
     name: str
-    client: RedisCluster
+    client: Redis | RedisCluster
     monitor: ClientMonitor
     app: ScenarioApp
     baseline: float = 0.0
@@ -677,13 +1067,22 @@ def collect_failure(failures: list[str], workload: str, check: Callable[[], None
         failures.append(f"[{workload}] {e}")
 
 
-class ClusterMaintScenarioBase(TestPushNotificationsBase):
+class MaintScenarioBase(TestPushNotificationsBase):
     """Runs a scenario: the app in the background, operations in the main thread.
 
     The app runs every workload of SCENARIO_WORKLOADS at the same time, each on a
     client and with a monitor of its own, so each client is validated on its own.
     A scenario calls _start_app, runs its operations on self._timeline, then calls
     _finish, which runs the steady window, the shared validations and the close.
+    _run_operation does all of that after _start_app, for a scenario of one
+    operation. _run_effect does it for one fault injector effect.
+
+    The subclasses ClusterMaintScenarioBase and StandaloneMaintScenarioBase supply
+    the client-specific parts:
+    - _new_client creates the client.
+    - _worker_keys picks the keys of each worker.
+    - _validate_client_state checks the client at the end.
+    - _effect_expectation says what the client must see after an effect.
     """
 
     @pytest.fixture(autouse=True)
@@ -693,6 +1092,7 @@ class ClusterMaintScenarioBase(TestPushNotificationsBase):
         self._endpoint_config = None
         self._runs: list[WorkloadRun] = []
         self._timeline = Timeline()
+        self._db_config: dict[str, Any] = {}
         self._db_port = 0
         self._nodes_in_maintenance: set[int] = set()
 
@@ -729,13 +1129,14 @@ class ClusterMaintScenarioBase(TestPushNotificationsBase):
         self,
         monkeypatch,
         db_config: dict[str, Any],
-        dynamic_startup_nodes: bool,
+        **client_kwargs,
     ) -> list[WorkloadRun]:
         """Create a new database and a client per workload, start the apps and the
         monitors, and warm up.
 
         Returns the workload runs. Each client serves its workload for the whole
         scenario.
+        client_kwargs are passed to _new_client.
         """
         # A database of its own: a unique name and a port RE picks, so nothing an
         # earlier test left behind affects this one.
@@ -745,6 +1146,7 @@ class ClusterMaintScenarioBase(TestPushNotificationsBase):
         }
         db_config.pop("port", None)
         self._bdb_name = db_config["name"]
+        self._db_config = db_config
         self._endpoint_config = self.create_db(self._fault_injector, db_config)
         # Every new connection, also to a node that returns from maintenance, must
         # pass AUTH, as in the drill. The fault injector gives every database it
@@ -758,7 +1160,7 @@ class ClusterMaintScenarioBase(TestPushNotificationsBase):
         # connects and refresh.
         instrument(monkeypatch)
         for name in SCENARIO_WORKLOADS:
-            self._runs.append(self._new_run(name, dynamic_startup_nodes))
+            self._runs.append(self._new_run(name, **client_kwargs))
 
         self._timeline = Timeline()
         for run in self._runs:
@@ -796,25 +1198,40 @@ class ClusterMaintScenarioBase(TestPushNotificationsBase):
                 f"workers still lack: {missing}"
             )
 
-    def _new_run(self, workload: str, dynamic_startup_nodes: bool) -> WorkloadRun:
+    def _new_client(self, **client_kwargs) -> Redis | RedisCluster:
+        """A client of the database with maintenance notifications disabled."""
+        raise NotImplementedError
+
+    def _worker_keys(
+        self, client: Redis | RedisCluster, prefix: str, index: int
+    ) -> list[str]:
+        """The keys of worker number index (of WORKERS), named with prefix."""
+        raise NotImplementedError
+
+    def _validate_client_state(self, run: WorkloadRun):
+        """Check the client's state at the end, after its monitor has stopped."""
+        raise NotImplementedError
+
+    def _effect_expectation(
+        self,
+        effect: SlotMigrateEffects | TopologyChangeStandaloneEffects,
+        before: set[str],
+    ) -> Expectation:
+        """What the client must see after effect.
+
+        before is the result of _common_primaries() from before the operation.
+        """
+        raise NotImplementedError
+
+    def _new_run(self, workload: str, **client_kwargs) -> WorkloadRun:
         monitor = ClientMonitor(lambda: _snapshot(client), workload)
         with bound_to(monitor):
-            client = get_cluster_client_maint_notifications(
-                endpoints_config=self._endpoint_config,
-                enable_maintenance_notifications=False,
-                dynamic_startup_nodes=dynamic_startup_nodes,
-            )
-        validate_notifications_disabled(client)
+            client = self._new_client(**client_kwargs)
         app = ScenarioApp(
             client,
             WORKLOAD_CLASSES[workload](),
             [
-                keys_on_every_primary(
-                    client,
-                    prefix=f"maint_{workload}_{index}",
-                    index=index,
-                    workers=WORKERS,
-                )
+                self._worker_keys(client, f"maint_{workload}_{index}", index)
                 for index in range(WORKERS)
             ],
             monitor,
@@ -846,7 +1263,7 @@ class ClusterMaintScenarioBase(TestPushNotificationsBase):
 
     def _wait_for_recovery(
         self,
-        condition: Callable[[RedisCluster], bool],
+        condition: Callable[[Redis | RedisCluster], bool],
         status: Callable[[WorkloadRun], str],
     ) -> float:
         """Wait until condition(client) holds and the throughput is back, for every
@@ -911,12 +1328,7 @@ class ClusterMaintScenarioBase(TestPushNotificationsBase):
                     run.app.validate()
                     validate_connections(run.monitor, timeline, expected_dials)
                     validate_held_connections(run.monitor, timeline)
-                    validate_slot_coverage(run.monitor, timeline)
-                    validate_final_state(run.monitor)
-                    validate_slots(run.client)
-                    assert run.client.ping(target_nodes=RedisCluster.PRIMARIES), (
-                        "A primary did not answer PING at the end"
-                    )
+                    self._validate_client_state(run)
                 if validate_run is not None:
                     validate_run(run)
 
@@ -949,18 +1361,19 @@ class ClusterMaintScenarioBase(TestPushNotificationsBase):
         if failures:
             pytest.fail("\n".join(failures))
 
-    def _track_failed_enter(self, action_id: str):
+    def _track_failed_enter(self, action_id: str, key: str = "node_id"):
         """Hand the node of a failed 'enter' to the cleanup.
 
         An 'enter' that fails may have put its node in maintenance already. The
         fault injector names that node in the output of the failed action.
+        key is the name of the output field that holds the node.
         """
         try:
             status = self._fault_injector.get_action_status(action_id)
         except Exception as e:
             logging.error(f"Failed to read the node of the failed maintenance: {e}")
             return
-        node_id = (status.get("output") or {}).get("node_id")
+        node_id = (status.get("output") or {}).get(key)
         if node_id is not None:
             self._nodes_in_maintenance.add(node_id)
 
@@ -992,3 +1405,186 @@ class ClusterMaintScenarioBase(TestPushNotificationsBase):
         else:
             self._nodes_in_maintenance.discard(node_id)
         return output
+
+    def _run_trigger(
+        self,
+        effect: SlotMigrateEffects | TopologyChangeStandaloneEffects,
+        trigger: str,
+    ) -> dict:
+        """Cause effect with trigger through the fault injector, and wait until the
+        action is done.
+
+        If the trigger leaves a node in maintenance, the node is handed to the
+        cleanup. The cleanup takes it out of maintenance after the database is
+        deleted.
+        """
+        action_id = self._fault_injector.trigger_effect(
+            self._endpoint_config, effect, trigger
+        )
+        try:
+            result = self._fault_injector.get_operation_result(
+                action_id, timeout=NODE_MAINTENANCE_OP_TIMEOUT
+            )
+        except pytest.fail.Exception:
+            if trigger == "maintenance_mode":
+                self._track_failed_enter(action_id, key="source_node")
+            raise
+        logging.info(f"{effect.value} {trigger} result: {result}")
+        output = result.get("output", {})
+        if output.get("maintenance_mode") == "on":
+            self._nodes_in_maintenance.add(output["source_node"])
+        return output
+
+    def _run_operation(self, name: str, operate: Callable[[set[str]], Expectation]):
+        """Run one operation, keep the app running for OPERATE_SECONDS, and finish
+        the scenario.
+
+        Call _start_app first, so the app is running.
+        operate(before) runs the operation and returns the Expectation the client
+        must meet. before is the result of _common_primaries() from before the
+        operation.
+        """
+        timeline = self._timeline
+        before = self._common_primaries()
+
+        with timeline.operation(name) as op:
+            expectation = operate(before)
+        op.settled = self._wait_for_recovery(
+            expectation.reached,
+            lambda run: (
+                f"{expectation.status(run.client)}, "
+                + throughput_status(run.app.stats, run.baseline)
+            ),
+        )
+        for run in self._runs:
+            logging.info(f"[{run.name}] After {name}: {expectation.status(run.client)}")
+        logging.info(f"Operating for {OPERATE_SECONDS}s")
+        time.sleep(OPERATE_SECONDS)
+
+        def validate_run(run: WorkloadRun):
+            expectation.validate(run.monitor, timeline)
+            if expectation.expected_errors is not None:
+                validate_expected_errors(
+                    run.app.stats,
+                    timeline,
+                    expectation.expected_errors,
+                    expectation.max_expected_errors,
+                )
+
+        self._finish(
+            expectation.expected_errors,
+            validate_run,
+            expectation.expected_dials,
+        )
+
+    def _run_effect(
+        self,
+        effect: SlotMigrateEffects | TopologyChangeStandaloneEffects,
+        trigger: str,
+    ):
+        """Run one fault injector effect, caused by trigger, as the scenario's
+        only operation. See _run_operation."""
+
+        def operate(before: set[str]) -> Expectation:
+            # Built before the trigger runs, so it records what the client saw
+            # before the effect.
+            expectation = self._effect_expectation(effect, before)
+            self._run_trigger(effect, trigger)
+            return expectation
+
+        self._run_operation(f"{effect.value} by {trigger}", operate)
+
+
+class ClusterMaintScenarioBase(MaintScenarioBase):
+    """Runs a scenario against cluster clients (the OSS Cluster API)."""
+
+    def _new_client(self, dynamic_startup_nodes: bool = True) -> RedisCluster:
+        client = get_cluster_client_maint_notifications(
+            endpoints_config=self._endpoint_config,
+            enable_maintenance_notifications=False,
+            dynamic_startup_nodes=dynamic_startup_nodes,
+        )
+        validate_notifications_disabled(client)
+        return client
+
+    def _worker_keys(self, client: RedisCluster, prefix: str, index: int) -> list[str]:
+        return keys_on_every_primary(
+            client, prefix=prefix, index=index, workers=WORKERS
+        )
+
+    def _validate_client_state(self, run: WorkloadRun):
+        validate_slot_coverage(run.monitor, self._timeline)
+        validate_final_state(run.monitor)
+        validate_slots(run.client)
+        assert run.client.ping(target_nodes=RedisCluster.PRIMARIES), (
+            "A primary did not answer PING at the end"
+        )
+
+    def _common_slot_map(self) -> dict[int, str]:
+        """The slot map every client holds; they must all hold the same."""
+        maps = {run.name: _slot_map(run.client) for run in self._runs}
+        common = next(iter(maps.values()))
+        assert all(m == common for m in maps.values()), (
+            f"The clients hold different slot maps: {sorted(maps)}"
+        )
+        return common
+
+    def _effect_expectation(
+        self, effect: SlotMigrateEffects, before: set[str]
+    ) -> Expectation:
+        if effect == SlotMigrateEffects.SLOT_SHUFFLE:
+            return slots_moved_expectation(before, self._common_slot_map())
+        return CLUSTER_EFFECT_EXPECTATIONS[effect](before)
+
+
+class StandaloneMaintScenarioBase(MaintScenarioBase):
+    """Runs a scenario against standalone clients.
+
+    A standalone database has one proxy endpoint and no OSS Cluster API.
+    The client connects by the endpoint's DNS name. With maintenance notifications
+    disabled, DNS is the only way the client learns that the endpoint moved to
+    another node.
+    """
+
+    def _new_client(self) -> Redis:
+        dns_name = self._endpoint_config["raw_endpoints"][0].get("dns_name")
+        assert dns_name, (
+            f"The database endpoint has no DNS name: {self._endpoint_config}"
+        )
+        client = get_standalone_client_maint_notifications(
+            endpoints_config=self._endpoint_config,
+            enable_maintenance_notifications=False,
+            socket_connect_timeout=CLIENT_TIMEOUT,
+            host_config=dns_name,
+        )
+        validate_standalone_notifications_disabled(client)
+        return client
+
+    def _worker_keys(self, client: Redis, prefix: str, index: int) -> list[str]:
+        # One key in each shard's slot range, so every shard behind the endpoint
+        # gets load.
+        return KeyGenerationHelpers.generate_keys_for_all_shards(
+            self._db_config.get("shards_count", 1), prefix
+        )
+
+    def _validate_client_state(self, run: WorkloadRun):
+        validate_final_state(run.monitor)
+        assert run.client.ping(), "The endpoint did not answer PING at the end"
+
+    def _common_peers(self) -> frozenset[str]:
+        """The IPs every client is connected to; they must all be the same."""
+        peers = {run.name: frozenset(_snapshot(run.client).peers) for run in self._runs}
+        common = next(iter(peers.values()))
+        assert all(p == common for p in peers.values()), (
+            f"The clients are connected to different nodes: {peers}"
+        )
+        return common
+
+    def _effect_expectation(
+        self, effect: TopologyChangeStandaloneEffects, before: set[str]
+    ) -> Expectation:
+        return STANDALONE_EFFECT_EXPECTATIONS[effect](
+            self._common_peers(),
+            self._timeline,
+            self._db_config.get("shards_count", 1),
+        )
