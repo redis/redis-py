@@ -320,6 +320,22 @@ class TestConnectionPool:
         assert len(pool2._available_connections) == 1
 
     @pytest.mark.fixed_client
+    def test_retired_pool_disconnects_released_connection(self):
+        """
+        A retired pool closes every connection released to it, also one checked
+        out after it was retired, and still takes the connection back.
+        """
+        pool = self.get_pool(connection_class=DummyConnection)
+        pool._retired = True
+        connection = pool.get_connection()
+        assert connection._sock is not None
+
+        pool.release(connection)
+
+        assert connection._sock is None
+        assert pool._available_connections == [connection]
+
+    @pytest.mark.fixed_client
     def test_repr_contains_db_info_tcp(self):
         connection_kwargs = {
             "host": "localhost",
@@ -901,6 +917,24 @@ class TestBlockingConnectionPool:
         pool.release(c1)
         c2 = pool.get_connection()
         assert c1 == c2
+
+    @pytest.mark.fixed_client
+    def test_retired_pool_disconnects_released_connection(self):
+        """
+        A retired pool closes every connection released to it, also one checked
+        out after it was retired, and still takes the connection back.
+        """
+        pool = redis.BlockingConnectionPool(
+            connection_class=DummyConnection, max_connections=1
+        )
+        pool._retired = True
+        connection = pool.get_connection()
+        assert connection._sock is not None
+
+        pool.release(connection)
+
+        assert connection._sock is None
+        assert pool.get_connection() is connection
 
     @pytest.mark.fixed_client
     def test_repr_contains_db_info_tcp(self):
