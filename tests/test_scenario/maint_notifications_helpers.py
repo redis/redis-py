@@ -345,6 +345,7 @@ def generate_params(
     endpoint_types: list[EndpointType] | None = None,
     include_tls: bool = True,
     triggers: list[str] | None = None,
+    include_maintenance_mode: bool = False,
 ):
     """Build parametrize tuples for maint-notification scenario tests.
 
@@ -355,9 +356,13 @@ def generate_params(
     Set include_tls=False to drop the TLS and mTLS requirement variants, for suites
     whose client cannot use a rediss:// endpoint.
 
-    Set triggers to keep only the named triggers. The maintenance_mode trigger is
-    skipped unless it is named there: its cleanup leaves the shards on the nodes
-    they were evacuated to, so only a suite that moves them back itself can use it.
+    Set triggers to keep only the named triggers.
+
+    The maintenance_mode trigger is skipped unless it is named in triggers or
+    include_maintenance_mode is set.
+    Its cleanup leaves the shards on the nodes they were moved to.
+    Only two kinds of suites can use it: one that moves the shards back itself,
+    and one that deletes the database before it takes the node out of maintenance.
     """
     params = []
     try:
@@ -381,7 +386,7 @@ def generate_params(
                 if triggers is not None:
                     if trigger not in triggers:
                         continue
-                elif trigger == "maintenance_mode":
+                elif trigger == "maintenance_mode" and not include_maintenance_mode:
                     continue
                 trigger_requirements = trigger_info["requirements"]
                 for requirement in trigger_requirements:
