@@ -1304,3 +1304,18 @@ def test_vrange_numeric_strings(d_client):
     # Range from "1" to "2" (inclusive)
     result = d_client.vset().vrange("myset", "[1", "[2")
     assert result == ["1", "10", "2"]
+
+
+@pytest.mark.parametrize("method", ["vadd", "vsetattr"])
+def test_dict_attributes_are_sent_as_utf8_not_escapes(method):
+    # The server compares the stored bytes, so a "\u00fc" escape never matches
+    # a FILTER written with the literal character.
+    client = redis.Redis()
+    with patch.object(client, "execute_command") as execute_command:
+        vset = client.vset()
+        if method == "vadd":
+            vset.vadd("cities", [1.0, 0.0], "a", attributes={"name": "Zürich"})
+        else:
+            vset.vsetattr("cities", "a", {"name": "Zürich"})
+    sent = execute_command.call_args.args
+    assert '{"name": "Zürich"}' in sent
