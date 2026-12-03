@@ -272,30 +272,17 @@ class AbstractAsyncKeyspaceNotifications(AsyncKeyspaceNotificationsInterface):
         wrapped_handler: Callable | None = None
         if handler is not None:
             key_prefix = self.key_prefix
-            is_async_handler = inspect.iscoroutinefunction(handler)
 
-            if is_async_handler:
-                # We've verified handler is async, so the result is awaitable
-                async_handler = handler
+            async def _wrap_handler(message):
+                notification = KeyNotification.from_message(
+                    message, key_prefix=key_prefix
+                )
+                if notification is not None:
+                    result = handler(notification)
+                    if inspect.isawaitable(result):
+                        await result
 
-                async def _async_wrap_handler(message):
-                    notification = KeyNotification.from_message(
-                        message, key_prefix=key_prefix
-                    )
-                    if notification is not None:
-                        await async_handler(notification)
-
-                wrapped_handler = _async_wrap_handler
-            else:
-
-                def _sync_wrap_handler(message):
-                    notification = KeyNotification.from_message(
-                        message, key_prefix=key_prefix
-                    )
-                    if notification is not None:
-                        handler(notification)
-
-                wrapped_handler = _sync_wrap_handler
+            wrapped_handler = _wrap_handler
 
         patterns = {}
         exact_channels = {}

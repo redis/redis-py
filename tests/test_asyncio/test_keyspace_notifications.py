@@ -60,6 +60,44 @@ class TestAsyncStandaloneKeyspaceNotificationsMocked:
         await notifications.aclose()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("handler_kind", ["sync", "coroutine", "async_callable"])
+    async def test_subscribe_handler_variants(self, handler_kind):
+        """Test sync, coroutine, and async callable instance handlers."""
+        redis_client, mock_pubsub = self._create_mock_redis()
+        received = []
+
+        def sync_handler(notification):
+            received.append((notification.key, notification.event_type))
+
+        async def async_handler(notification):
+            received.append((notification.key, notification.event_type))
+
+        class AsyncCallableHandler:
+            async def __call__(self, notification):
+                received.append((notification.key, notification.event_type))
+
+        handlers = {
+            "sync": sync_handler,
+            "coroutine": async_handler,
+            "async_callable": AsyncCallableHandler(),
+        }
+
+        notifications = AsyncKeyspaceNotifications(redis_client)
+        channel = KeyspaceChannel("mykey", db=0)
+        await notifications.subscribe(channel, handler=handlers[handler_kind])
+
+        wrapped = mock_pubsub.subscribe.call_args.kwargs["__keyspace@0__:mykey"]
+        raw_message = {
+            "type": "message",
+            "channel": b"__keyspace@0__:mykey",
+            "data": b"set",
+        }
+        await wrapped(raw_message)
+
+        assert received == [("mykey", EventType.SET)]
+        await notifications.aclose()
+
+    @pytest.mark.asyncio
     async def test_subscribe_pattern_channel(self):
         """Test subscribing to a pattern keyspace channel."""
         redis_client, mock_pubsub = self._create_mock_redis()
@@ -216,7 +254,7 @@ class TestAsyncStandaloneKeyspaceNotificationsMocked:
         async def mock_get_message(**_kwargs):
             channel_key = "__keyspace@0__:mykey"
             if channel_key in registered_handlers and registered_handlers[channel_key]:
-                registered_handlers[channel_key](test_message)
+                await registered_handlers[channel_key](test_message)
                 return None  # Handler consumed the message
             return test_message
 
