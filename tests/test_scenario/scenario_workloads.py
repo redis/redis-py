@@ -26,9 +26,12 @@ from redis.exceptions import (
 from tests.test_scenario.maint_notifications_helpers import KeyGenerationHelpers
 from tests.test_scenario.scenario_monitor import (
     ClientMonitor,
+    TimedOutAttempt,
     _now,
+    blocking_command,
     bound_to,
     counting_drops,
+    tracking_attempts,
 )
 
 
@@ -83,6 +86,9 @@ class CommandError:
     command: str
     is_redis_error: bool
     is_transient: bool
+    # The attempts of the command that timed out, recorded only by the hooks of
+    # instrument_notifications()
+    timeouts: tuple[TimedOutAttempt, ...] = ()
 
 
 @dataclass
@@ -107,7 +113,12 @@ class WorkloadStats:
         with self.lock:
             self.ok_per_second[int(_now() - self.started_at)] += count
 
-    def failed(self, command: str, error: BaseException):
+    def failed(
+        self,
+        command: str,
+        error: BaseException,
+        timeouts: list[TimedOutAttempt] | None = None,
+    ):
         is_transient = isinstance(error, (ConnectionError, TimeoutError)) and not (
             isinstance(error, AuthenticationError)
             or CLOSE_TIMEOUT_MESSAGE in str(error)
@@ -119,6 +130,7 @@ class WorkloadStats:
             command,
             isinstance(error, RedisError),
             is_transient,
+            tuple(timeouts or ()),
         )
         with self.lock:
             self.errors.append(entry)
@@ -453,7 +465,7 @@ class BlockingWorkload(Workload):
         for key in keys:
             queue = self.queue(key)
             started = _now()
-            with counting_drops() as drops:
+            with counting_drops() as drops, blocking_command():
                 try:
                     reply = app.run(
                         "BLPOP", lambda c: c.blpop([queue], timeout=BLOCKING_TIMEOUT)
@@ -535,13 +547,14 @@ class ScenarioApp:
         self._threads = []
 
     def run(self, command: str, call: Callable[[Redis | RedisCluster], Any]):
-        try:
-            result = call(self.client)
-            self.stats.ok()
-            return result
-        except Exception as e:
-            self.stats.failed(command, e)
-            raise
+        with tracking_attempts() as attempts:
+            try:
+                result = call(self.client)
+                self.stats.ok()
+                return result
+            except Exception as e:
+                self.stats.failed(command, e, attempts.timed_out)
+                raise
 
     def counted(
         self, command: str, counter: str, call: Callable[[Redis | RedisCluster], Any]
