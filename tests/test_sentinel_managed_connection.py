@@ -353,7 +353,9 @@ class TestSentinelManagedConnectionDemotedMaster:
             assert conn._sock is None
             # The close is recorded as one the error caused
             closed.assert_called_once_with(
-                close_reason=CloseReason.ERROR, error_type=unblocked
+                close_reason=CloseReason.ERROR,
+                error_type=unblocked,
+                otel_config=conn.otel_config,
             )
         finally:
             conn.disconnect()
