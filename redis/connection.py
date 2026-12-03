@@ -3222,7 +3222,13 @@ class SSLConnection(Connection):
         if self.ssl_validate_ocsp is True and CRYPTOGRAPHY_AVAILABLE:
             from .ocsp import OCSPVerifier
 
-            o = OCSPVerifier(sslsock, self.host, self.port, self.ca_certs)
+            o = OCSPVerifier(
+                sslsock,
+                self.host,
+                self.port,
+                self.ca_certs,
+                timeout=self.socket_connect_timeout,
+            )
             if o.is_valid():
                 return sslsock
             else:
