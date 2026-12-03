@@ -45,6 +45,7 @@ from redis.client import EMPTY_RESPONSE, CaseInsensitiveDict, PubSub, Redis
 from redis.commands import RedisClusterCommands
 from redis.commands.helpers import list_or_args, parse_pubsub_subscriptions
 from redis.commands.metadata import (
+    _BLOCK_TIME_ARGUMENTS,
     _DEFAULT_KEYED_METADATA,
     _DEFAULT_KEYLESS_METADATA,
     _METADATA_BY_REQUEST_POLICY,
@@ -54,6 +55,7 @@ from redis.commands.metadata import (
     RequestPolicy,
     ResponsePolicy,
     StaticMetadataResolver,
+    _block_time_seconds,
 )
 from redis.commands.policies import PolicyResolver, StaticPolicyResolver
 from redis.connection import (
@@ -2899,7 +2901,16 @@ class RedisCluster(
                     kwargs.pop("keys", None)
                 else:
                     connection.send_command(*args, **kwargs)
-                    response = redis_node.parse_response(connection, command, **kwargs)
+                    response = redis_node.parse_response(
+                        connection,
+                        command,
+                        _block_time=(
+                            _block_time_seconds(args)
+                            if args[0] in _BLOCK_TIME_ARGUMENTS
+                            else None
+                        ),
+                        **kwargs,
+                    )
 
                     # Remove keys entry, it needs only for cache.
                     kwargs.pop("keys", None)

@@ -33,6 +33,7 @@ against a live
 was checked against and the entries that diverge on purpose, before editing it by hand.
 """
 
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
@@ -212,6 +213,106 @@ commands under their lowercased prefix (``"json"``, ``"ts"``, ``"ft"``), and con
 subcommands under their space-joined name (``"memory usage"``), which is the form
 ``execute_command`` receives as ``args[0]``.
 """
+
+
+# Where each blocking command carries its block time, and the factor that converts it
+# to seconds. The server holds the reply to these commands for up to the block time, so
+# the client must not give up on the reply after ``socket_timeout`` alone (#2807).
+#
+# The position indexes the arguments after the command name, so -1 is the last one.
+# None stands for the value that follows the ``BLOCK`` token, which XREAD and XREADGROUP
+# carry only when they block.
+#
+# The table is static and keyed by command name rather than hung off the ``is_blocking``
+# records above: those come from ``COMMAND INFO``, which is not always fetched, and no
+# server reply says where a command carries its block time.
+_BLOCK_TIME_SPECS: dict[str, tuple[int | None, float]] = {
+    "BLPOP": (-1, 1.0),
+    "BRPOP": (-1, 1.0),
+    "BRPOPLPUSH": (-1, 1.0),
+    "BLMOVE": (-1, 1.0),
+    # BLMOVEM source destination LEFT|RIGHT LEFT|RIGHT timeout [COUNT|EXACTLY ...]
+    "BLMOVEM": (4, 1.0),
+    "BZPOPMIN": (-1, 1.0),
+    "BZPOPMAX": (-1, 1.0),
+    "BLMPOP": (0, 1.0),
+    "BZMPOP": (0, 1.0),
+    "XREAD": (None, 0.001),
+    "XREADGROUP": (None, 0.001),
+    "WAIT": (-1, 0.001),
+    "WAITAOF": (-1, 0.001),
+}
+
+# The same table keyed by both spellings a command name is sent with, upper and lower
+# case. Every command is checked against it before its reply is read, so a command that
+# does not block costs one dict lookup on the name as sent, with no normalisation. A
+# name in mixed case, or sent as bytes, is not found and keeps ``socket_timeout``. The
+# table holds no bytes keys: an ASCII str and its bytes hash alike, so the two would be
+# compared, which ``python -b`` reports as a BytesWarning.
+_BLOCK_TIME_ARGUMENTS: Mapping[str, tuple[int | None, float]] = MappingProxyType(
+    {
+        spelling: spec
+        for name, spec in _BLOCK_TIME_SPECS.items()
+        for spelling in (name, name.lower())
+    }
+)
+
+
+def _upper_token(arg: object) -> str | None:
+    if isinstance(arg, str):
+        return arg.upper()
+    if isinstance(arg, bytes):
+        return arg.decode("latin-1").upper()
+    return None
+
+
+def _block_time_seconds(args: tuple) -> float | None:
+    """Return the block time a command carries, in seconds.
+
+    Callers on the command path check ``args[0] in _BLOCK_TIME_ARGUMENTS`` first, so
+    a command that does not block never reaches this function.
+
+    Args:
+        args: The command as ``execute_command`` receives it, name first.
+
+    Returns:
+        The block time, or None when the command is not a blocking command, does not
+        block (XREAD without ``BLOCK``), or carries no valid block time. An invalid block
+        time is left for the server to reject.
+    """
+    spec = _BLOCK_TIME_ARGUMENTS.get(args[0])
+    if spec is None:
+        return None
+    position, scale = spec
+    if position is None:
+        # Scan the options up to STREAMS, past XREADGROUP's group and consumer
+        # names, so a name that reads ``BLOCK`` is not taken for the option.
+        value = None
+        index = 1
+        while index < len(args) - 1:
+            token = _upper_token(args[index])
+            if token == "STREAMS":
+                break
+            if token == "BLOCK":
+                value = args[index + 1]
+                break
+            index += 3 if token == "GROUP" else 1
+        if value is None:
+            return None
+    else:
+        index = position + 1 if position >= 0 else len(args) + position
+        if index < 1 or index >= len(args):
+            return None
+        value = args[index]
+    try:
+        block_time = float(value) * scale
+    except (TypeError, ValueError, OverflowError):
+        # The command has already been sent, so raising here would leave the
+        # server's reply unread on the connection.
+        return None
+    if block_time < 0 or not math.isfinite(block_time):
+        return None
+    return block_time
 
 
 def _lowercase_keyed(
