@@ -183,16 +183,20 @@ def _should_skip_db_config(db_config: dict[str, Any]) -> bool:
     those lists, and leave out every config for which this returns True.
 
     A config is skipped if:
-    - it enforces mTLS (enforce_client_authentication is enabled), or
+    - it enforces mTLS (enforce_client_authentication is enabled),
     - it is a cluster database whose endpoints are not IPs, for example hostname
-      endpoints.
-    These do not change the reconnect logic under test, and every run of this
-    suite takes several minutes.
+      endpoints, or
+    - it is a cluster database with a single shard.
+    The first two do not change the reconnect logic under test, and every run of
+    this suite takes several minutes.
+    A single shard database lists one node, so the cluster client has no other
+    node to learn the new topology from.
 
     So the tests run against:
     - every standalone database (oss_cluster is False). It has no OSS Cluster API
       endpoint type. Its client connects by the endpoint's DNS name.
-    - every cluster database with IP endpoints, as the drill's client saw them.
+    - every cluster database with IP endpoints and more than one shard, as the
+      drill's client saw them.
     Both plain TCP and TLS are kept. The drill's application used TLS, which makes
     every reconnect a TLS handshake.
     """
@@ -200,6 +204,8 @@ def _should_skip_db_config(db_config: dict[str, Any]) -> bool:
         return True
     if db_config.get("oss_cluster") is False:
         return False
+    if db_config.get("shards_count", 1) == 1:
+        return True
     return db_config.get("oss_cluster_api_preferred_endpoint_type") != "ip"
 
 
