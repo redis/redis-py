@@ -273,14 +273,12 @@ class AbstractAsyncKeyspaceNotifications(AsyncKeyspaceNotificationsInterface):
         if handler is not None:
             key_prefix = self.key_prefix
 
-            async def _wrap_handler(message):
+            def _wrap_handler(message):
                 notification = KeyNotification.from_message(
                     message, key_prefix=key_prefix
                 )
                 if notification is not None:
-                    result = handler(notification)
-                    if inspect.isawaitable(result):
-                        await result
+                    return handler(notification)
 
             wrapped_handler = _wrap_handler
 

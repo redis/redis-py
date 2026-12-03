@@ -1090,6 +1090,34 @@ class TestPubSubMessages:
         assert received == [b"hello"]
         assert not any(issubclass(w.category, RuntimeWarning) for w in recwarn)
 
+    @pytest.mark.fixed_client
+    async def test_get_message_does_not_wait_for_handler_task(self):
+        release = asyncio.Event()
+        task = None
+
+        def handler(message):
+            nonlocal task
+            task = asyncio.create_task(release.wait())
+            return task
+
+        pubsub = PubSub(MagicMock(), encoder=Encoder("utf-8", "strict", False))
+        pubsub.channels[b"channel"] = handler
+        pubsub.parse_response = AsyncMock(
+            return_value=[b"message", b"channel", b"hello"]
+        )
+
+        read = asyncio.create_task(pubsub.get_message())
+        try:
+            done, _ = await asyncio.wait({read}, timeout=1)
+            assert read in done
+            assert read.result() is None
+            assert task is not None and not task.done()
+        finally:
+            release.set()
+            await read
+            if task is not None:
+                await task
+
     def setup_method(self, method):
         self.message = None
 

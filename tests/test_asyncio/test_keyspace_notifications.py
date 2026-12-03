@@ -92,7 +92,11 @@ class TestAsyncStandaloneKeyspaceNotificationsMocked:
             "channel": b"__keyspace@0__:mykey",
             "data": b"set",
         }
-        await wrapped(raw_message)
+        result = wrapped(raw_message)
+        if handler_kind == "sync":
+            assert result is None
+        else:
+            await result
 
         assert received == [("mykey", EventType.SET)]
         await notifications.aclose()
@@ -254,7 +258,7 @@ class TestAsyncStandaloneKeyspaceNotificationsMocked:
         async def mock_get_message(**_kwargs):
             channel_key = "__keyspace@0__:mykey"
             if channel_key in registered_handlers and registered_handlers[channel_key]:
-                await registered_handlers[channel_key](test_message)
+                registered_handlers[channel_key](test_message)
                 return None  # Handler consumed the message
             return test_message
 
