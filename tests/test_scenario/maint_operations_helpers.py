@@ -1098,7 +1098,7 @@ def connections_kept_expectation(
     The client must stay connected to them.
     timeline is not used. The parameter is there so that both standalone
     expectations take the same arguments.
-    shards is the number of shards behind the endpoint.
+    shards is the number of shards behind the endpoint before the operation.
     connected_peers(client) returns the IPs the client is connected to.
     The default reads a sync client.
     The async suite passes its own.
@@ -1110,6 +1110,14 @@ def connections_kept_expectation(
     These errors are expected.
     Each consumer of the blocking workload is blocked on one queue at a time.
     So it gets at most one UNBLOCKED for each shard.
+
+    A command blocked on a moved shard can lose its connection instead.
+    The client sends the command again on a new connection.
+    These drops are bounded on their own: each consumer loses at most one
+    connection for each shard behind the endpoint after the operation.
+    A reshard multiplies the shards by the reshard_factor the fault injector
+    returns.
+    Every other drop counts against NODE_CONNECTION_SLACK.
 
     A command that times out drops its connection.
     Those drops are not counted: the scenario validates the timeouts themselves.
@@ -1125,12 +1133,25 @@ def connections_kept_expectation(
 
     def validate(monitor: ClientMonitor, timeline: Timeline):
         start, end = timeline.transition_windows()[-1]
-        drops = monitor.count("drop", start=start, end=end)
-        timed_out = monitor.count("timed_out", start=start, end=end)
-        assert drops - timed_out <= NODE_CONNECTION_SLACK, (
-            f"{drops} connections dropped during {timeline.operations[-1].name}, "
-            f"{timed_out} of them by a timeout, which keeps them (at most "
-            f"{NODE_CONNECTION_SLACK} more)"
+        operation = timeline.operations[-1]
+        drops = monitor.events("drop", start=start, end=end)
+        timeouts = monitor.events("timed_out", start=start, end=end)
+        blocked_drops = sum(event.in_blocking for event in drops)
+        blocked_timeouts = sum(event.in_blocking for event in timeouts)
+        other_drops = len(drops) - blocked_drops
+        other_timeouts = len(timeouts) - blocked_timeouts
+        assert other_drops - other_timeouts <= NODE_CONNECTION_SLACK, (
+            f"{other_drops} connections dropped during {operation.name} outside a "
+            f"blocking command, {other_timeouts} of them by a timeout, which keeps "
+            f"them (at most {NODE_CONNECTION_SLACK} more)"
+        )
+        shards_after = shards * operation.output.get("reshard_factor", 1)
+        max_blocked_drops = BLOCKING_CONSUMERS * shards_after
+        assert blocked_drops - blocked_timeouts <= max_blocked_drops, (
+            f"{blocked_drops} connections dropped during {operation.name} under a "
+            f"blocking command, {blocked_timeouts} of them by a timeout (at most "
+            f"{max_blocked_drops} more, one for each consumer and each of the "
+            f"{shards_after} shards)"
         )
         final = frozenset(monitor.snapshots[-1].peers)
         assert final == peers, (
@@ -1715,7 +1736,7 @@ class MaintScenarioBase(TestPushNotificationsBase):
             # Built before the trigger runs, so it records what the client saw
             # before the effect.
             expectation = self._effect_expectation(effect, before)
-            self._run_trigger(effect, trigger)
+            self._timeline.operations[-1].output = self._run_trigger(effect, trigger)
             return expectation
 
         self._run_operation(f"{effect.value} by {trigger}", operate)

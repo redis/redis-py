@@ -550,7 +550,9 @@ class AsyncMaintScenarioBase(TestAsyncPushNotificationsBase):
             # Built before the trigger runs, so it records what the client saw
             # before the effect.
             expectation = self._effect_expectation(effect, before)
-            await self._run_trigger(effect, trigger)
+            self._timeline.operations[-1].output = await self._run_trigger(
+                effect, trigger
+            )
             return expectation
 
         await self._run_operation(f"{effect.value} by {trigger}", operate)

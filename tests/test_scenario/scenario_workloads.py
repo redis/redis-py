@@ -28,6 +28,7 @@ from tests.test_scenario.scenario_monitor import (
     ClientMonitor,
     TimedOutAttempt,
     _now,
+    blocking_command,
     bound_to,
     counting_drops,
     tracking_attempts,
@@ -464,7 +465,7 @@ class BlockingWorkload(Workload):
         for key in keys:
             queue = self.queue(key)
             started = _now()
-            with counting_drops() as drops:
+            with counting_drops() as drops, blocking_command():
                 try:
                     reply = app.run(
                         "BLPOP", lambda c: c.blpop([queue], timeout=BLOCKING_TIMEOUT)

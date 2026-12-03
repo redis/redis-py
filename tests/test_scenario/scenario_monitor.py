@@ -76,12 +76,15 @@ class Operation:
 
     started and done bracket the fault injector call. settled is when the client
     had caught up with the operation, if the scenario waited for that.
+    output is the output the fault injector returned for an effect, for example
+    the reshard_factor of a reshard.
     """
 
     name: str
     started: float
     done: float | None = None
     settled: float | None = None
+    output: dict = field(default_factory=dict)
 
     @property
     def end(self) -> float:
@@ -156,6 +159,8 @@ class _Event:
     error: str | None = None
     # Whether a topology refresh (NodesManager.initialize) recorded the event
     in_refresh: bool = False
+    # Whether a blocking command, such as a BLPOP, was running when it was recorded
+    in_blocking: bool = False
 
 
 @dataclass(frozen=True)
@@ -220,6 +225,7 @@ class ClientMonitor:
         address: str | None = None,
         error=None,
         in_refresh: bool = False,
+        in_blocking: bool = False,
     ):
         event = _Event(
             _now(),
@@ -227,6 +233,7 @@ class ClientMonitor:
             address,
             None if error is None else type(error).__name__,
             in_refresh,
+            in_blocking,
         )
         with self._lock:
             self._events.append(event)
@@ -339,6 +346,10 @@ unattributed_events: dict[str, int] = defaultdict(int)
 # refresh makes are told apart from the ones commands make. A task the refresh
 # creates inherits it.
 in_refresh: ContextVar[bool] = ContextVar("in_refresh", default=False)
+# Whether the current thread or task runs a blocking command. The blocking workload
+# sets it around a BLPOP, and every event recorded meanwhile is marked with it, so
+# the connections a blocked command loses are told apart from the others.
+in_blocking: ContextVar[bool] = ContextVar("in_blocking", default=False)
 # The connections the current thread or task dropped outside a topology refresh,
 # while counting_drops counts them. None outside counting_drops.
 dropped_meanwhile: ContextVar[list[int] | None] = ContextVar(
@@ -385,7 +396,7 @@ def record(kind: str, address: str | None = None, error=None):
     if monitor is None:
         unattributed_events[kind] += 1
         return
-    monitor.record(kind, address, error, refreshing_now)
+    monitor.record(kind, address, error, refreshing_now, in_blocking.get())
 
 
 @contextmanager
@@ -396,6 +407,16 @@ def refreshing() -> Iterator[None]:
         yield
     finally:
         in_refresh.reset(token)
+
+
+@contextmanager
+def blocking_command() -> Iterator[None]:
+    """Mark the hook events of the current thread or task as a blocking command's."""
+    token = in_blocking.set(True)
+    try:
+        yield
+    finally:
+        in_blocking.reset(token)
 
 
 # With maintenance notifications on: when the client relaxed the timeout of each

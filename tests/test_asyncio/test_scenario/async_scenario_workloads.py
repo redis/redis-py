@@ -10,6 +10,7 @@ from redis.asyncio import Redis, RedisCluster
 from tests.test_scenario.scenario_monitor import (
     ClientMonitor,
     _now,
+    blocking_command,
     bound_to,
     counting_drops,
     tracking_attempts,
@@ -170,7 +171,7 @@ class AsyncBlockingWorkload(AsyncWorkload):
         for key in keys:
             queue = BlockingWorkload.queue(key)
             started = _now()
-            with counting_drops() as drops:
+            with counting_drops() as drops, blocking_command():
                 try:
                     reply = await app.run(
                         "BLPOP", lambda c: c.blpop([queue], timeout=BLOCKING_TIMEOUT)
