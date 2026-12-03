@@ -491,15 +491,25 @@ def validate_connections(
     # The nodes that keep their shards must keep their connections. In the drill a
     # failed connect to a returning node tore down the healthy nodes' connections
     # too.
+    # The workers' new connections and the ones a topology refresh opens are
+    # bounded apart. A refresh asks CLUSTER SLOTS of one node at a time, and opens
+    # a connection to it when every worker holds one.
     stable = monitor.stable_nodes(after_warmup, end)
     stable_dials: dict[str, int] = defaultdict(int)
+    refresh_dials: dict[str, int] = defaultdict(int)
     for event in monitor.events("dial", start=after_warmup, end=end):
         if expected_dials is None or not expected_dials(event):
-            stable_dials[event.address or ""] += 1
+            dials = refresh_dials if event.in_refresh else stable_dials
+            dials[event.address or ""] += 1
+    refreshes = monitor.count("refresh", start=after_warmup, end=end)
     for address in stable:
         assert stable_dials.get(address, 0) <= STABLE_NODE_DIAL_SLACK, (
             f"{stable_dials.get(address, 0)} new connections to node {address}, "
             f"which kept its shards (at most {STABLE_NODE_DIAL_SLACK})"
+        )
+        assert refresh_dials.get(address, 0) <= refreshes, (
+            f"{refresh_dials.get(address, 0)} new connections to node {address} "
+            f"from {refreshes} topology refreshes (at most one each)"
         )
 
     # The client sends a node it dropped no new commands, so it opens no new
