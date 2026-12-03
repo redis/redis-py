@@ -37,8 +37,15 @@ from redis import Redis, RedisCluster
 from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio import RedisCluster as AsyncRedisCluster
 from redis.cluster import NodesManager
-from redis.connection import AbstractConnection, Connection, SSLConnection
-from redis.exceptions import AuthenticationError, MovedError
+from redis.connection import (
+    AbstractConnection,
+    Connection,
+    MaintNotificationsAbstractConnection,
+    SSLConnection,
+)
+from redis.exceptions import AuthenticationError, MovedError, TimeoutError
+from redis.maint_notifications import MaintNotificationsPoolHandler
+from redis.utils import SENTINEL
 
 if TYPE_CHECKING:
     from tests.test_scenario.scenario_workloads import CommandError
@@ -69,12 +76,15 @@ class Operation:
 
     started and done bracket the fault injector call. settled is when the client
     had caught up with the operation, if the scenario waited for that.
+    output is the output the fault injector returned for an effect, for example
+    the reshard_factor of a reshard.
     """
 
     name: str
     started: float
     done: float | None = None
     settled: float | None = None
+    output: dict = field(default_factory=dict)
 
     @property
     def end(self) -> float:
@@ -149,6 +159,8 @@ class _Event:
     error: str | None = None
     # Whether a topology refresh (NodesManager.initialize) recorded the event
     in_refresh: bool = False
+    # Whether a blocking command, such as a BLPOP, was running when it was recorded
+    in_blocking: bool = False
 
 
 @dataclass(frozen=True)
@@ -192,6 +204,9 @@ class ClientMonitor:
     process. They record into the monitor that current_monitor names, which the
     threads or tasks working for this monitor's client set with bound_to(). name
     labels the client in the log.
+
+    With maintenance notifications on, instrument_notifications() also records a
+    "timed_out" event for every command attempt that timed out.
     """
 
     def __init__(self, snapshot: Callable[[], ClientSnapshot], name: str = ""):
@@ -210,6 +225,7 @@ class ClientMonitor:
         address: str | None = None,
         error=None,
         in_refresh: bool = False,
+        in_blocking: bool = False,
     ):
         event = _Event(
             _now(),
@@ -217,6 +233,7 @@ class ClientMonitor:
             address,
             None if error is None else type(error).__name__,
             in_refresh,
+            in_blocking,
         )
         with self._lock:
             self._events.append(event)
@@ -329,6 +346,10 @@ unattributed_events: dict[str, int] = defaultdict(int)
 # refresh makes are told apart from the ones commands make. A task the refresh
 # creates inherits it.
 in_refresh: ContextVar[bool] = ContextVar("in_refresh", default=False)
+# Whether the current thread or task runs a blocking command. The blocking workload
+# sets it around a BLPOP, and every event recorded meanwhile is marked with it, so
+# the connections a blocked command loses are told apart from the others.
+in_blocking: ContextVar[bool] = ContextVar("in_blocking", default=False)
 # The connections the current thread or task dropped outside a topology refresh,
 # while counting_drops counts them. None outside counting_drops.
 dropped_meanwhile: ContextVar[list[int] | None] = ContextVar(
@@ -375,7 +396,7 @@ def record(kind: str, address: str | None = None, error=None):
     if monitor is None:
         unattributed_events[kind] += 1
         return
-    monitor.record(kind, address, error, refreshing_now)
+    monitor.record(kind, address, error, refreshing_now, in_blocking.get())
 
 
 @contextmanager
@@ -386,6 +407,109 @@ def refreshing() -> Iterator[None]:
         yield
     finally:
         in_refresh.reset(token)
+
+
+@contextmanager
+def blocking_command() -> Iterator[None]:
+    """Mark the hook events of the current thread or task as a blocking command's."""
+    token = in_blocking.set(True)
+    try:
+        yield
+    finally:
+        in_blocking.reset(token)
+
+
+# With maintenance notifications on: when the client relaxed the timeout of each
+# connection, and the attempts of each command that timed out.
+# instrument_notifications() feeds them.
+
+
+@dataclass(frozen=True)
+class TimedOutAttempt:
+    """One attempt of a command that timed out on connection.
+
+    sent is when the attempt was sent on the connection, or None if it was not
+    sent there.
+    at is when it timed out.
+    The attempt holds the connection.
+    So the id that relaxations records the connection by stays unique while the
+    attempt is kept.
+    """
+
+    connection: object
+    sent: float | None
+    at: float
+
+
+@dataclass
+class CommandAttempts:
+    """The attempts of one command, while tracking_attempts tracks them."""
+
+    # id of a connection -> when the command was last sent on it
+    sent: dict[int, float] = field(default_factory=dict)
+    timed_out: list[TimedOutAttempt] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class Relaxation:
+    """One relax of the timeout of a connection.
+
+    at is when the client relaxed the connection.
+    timeout is the relaxed timeout, or None if the connection blocks without one.
+    """
+
+    at: float
+    timeout: float | None
+
+
+# The attempts of the command the current thread or task runs. None outside
+# tracking_attempts.
+command_attempts: ContextVar[CommandAttempts | None] = ContextVar(
+    "command_attempts", default=None
+)
+# id of a connection -> every relax of the connection's timeout, for every client of
+# the process.
+# A maintenance start notification relaxes the connection that got it.
+# A MOVING relaxes every connection of the pool.
+# relaxed_connections keeps the connections, so their ids stay unique.
+# instrument_notifications() resets both.
+relaxations: dict[int, list[Relaxation]] = defaultdict(list)
+relaxed_connections: dict[int, object] = {}
+
+
+@contextmanager
+def tracking_attempts() -> Iterator[CommandAttempts]:
+    """Track the attempts of the command the current thread or task runs."""
+    attempts = CommandAttempts()
+    token = command_attempts.set(attempts)
+    try:
+        yield attempts
+    finally:
+        command_attempts.reset(token)
+
+
+def record_sent(connection):
+    """Record that the current command is sent on connection."""
+    attempts = command_attempts.get()
+    if attempts is not None:
+        attempts.sent[id(connection)] = _now()
+
+
+def record_timed_out(connection):
+    """Record that the current command timed out on connection."""
+    at = _now()
+    record("timed_out", f"{connection.host}:{connection.port}")
+    attempts = command_attempts.get()
+    if attempts is not None:
+        attempts.timed_out.append(
+            TimedOutAttempt(connection, attempts.sent.get(id(connection)), at)
+        )
+
+
+def record_relaxed(connection, timeout: float | None):
+    """Record that the client relaxed the timeout of connection to timeout."""
+    relaxed_connections[id(connection)] = connection
+    relaxations[id(connection)].append(Relaxation(_now(), timeout))
 
 
 def instrument(monkeypatch):
@@ -454,6 +578,68 @@ def instrument(monkeypatch):
     monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
     monkeypatch.setattr(NodesManager, "initialize", initialize)
     monkeypatch.setattr(NodesManager, "move_slot", move_slot)
+
+
+def instrument_notifications(monkeypatch):
+    """Install the hooks of the scenarios with maintenance notifications on.
+
+    Call instrument() too: these hooks only add to it.
+    They record:
+    - when the client relaxes the timeout of a connection (set_tmp_settings with a
+      relaxed timeout), into relaxations.
+    - every send of the command that tracking_attempts tracks
+      (send_packed_command).
+    - every timeout of that command (send_packed_command and read_response),
+      also as a "timed_out" event of the monitor.
+
+    A timer the client schedules (MaintNotificationsPoolHandler._schedule) runs
+    bound to the monitor of the thread that scheduled it.
+    So the reconnects that a MOVING schedules are counted for its client.
+    """
+    relaxations.clear()
+    relaxed_connections.clear()
+    original_set_tmp_settings = MaintNotificationsAbstractConnection.set_tmp_settings
+    original_send_packed_command = AbstractConnection.send_packed_command
+    original_read_response = AbstractConnection.read_response
+    original_schedule = MaintNotificationsPoolHandler._schedule
+
+    def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
+        if tmp_relaxed_timeout != -1:
+            record_relaxed(self, tmp_relaxed_timeout)
+        return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
+
+    def send_packed_command(self, command, check_health=True):
+        record_sent(self)
+        try:
+            return original_send_packed_command(self, command, check_health)
+        except TimeoutError:
+            record_timed_out(self)
+            raise
+
+    def read_response(self, *args, **kwargs):
+        try:
+            return original_read_response(self, *args, **kwargs)
+        except TimeoutError:
+            record_timed_out(self)
+            raise
+
+    def _schedule(self, delay, callback, *args):
+        monitor = current_monitor.get()
+        if monitor is None:
+            return original_schedule(self, delay, callback, *args)
+
+        def bound_callback(*callback_args):
+            with bound_to(monitor):
+                return callback(*callback_args)
+
+        return original_schedule(self, delay, bound_callback, *args)
+
+    monkeypatch.setattr(
+        MaintNotificationsAbstractConnection, "set_tmp_settings", set_tmp_settings
+    )
+    monkeypatch.setattr(AbstractConnection, "send_packed_command", send_packed_command)
+    monkeypatch.setattr(AbstractConnection, "read_response", read_response)
+    monkeypatch.setattr(MaintNotificationsPoolHandler, "_schedule", _schedule)
 
 
 def process_sockets_to(port: int) -> int | None:
@@ -632,9 +818,14 @@ def _endpoint(client: Redis | AsyncRedis) -> str:
 
     It is the same address that the client's connections and the instrument()
     hooks record.
+    With maintenance notifications on, a MOVING points the pool to the new node for
+    a while.
+    The endpoint stays the configured one, which the pool keeps as
+    orig_host_address.
     """
     kwargs = client.connection_pool.connection_kwargs
-    return f"{kwargs['host']}:{kwargs['port']}"
+    host = kwargs.get("orig_host_address") or kwargs["host"]
+    return f"{host}:{kwargs['port']}"
 
 
 def _primaries(
