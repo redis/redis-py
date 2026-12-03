@@ -1928,6 +1928,11 @@ class PubSub:
         return thread
 
 
+# Longest a PubSubWorkerThread waits in one get_message() call before it
+# re-checks stop(), whether it is waiting for a subscription or for a message.
+WORKER_WAIT_TICK_SECONDS = 0.1
+
+
 class PubSubWorkerThread(threading.Thread):
     def __init__(
         self,
@@ -1951,16 +1956,18 @@ class PubSubWorkerThread(threading.Thread):
 
     def run(self) -> None:
         pubsub = self.pubsub
-        sleep_time = self.sleep_time
+        # Neither the wait for a subscription nor the socket read can be
+        # interrupted by stop(), so wait in short ticks and re-check _running.
+        timeout = self.sleep_time
+        if timeout is None or timeout > WORKER_WAIT_TICK_SECONDS:
+            timeout = WORKER_WAIT_TICK_SECONDS
         while self._running.is_set():
             try:
                 if not self.sharded_pubsub:
-                    pubsub.get_message(
-                        ignore_subscribe_messages=True, timeout=sleep_time
-                    )
+                    pubsub.get_message(ignore_subscribe_messages=True, timeout=timeout)
                 else:
                     pubsub.get_sharded_message(
-                        ignore_subscribe_messages=True, timeout=sleep_time
+                        ignore_subscribe_messages=True, timeout=timeout
                     )
             except BaseException as e:
                 if self.exception_handler is None:
@@ -1970,6 +1977,10 @@ class PubSubWorkerThread(threading.Thread):
 
     def stop(self, timeout: Optional[float] = None) -> None:
         """Wait for the worker to finish after clearing the running flag.
+
+        The worker re-checks the flag at least every 0.1 seconds, so it exits
+        within that time plus any running message handler or reconnect,
+        whatever ``sleep_time`` is.
 
         timeout bounds that wait. None waits until the worker exits.
         The wait is skipped when stop() runs on the worker thread.
