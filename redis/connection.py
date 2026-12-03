@@ -62,6 +62,7 @@ from .event import (
     AfterConnectionReleasedEvent,
     EventDispatcher,
     MaintenanceCompletedEvent,
+    _log_re_auth_failure,
 )
 from .exceptions import (
     AuthenticationError,
@@ -4603,9 +4604,20 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
             conn.retry = retry
 
     def re_auth_callback(self, token: TokenInterface):
+        self._re_auth_connections(
+            self._available_connections, self._in_use_connections, token
+        )
+
+    def _re_auth_connections(
+        self,
+        free_connections: Iterable["Connection"],
+        in_use_connections: Iterable["Connection"],
+        token: TokenInterface,
+    ) -> None:
         """
         Send AUTH with ``token`` on every connected free connection, and defer
-        it to the next release of every in-use one.
+        it to the next release of every in-use one. No free connection may be
+        checked out until this returns.
 
         A free connection whose AUTH fails keeps ``token`` pending, like an
         in-use one. The first error is raised after every connection is
@@ -4620,7 +4632,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
             # Replies read so far, in send order
             done = 0
             try:
-                for conn in self._available_connections:
+                for conn in free_connections:
                     if not conn.is_connected:
                         # It authenticates with current credentials when it
                         # connects. Sending AUTH would connect it here, under the
@@ -4664,7 +4676,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                 for conn in sent[done:]:
                     conn.disconnect()
                 raise
-            for conn in self._in_use_connections:
+            for conn in in_use_connections:
                 conn.set_re_auth_token(token)
         if auth_error is not None:
             raise auth_error
@@ -4984,6 +4996,24 @@ class BlockingConnectionPool(ConnectionPool):
             self.release(connection)
             raise
 
+        # release() does not take the lock, so a connection released while
+        # re_auth_callback() is running can reach the queue before its
+        # deferred re-auth token is set. Apply it before handing it out.
+        try:
+            connection.re_auth()
+        except Exception as e:
+            # The AUTH is not what the caller asked for, and the socket is
+            # still authenticated with the previous credentials, so this must
+            # not fail its command: log it and leave the token pending, as
+            # ReAuthConnectionListener does on release.
+            _log_re_auth_failure(connection, e)
+        except BaseException:
+            # Interrupted, for example cancelled: the AUTH reply was not read,
+            # so the socket must not serve the next command.
+            connection.disconnect()
+            self.release(connection)
+            raise
+
         if is_created:
             record_connection_create_time(
                 connection_pool=self,
@@ -5001,6 +5031,21 @@ class BlockingConnectionPool(ConnectionPool):
         "Releases the connection back to the pool."
         # Make sure we haven't changed process.
         self._checkpid()
+
+        # Run the listeners, such as a deferred AUTH, while the connection is
+        # still out of the queue, so no other thread can take it, and outside
+        # the pool lock, so their I/O does not block the pool. A connection
+        # the pool no longer owns is disconnected below, so it gets no AUTH.
+        # A listener error is raised once the connection is back, so the pool
+        # does not lose the slot.
+        listener_error = None
+        if self.owns_connection(connection):
+            try:
+                self._event_dispatcher.dispatch(
+                    AfterConnectionReleasedEvent(connection)
+                )
+            except BaseException as e:
+                listener_error = e
 
         locked = False
         try:
@@ -5064,6 +5109,8 @@ class BlockingConnectionPool(ConnectionPool):
         finally:
             if locked:
                 self._lock.release()
+            if listener_error is not None:
+                raise listener_error
 
     def disconnect(self, inuse_connections: bool = True):
         """
@@ -5086,6 +5133,43 @@ class BlockingConnectionPool(ConnectionPool):
         finally:
             if locked:
                 self._lock.release()
+
+    def set_retry(self, retry: Retry) -> None:
+        self.connection_kwargs.update({"retry": retry})
+        for conn in self._connections:
+            conn.retry = retry
+
+    def re_auth_callback(self, token: TokenInterface):
+        with self._lock:
+            # get_connection() does not take the lock, so the idle connections
+            # leave the queue for the AUTH round trip: a checkout must not get
+            # one and read the AUTH reply as its own. Empty slots go back now.
+            free_connections = []
+            empty_slots = 0
+            while True:
+                try:
+                    connection = self.pool.get_nowait()
+                except Empty:
+                    break
+                if connection is None:
+                    empty_slots += 1
+                else:
+                    free_connections.append(connection)
+            for _ in range(empty_slots):
+                self.pool.put_nowait(None)
+            free = set(free_connections)
+            try:
+                # Every connection that was not in the queue is checked out.
+                self._re_auth_connections(
+                    free_connections,
+                    [conn for conn in self._connections if conn not in free],
+                    token,
+                )
+            finally:
+                # Drained most recently used first, so put them back in
+                # reverse to keep the queue LIFO.
+                for connection in reversed(free_connections):
+                    self.pool.put_nowait(connection)
 
     def _get_free_connections(self):
         with self._lock:

@@ -6,7 +6,7 @@ client instance. Each workload runs the same commands as its sync counterpart.
 import asyncio
 from typing import Awaitable, Callable
 
-from redis.asyncio import RedisCluster
+from redis.asyncio import Redis, RedisCluster
 from tests.test_scenario.scenario_monitor import (
     ClientMonitor,
     _now,
@@ -214,7 +214,7 @@ class AsyncScenarioApp:
 
     def __init__(
         self,
-        client: RedisCluster,
+        client: Redis | RedisCluster,
         workload: AsyncWorkload,
         keys: list[list[str]],
         monitor: ClientMonitor,
@@ -239,7 +239,9 @@ class AsyncScenarioApp:
         await asyncio.gather(*self._tasks)
         self._tasks = []
 
-    async def run(self, command: str, call: Callable[[RedisCluster], Awaitable]):
+    async def run(
+        self, command: str, call: Callable[[Redis | RedisCluster], Awaitable]
+    ):
         try:
             result = await call(self.client)
             self.stats.ok()
@@ -249,7 +251,10 @@ class AsyncScenarioApp:
             raise
 
     async def counted(
-        self, command: str, counter: str, call: Callable[[RedisCluster], Awaitable]
+        self,
+        command: str,
+        counter: str,
+        call: Callable[[Redis | RedisCluster], Awaitable],
     ):
         """Run an increment of counter and record whether it was acknowledged.
 

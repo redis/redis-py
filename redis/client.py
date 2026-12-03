@@ -2064,10 +2064,13 @@ class Pipeline(Redis):
         self.explicit_transaction = False
 
         # we can safely return the connection to the pool here since we're
-        # sure we're no longer WATCHing anything
+        # sure we're no longer WATCHing anything. Drop self.connection before
+        # releasing it: release() can raise, for example from a listener, and
+        # a pipeline still holding the reference would release the same
+        # connection again, which BlockingConnectionPool cannot detect.
         if self.connection:
-            self.connection_pool.release(self.connection)
-            self.connection = None
+            connection, self.connection = self.connection, None
+            self.connection_pool.release(connection)
 
     def close(self) -> None:
         """Close the pipeline"""
