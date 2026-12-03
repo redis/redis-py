@@ -2,6 +2,7 @@ import copy
 import functools
 import ipaddress
 import logging
+import math
 import os
 import secrets
 import socket
@@ -313,6 +314,7 @@ class ConnectionInterface:
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error=True,
         push_request=False,
+        _block_time: Optional[float] = None,
     ):
         pass
 
@@ -381,6 +383,12 @@ class MaintNotificationsAbstractConnection:
 
     All logic related to maintenance notifications is encapsulated in this class.
     """
+
+    # While the reply to a blocking command is read: when the server stops blocking,
+    # on the ``time.monotonic()`` clock, or ``math.inf`` for a block time of 0.
+    # ``update_current_socket_timeout`` reads it so a relaxed timeout never cuts the
+    # block short. None when no blocking read is in flight.
+    _read_block_end: Optional[float] = None
 
     def __init__(
         self,
@@ -627,6 +635,7 @@ class MaintNotificationsAbstractConnection:
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error=True,
         push_request=False,
+        _block_time: Optional[float] = None,
     ):
         pass
 
@@ -1003,7 +1012,7 @@ class MaintNotificationsAbstractConnection:
             # Changing the state from non-blocking to blocking in the middle of a read operation
             # will lead to a deadlock
             if conn_socket.gettimeout() != 0:
-                conn_socket.settimeout(timeout)
+                conn_socket.settimeout(self._timeout_past_block_end(timeout))
             # Deliberately outside the guard above. The parser caches this value
             # to restore after a per-call timeout override, so while a can_read
             # probe holds the socket at 0 the cache *is* the pending restore
@@ -1012,6 +1021,19 @@ class MaintNotificationsAbstractConnection:
             # instead would let the probe restore the pre-relaxation timeout and
             # lose a maintenance relaxation for the life of the connection.
             self.update_parser_timeout(timeout)
+
+    def _timeout_past_block_end(self, timeout: Optional[float]) -> Optional[float]:
+        """Return the socket timeout that keeps ``timeout`` past the end of a block.
+
+        Outside the reply to a blocking command this is ``timeout`` itself. During
+        one, the read may wait out the rest of the block before ``timeout`` starts.
+        """
+        block_end = self._read_block_end
+        if block_end is None or timeout is None:
+            return timeout
+        if block_end == math.inf:
+            return None
+        return max(block_end - time.monotonic(), 0) + timeout
 
     def update_parser_timeout(self, timeout: Optional[float] = None):
         parser = self._get_parser()
@@ -1754,22 +1776,47 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error=True,
         push_request=False,
+        _block_time: Optional[float] = None,
     ):
-        """Read the response from a previously sent command"""
+        """Read the response from a previously sent command.
+
+        ``_block_time`` is internal: the block time, in seconds, of the blocking
+        command whose reply this is (#2807). The reply is then read with the block
+        time plus ``socket_timeout``, and without a deadline for a block time of 0.
+        """
 
         host_error = self._host_error()
 
         try:
-            if self.protocol in ["3", 3]:
-                response = self._parser.read_response(
-                    disable_decoding=disable_decoding,
-                    push_request=push_request,
-                    timeout=timeout,
-                )
-            else:
-                response = self._parser.read_response(
-                    disable_decoding=disable_decoding, timeout=timeout
-                )
+            try:
+                sock = self._sock
+                if (
+                    _block_time is not None
+                    and sock is not None
+                    and self.socket_timeout is not None
+                ):
+                    # The deadline is armed on the socket, not passed to the parser
+                    # as a per-call timeout: the parser arms a per-call timeout
+                    # again before every recv, which would undo a relaxation
+                    # applied by a maintenance notification during the block.
+                    self._read_block_end = (
+                        time.monotonic() + _block_time if _block_time else math.inf
+                    )
+                    sock.settimeout(self._timeout_past_block_end(self.socket_timeout))
+                if self.protocol in ["3", 3]:
+                    response = self._parser.read_response(
+                        disable_decoding=disable_decoding,
+                        push_request=push_request,
+                        timeout=timeout,
+                    )
+                else:
+                    response = self._parser.read_response(
+                        disable_decoding=disable_decoding, timeout=timeout
+                    )
+            finally:
+                if self._read_block_end is not None:
+                    self._read_block_end = None
+                    self._restore_socket_timeout()
         except socket.timeout as e:
             if disconnect_on_error:
                 add_debug_log_for_connection_failure(self, e, "reading response")
@@ -1821,6 +1868,18 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             finally:
                 del response  # avoid creating ref cycles
         return response
+
+    def _restore_socket_timeout(self) -> None:
+        """Arm ``socket_timeout`` on the socket again after a blocking read."""
+        sock = self._sock
+        if sock is None:
+            return
+        try:
+            sock.settimeout(self.socket_timeout)
+        except OSError:
+            # The socket was closed while the read was in flight. Whatever the
+            # read raised is the outcome to report.
+            pass
 
     def pack_command(self, *args):
         """Pack a series of arguments into the Redis protocol"""
@@ -2548,6 +2607,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error=True,
         push_request=False,
+        _block_time: Optional[float] = None,
     ):
         if self._pending_cache_hit is not _NO_PENDING_HIT:
             # ``send_command`` resolved this read from the cache and wrote nothing, so there
@@ -2581,12 +2641,23 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
                     timeout=timeout, disconnect_on_error=disconnect_on_error
                 )
 
-            response = self._conn.read_response(
-                disable_decoding=disable_decoding,
-                timeout=timeout,
-                disconnect_on_error=disconnect_on_error,
-                push_request=push_request,
-            )
+            if _block_time is None:
+                response = self._conn.read_response(
+                    disable_decoding=disable_decoding,
+                    timeout=timeout,
+                    disconnect_on_error=disconnect_on_error,
+                    push_request=push_request,
+                )
+            else:
+                # Passed only for a blocking command, so a wrapped connection
+                # that predates the argument keeps working for every other one.
+                response = self._conn.read_response(
+                    disable_decoding=disable_decoding,
+                    timeout=timeout,
+                    disconnect_on_error=disconnect_on_error,
+                    push_request=push_request,
+                    _block_time=_block_time,
+                )
             if self._current_command_cache_key is not None:
                 cloned_response = _clone_cache_value(response)
         except BaseException:

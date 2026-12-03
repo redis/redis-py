@@ -44,7 +44,11 @@ from redis.commands import (
 )
 from redis.commands.core import Script
 from redis.commands.helpers import parse_pubsub_subscriptions, pubsub_subscription_args
-from redis.commands.metadata import MetadataResolver, _block_read_timeout
+from redis.commands.metadata import (
+    _BLOCK_TIME_ARGUMENTS,
+    MetadataResolver,
+    _block_time_seconds,
+)
 from redis.connection import (
     AbstractConnection,
     Connection,
@@ -909,7 +913,9 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         return self.parse_response(
             conn,
             command_name,
-            _read_timeout=_block_read_timeout(args, conn),
+            _block_time=(
+                _block_time_seconds(args) if args[0] in _BLOCK_TIME_ARGUMENTS else None
+            ),
             **options,
         )
 
@@ -1020,9 +1026,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 if not self.connection:
                     pool.release(conn)
 
-    def parse_response(
-        self, connection, command_name, *, _read_timeout=SENTINEL, **options
-    ):
+    def parse_response(self, connection, command_name, *, _block_time=None, **options):
         """Parses a response from the Redis server"""
         try:
             if NEVER_DECODE in options:
@@ -1030,13 +1034,12 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 options.pop(NEVER_DECODE)
                 if command_name == "INFO":
                     response = decode_info(response, self.get_encoder())
-            elif _read_timeout is SENTINEL:
+            elif _block_time is None:
                 response = connection.read_response()
             else:
-                # The read deadline of a blocking command, from
-                # ``_block_read_timeout``. A read that times out disconnects,
-                # so a late reply never reaches the next command.
-                response = connection.read_response(timeout=_read_timeout)
+                # A blocking command: the connection reads its reply with the
+                # block time plus socket_timeout.
+                response = connection.read_response(_block_time=_block_time)
         except ResponseError:
             if EMPTY_RESPONSE in options:
                 return options[EMPTY_RESPONSE]

@@ -65,7 +65,6 @@ from redis.asyncio.connection import (
     Connection,
     ConnectionPoolInterface,
     SSLConnection,
-    _read_blocking_response,
     parse_url,
 )
 from redis.asyncio.lock import Lock
@@ -118,6 +117,7 @@ from redis.cluster import (
 from redis.commands import AsyncRedisClusterCommands
 from redis.commands.helpers import list_or_args, parse_pubsub_subscriptions
 from redis.commands.metadata import (
+    _BLOCK_TIME_ARGUMENTS,
     _DEFAULT_KEYED_METADATA,
     _DEFAULT_KEYLESS_METADATA,
     _METADATA_BY_REQUEST_POLICY,
@@ -127,7 +127,7 @@ from redis.commands.metadata import (
     CommandPolicies,
     RequestPolicy,
     ResponsePolicy,
-    _block_read_timeout,
+    _block_time_seconds,
 )
 from redis.commands.policies import AsyncPolicyResolver, AsyncStaticPolicyResolver
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
@@ -2810,7 +2810,7 @@ class ClusterNode:
         connection: Connection,
         command: str,
         *,
-        _read_timeout: float | None | object = SENTINEL,
+        _block_time: float | None = None,
         **kwargs: Any,
     ) -> Any:
         try:
@@ -2819,12 +2819,12 @@ class ClusterNode:
                 kwargs.pop(NEVER_DECODE)
                 if command == "INFO":
                     response = decode_info(response, self.get_encoder())
-            elif _read_timeout is SENTINEL:
+            elif _block_time is None:
                 response = await connection.read_response()
             else:
-                # The read deadline of a blocking command, from
-                # ``_block_read_timeout``.
-                response = await _read_blocking_response(connection, _read_timeout)
+                # A blocking command: the connection reads its reply with the
+                # block time plus socket_timeout.
+                response = await connection.read_response(_block_time=_block_time)
         except ResponseError:
             if EMPTY_RESPONSE in kwargs:
                 return kwargs[EMPTY_RESPONSE]
@@ -2891,7 +2891,11 @@ class ClusterNode:
             return await self.parse_response(
                 connection,
                 args[0],
-                _read_timeout=_block_read_timeout(args, connection),
+                _block_time=(
+                    _block_time_seconds(args)
+                    if args[0] in _BLOCK_TIME_ARGUMENTS
+                    else None
+                ),
                 **kwargs,
             )
         except ResponseError as e:

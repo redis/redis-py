@@ -40,8 +40,6 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from types import MappingProxyType
 
-from redis.utils import SENTINEL
-
 __all__ = [
     "AsyncBaseMetadataResolver",
     "AsyncDynamicMetadataResolver",
@@ -228,22 +226,34 @@ subcommands under their space-joined name (``"memory usage"``), which is the for
 # The table is static and keyed by command name rather than hung off the ``is_blocking``
 # records above: those come from ``COMMAND INFO``, which is not always fetched, and no
 # server reply says where a command carries its block time.
+_BLOCK_TIME_SPECS: dict[str, tuple[int | None, float]] = {
+    "BLPOP": (-1, 1.0),
+    "BRPOP": (-1, 1.0),
+    "BRPOPLPUSH": (-1, 1.0),
+    "BLMOVE": (-1, 1.0),
+    # BLMOVEM source destination LEFT|RIGHT LEFT|RIGHT timeout [COUNT|EXACTLY ...]
+    "BLMOVEM": (4, 1.0),
+    "BZPOPMIN": (-1, 1.0),
+    "BZPOPMAX": (-1, 1.0),
+    "BLMPOP": (0, 1.0),
+    "BZMPOP": (0, 1.0),
+    "XREAD": (None, 0.001),
+    "XREADGROUP": (None, 0.001),
+    "WAIT": (-1, 0.001),
+    "WAITAOF": (-1, 0.001),
+}
+
+# The same table keyed by both spellings a command name is sent with, upper and lower
+# case. Every command is checked against it before its reply is read, so a command that
+# does not block costs one dict lookup on the name as sent, with no normalisation. A
+# name in mixed case, or sent as bytes, is not found and keeps ``socket_timeout``. The
+# table holds no bytes keys: an ASCII str and its bytes hash alike, so the two would be
+# compared, which ``python -b`` reports as a BytesWarning.
 _BLOCK_TIME_ARGUMENTS: Mapping[str, tuple[int | None, float]] = MappingProxyType(
     {
-        "BLPOP": (-1, 1.0),
-        "BRPOP": (-1, 1.0),
-        "BRPOPLPUSH": (-1, 1.0),
-        "BLMOVE": (-1, 1.0),
-        # BLMOVEM source destination LEFT|RIGHT LEFT|RIGHT timeout [COUNT|EXACTLY ...]
-        "BLMOVEM": (4, 1.0),
-        "BZPOPMIN": (-1, 1.0),
-        "BZPOPMAX": (-1, 1.0),
-        "BLMPOP": (0, 1.0),
-        "BZMPOP": (0, 1.0),
-        "XREAD": (None, 0.001),
-        "XREADGROUP": (None, 0.001),
-        "WAIT": (-1, 0.001),
-        "WAITAOF": (-1, 0.001),
+        spelling: spec
+        for name, spec in _BLOCK_TIME_SPECS.items()
+        for spelling in (name, name.lower())
     }
 )
 
@@ -259,6 +269,9 @@ def _upper_token(arg: object) -> str | None:
 def _block_time_seconds(args: tuple) -> float | None:
     """Return the block time a command carries, in seconds.
 
+    Callers on the command path check ``args[0] in _BLOCK_TIME_ARGUMENTS`` first, so
+    a command that does not block never reaches this function.
+
     Args:
         args: The command as ``execute_command`` receives it, name first.
 
@@ -267,7 +280,7 @@ def _block_time_seconds(args: tuple) -> float | None:
         block (XREAD without ``BLOCK``), or carries no valid block time. An invalid block
         time is left for the server to reject.
     """
-    spec = _BLOCK_TIME_ARGUMENTS.get(_upper_token(args[0]))
+    spec = _BLOCK_TIME_ARGUMENTS.get(args[0])
     if spec is None:
         return None
     position, scale = spec
@@ -293,40 +306,13 @@ def _block_time_seconds(args: tuple) -> float | None:
         value = args[index]
     try:
         block_time = float(value) * scale
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # The command has already been sent, so raising here would leave the
+        # server's reply unread on the connection.
         return None
     if block_time < 0 or not math.isfinite(block_time):
         return None
     return block_time
-
-
-def _block_read_timeout(args: tuple, connection: object) -> float | None | object:
-    """Return the read timeout for the reply to a command.
-
-    A blocking command is read with its block time plus ``socket_timeout``, so the
-    network allowance still applies once the server stops blocking. The connection's
-    current ``socket_timeout`` is used, so a timeout relaxed for maintenance is
-    included. It is read only for a blocking command.
-
-    Args:
-        args: The command as ``execute_command`` receives it, name first.
-        connection: The connection the command was sent on.
-
-    Returns:
-        ``SENTINEL`` when the read keeps ``socket_timeout``: the command does not block,
-        or ``socket_timeout`` is None and the read already has no deadline. None when
-        the block time is 0, so the server blocks until data arrives and the read must
-        too. Otherwise, the read timeout in seconds.
-    """
-    block_time = _block_time_seconds(args)
-    if block_time is None:
-        return SENTINEL
-    socket_timeout = connection.socket_timeout
-    if socket_timeout is None:
-        return SENTINEL
-    if block_time == 0:
-        return None
-    return block_time + socket_timeout
 
 
 def _lowercase_keyed(

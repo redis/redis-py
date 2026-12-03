@@ -49,7 +49,6 @@ from redis.asyncio.connection import (
     ConnectionPool,
     SSLConnection,
     UnixDomainSocketConnection,
-    _read_blocking_response,
 )
 from redis.asyncio.lock import Lock
 from redis.asyncio.observability.recorder import (
@@ -72,7 +71,7 @@ from redis.commands import (
     list_or_args,
 )
 from redis.commands.helpers import parse_pubsub_subscriptions, pubsub_subscription_args
-from redis.commands.metadata import _block_read_timeout
+from redis.commands.metadata import _BLOCK_TIME_ARGUMENTS, _block_time_seconds
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
 from redis.driver_info import DriverInfo, resolve_driver_info
 from redis.event import (
@@ -923,7 +922,9 @@ class Redis(
         return await self.parse_response(
             conn,
             command_name,
-            _read_timeout=_block_read_timeout(args, conn),
+            _block_time=(
+                _block_time_seconds(args) if args[0] in _BLOCK_TIME_ARGUMENTS else None
+            ),
             **options,
         )
 
@@ -1045,7 +1046,7 @@ class Redis(
         connection: Connection,
         command_name: Union[str, bytes],
         *,
-        _read_timeout: float | None | object = SENTINEL,
+        _block_time: float | None = None,
         **options,
     ):
         """Parses a response from the Redis server"""
@@ -1055,12 +1056,12 @@ class Redis(
                 options.pop(NEVER_DECODE)
                 if command_name == "INFO":
                     response = decode_info(response, self.get_encoder())
-            elif _read_timeout is SENTINEL:
+            elif _block_time is None:
                 response = await connection.read_response()
             else:
-                # The read deadline of a blocking command, from
-                # ``_block_read_timeout``.
-                response = await _read_blocking_response(connection, _read_timeout)
+                # A blocking command: the connection reads its reply with the
+                # block time plus socket_timeout.
+                response = await connection.read_response(_block_time=_block_time)
         except ResponseError:
             if EMPTY_RESPONSE in options:
                 return options[EMPTY_RESPONSE]
