@@ -19,7 +19,7 @@ from typing import (
 )
 
 from redis.crc import key_slot
-from redis.exceptions import RedisClusterException, RedisError
+from redis.exceptions import DataError, RedisClusterException, RedisError
 from redis.typing import (
     AnyKeyT,
     AsyncClientProtocol,
@@ -27,6 +27,7 @@ from redis.typing import (
     ClusterLinksResponse,
     ClusterNodeDetail,
     ClusterShardsResponse,
+    ClusterSlotStatsResponse,
     EncodableT,
     KeysT,
     KeyT,
@@ -1070,6 +1071,98 @@ class ClusterManagementCommands(ManagementCommands):
         For more information see https://redis.io/commands/cluster-links
         """
         return self.execute_command("CLUSTER LINKS", target_nodes=target_node)
+
+    @overload
+    def cluster_slot_stats(
+        self: SyncClientProtocol,
+        start_slot: int | None = None,
+        end_slot: int | None = None,
+        orderby: str | None = None,
+        limit: int | None = None,
+        asc: bool = False,
+        target_nodes: "TargetNodesT" | None = None,
+    ) -> ClusterSlotStatsResponse: ...
+
+    @overload
+    def cluster_slot_stats(
+        self: AsyncClientProtocol,
+        start_slot: int | None = None,
+        end_slot: int | None = None,
+        orderby: str | None = None,
+        limit: int | None = None,
+        asc: bool = False,
+        target_nodes: "TargetNodesT" | None = None,
+    ) -> Awaitable[ClusterSlotStatsResponse]: ...
+
+    def cluster_slot_stats(
+        self,
+        start_slot: int | None = None,
+        end_slot: int | None = None,
+        orderby: str | None = None,
+        limit: int | None = None,
+        asc: bool = False,
+        target_nodes: "TargetNodesT" | None = None,
+    ) -> ClusterSlotStatsResponse | Awaitable[ClusterSlotStatsResponse]:
+        """
+        Returns usage statistics of the hash slots: the number of keys in each slot,
+        and the memory, CPU time and network bytes spent on it when the server's
+        ``cluster-slot-stats-enabled`` setting tracks them.
+
+        Either a slot range (``start_slot`` and ``end_slot``) or ``orderby`` must be
+        given, but not both.
+
+        Args:
+            start_slot: The first slot of the range to report.
+            end_slot: The last slot of the range to report, inclusive.
+            orderby: The statistic to order the slots by, such as ``key-count``.
+            limit: The number of slots to return with ``orderby``. Every slot is
+                returned when it is not set.
+            asc: Order the slots by ``orderby`` in ascending rather than the
+                default descending order.
+            target_nodes: The nodes to ask. Every primary is asked by default, as each
+                reports only the slots it serves, and their replies are merged into
+                the one a single node serving every slot would return: a slot range in
+                slot order, an ``orderby`` query ordered by the statistic and cut to
+                ``limit``.
+
+        Returns a list of ``[slot, statistics]`` pairs, where ``statistics`` maps each
+        statistic name to its value.
+
+        For more information see https://redis.io/commands/cluster-slot-stats
+        """
+        if orderby is None:
+            if start_slot is None or end_slot is None:
+                raise DataError(
+                    "CLUSTER SLOT-STATS requires start_slot and end_slot, or orderby"
+                )
+            if limit is not None or asc:
+                raise DataError("CLUSTER SLOT-STATS limit and asc require orderby")
+            return self.execute_command(
+                "CLUSTER SLOT-STATS",
+                "SLOTSRANGE",
+                start_slot,
+                end_slot,
+                target_nodes=target_nodes,
+            )
+
+        if start_slot is not None or end_slot is not None:
+            raise DataError(
+                "CLUSTER SLOT-STATS takes a slot range or orderby, not both"
+            )
+        pieces: list[EncodableT] = ["ORDERBY", orderby]
+        if limit is not None:
+            pieces.extend(["LIMIT", limit])
+        if asc:
+            pieces.append("ASC")
+        # orderby, limit and asc are also handed to the merge of the replies
+        return self.execute_command(
+            "CLUSTER SLOT-STATS",
+            *pieces,
+            target_nodes=target_nodes,
+            orderby=orderby,
+            limit=limit,
+            asc=asc,
+        )
 
     def cluster_flushslots(self, target_nodes: "TargetNodesT" | None = None) -> None:
         raise NotImplementedError(
