@@ -13,26 +13,24 @@ class Encoder:
 
     def encode(self, value):
         "Return a bytestring or bytes-like representation of the value"
+        if isinstance(value, str):
+            return value.encode(self.encoding, self.encoding_errors)
         if isinstance(value, (bytes, bytearray, memoryview)):
             return value
-        elif isinstance(value, bool):
+        if isinstance(value, bool):
             # special case bool since it is a subclass of int
             raise DataError(
                 "Invalid input of type: 'bool'. Convert to a "
                 "bytes, string, int or float first."
             )
-        elif isinstance(value, (int, float)):
-            value = repr(value).encode()
-        elif not isinstance(value, str):
-            # a value we don't know how to deal with. throw an error
-            typename = type(value).__name__
-            raise DataError(
-                f"Invalid input of type: '{typename}'. "
-                f"Convert to a bytes, string, int or float first."
-            )
-        if isinstance(value, str):
-            value = value.encode(self.encoding, self.encoding_errors)
-        return value
+        if isinstance(value, (int, float)):
+            return repr(value).encode()
+        # a value we don't know how to deal with. throw an error
+        typename = type(value).__name__
+        raise DataError(
+            f"Invalid input of type: '{typename}'. "
+            f"Convert to a bytes, string, int or float first."
+        )
 
     def decode(self, value, force=False):
         "Return a unicode string from the bytes-like representation"
