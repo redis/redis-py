@@ -98,6 +98,10 @@ RECONNECT_QUIET_SECONDS = 10
 WORKERS = 10
 # The odd workers of the blocking workload, which block on BLPOP.
 BLOCKING_CONSUMERS = WORKERS // 2
+# Seconds after an operation during which a timeout fails the scenarios with
+# maintenance notifications on, even when the client's retry then ran the command;
+# see validate_errors_with_notifications.
+MAINTENANCE_TIMEOUT_MARGIN = 5
 # Starting thresholds, to be tightened from the numbers every run logs.
 MAX_TRANSITION_ERROR_RATIO = 0.005
 # A node that keeps its shards needs no new connection; this covers a worker that
@@ -430,17 +434,38 @@ def _describe_error(error: CommandError, timeline: Timeline) -> str:
     return description
 
 
+def maintenance_windows(timeline: Timeline) -> list[tuple[float, float]]:
+    """(start, end) of each operation: from the fault injector call until
+    MAINTENANCE_TIMEOUT_MARGIN seconds after the operation ended."""
+    return [
+        (op.started, op.end + MAINTENANCE_TIMEOUT_MARGIN) for op in timeline.operations
+    ]
+
+
 def validate_errors_with_notifications(
     stats: WorkloadStats,
+    monitor: ClientMonitor,
     timeline: Timeline,
     expected: Callable[[CommandError], bool] | None = None,
 ):
     """Check the app's errors with maintenance notifications on.
 
     No command may fail, apart from the timeouts is_best_effort_timeout allows.
+    During the maintenance windows (see maintenance_windows), a timeout fails the
+    check even when the client's retry then ran the command:
+    - no attempt of a command may time out, apart from the timeouts
+      is_best_effort_timeout allows.
+    - no connect may time out, apart from the connects of a topology refresh,
+      after which the client tries another node.
+    Outside these windows, the retry may hide a timeout.
     expected marks the errors a scenario causes on purpose.
     They are left out here, and the scenario validates them itself.
     """
+    windows = maintenance_windows(timeline)
+
+    def in_maintenance(at: float) -> bool:
+        return any(start <= at <= end for start, end in windows)
+
     best_effort: list[CommandError] = []
     rejected: list[CommandError] = []
     for error in stats.errors:
@@ -450,14 +475,45 @@ def validate_errors_with_notifications(
             best_effort.append(error)
         else:
             rejected.append(error)
+    recovered = [
+        error
+        for error in stats.recovered
+        if (expected is None or not expected(error))
+        and any(in_maintenance(attempt.at) for attempt in error.timeouts)
+    ]
+    recovered_rejected = [
+        error for error in recovered if not is_best_effort_timeout(error, timeline)
+    ]
+    connect_timeouts = [
+        event
+        for event in monitor.events("dial_failure")
+        if event.error == "TimeoutError"
+        and not event.in_refresh
+        and in_maintenance(event.at)
+    ]
     logging.info(
         f"{len(best_effort)} timeouts of commands in flight when the client relaxed "
-        f"their connection"
+        f"their connection; {len(stats.recovered)} commands the retry ran again "
+        f"after a timeout, {len(recovered)} of them during the maintenance windows"
     )
     assert not rejected, (
         f"{len(rejected)} error(s) besides the timeouts of commands in flight when "
         f"the client relaxed their connection: "
         + "; ".join(_describe_error(e, timeline) for e in rejected[:5])
+    )
+    assert not recovered_rejected, (
+        f"{len(recovered_rejected)} command(s) timed out during the maintenance "
+        f"windows, besides the commands in flight when the client relaxed their "
+        f"connection, and succeeded only on the retry: "
+        + "; ".join(_describe_error(e, timeline) for e in recovered_rejected[:5])
+    )
+    assert not connect_timeouts, (
+        f"{len(connect_timeouts)} connect(s) timed out during the maintenance "
+        f"windows: "
+        + "; ".join(
+            f"{event.address} at {event.at - timeline.started:.1f}s"
+            for event in connect_timeouts[:5]
+        )
     )
 
 

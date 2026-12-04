@@ -97,6 +97,10 @@ class WorkloadStats:
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     errors: list[CommandError] = field(default_factory=list)
+    # The commands that succeeded after an attempt of theirs timed out, recorded
+    # only by the hooks of instrument_notifications(). The client's retry ran
+    # them again. Each is a TimeoutError at the time of its last timeout.
+    recovered: list[CommandError] = field(default_factory=list)
     ok_per_second: dict[int, int] = field(default_factory=lambda: defaultdict(int))
     started_at: float = field(default_factory=_now)
     # counter key -> acknowledged increments, and increments that raised (and so
@@ -135,6 +139,29 @@ class WorkloadStats:
         with self.lock:
             self.errors.append(entry)
         logging.warning(f"{command} failed: {entry.error_type}: {entry.message}")
+
+    def recovered_after_timeouts(self, command: str, timeouts: list[TimedOutAttempt]):
+        """Record a command that succeeded after the attempts in timeouts timed out.
+
+        Timeouts of a topology refresh the command ran are left out: the client
+        tries another node then, without a retry. A command with no other timeout is
+        not recorded.
+        """
+        timeouts = [attempt for attempt in timeouts if not attempt.in_refresh]
+        if not timeouts:
+            return
+        entry = CommandError(
+            timeouts[-1].at,
+            "TimeoutError",
+            f"{len(timeouts)} attempt(s) timed out before the retry succeeded",
+            command,
+            True,
+            True,
+            tuple(timeouts),
+        )
+        with self.lock:
+            self.recovered.append(entry)
+        logging.warning(f"{command} recovered: {entry.message}")
 
     def commands_between(self, start: float, end: float) -> int:
         first = int(start - self.started_at)
@@ -550,6 +577,8 @@ class ScenarioApp:
         with tracking_attempts() as attempts:
             try:
                 result = call(self.client)
+                if attempts.timed_out:
+                    self.stats.recovered_after_timeouts(command, attempts.timed_out)
                 self.stats.ok()
                 return result
             except Exception as e:

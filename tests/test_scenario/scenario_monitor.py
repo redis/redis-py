@@ -431,6 +431,8 @@ class TimedOutAttempt:
     sent is when the attempt was sent on the connection, or None if it was not
     sent there.
     at is when it timed out.
+    in_refresh is whether a topology refresh the command ran timed out, and not
+    the command itself.
     The attempt holds the connection.
     So the id that relaxations records the connection by stays unique while the
     attempt is kept.
@@ -439,6 +441,7 @@ class TimedOutAttempt:
     connection: object
     sent: float | None
     at: float
+    in_refresh: bool = False
 
 
 @dataclass
@@ -502,7 +505,9 @@ def record_timed_out(connection):
     attempts = command_attempts.get()
     if attempts is not None:
         attempts.timed_out.append(
-            TimedOutAttempt(connection, attempts.sent.get(id(connection)), at)
+            TimedOutAttempt(
+                connection, attempts.sent.get(id(connection)), at, in_refresh.get()
+            )
         )
 
 
