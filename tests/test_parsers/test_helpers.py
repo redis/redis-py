@@ -10,6 +10,8 @@ from redis._parsers.helpers import (
     parse_acl_log_resp3_to_resp2_legacy,
     parse_client_info,
     parse_client_list,
+    parse_cluster_slot_stats,
+    parse_cluster_slot_stats_unified,
     parse_command,
     parse_function_stats_resp3_to_resp2_legacy,
     parse_function_stats_unified,
@@ -352,6 +354,34 @@ def test_parse_memory_stats_unified_converts_doubles_to_floats():
     assert parse_memory_stats_unified([b"allocator", b"jemalloc"]) == {
         "allocator": b"jemalloc"
     }
+
+
+@pytest.mark.fixed_client
+def test_parse_cluster_slot_stats_matches_the_resp3_reply():
+    resp2 = [
+        [0, [b"key-count", 0, b"cpu-usec", 12]],
+        [1, [b"key-count", 3, b"cpu-usec", 0]],
+    ]
+    resp3 = [
+        [0, {b"key-count": 0, b"cpu-usec": 12}],
+        [1, {b"key-count": 3, b"cpu-usec": 0}],
+    ]
+
+    assert parse_cluster_slot_stats(resp2) == resp3
+    # decode_responses=True gives str statistic names, which are kept
+    assert parse_cluster_slot_stats([[0, ["key-count", 0]]]) == [[0, {"key-count": 0}]]
+    assert parse_cluster_slot_stats([]) == []
+
+
+@pytest.mark.fixed_client
+def test_parse_cluster_slot_stats_unified_is_protocol_independent():
+    resp2 = [[5, [b"key-count", 2, b"network-bytes-in", 64]]]
+    resp3 = [[5, {b"key-count": 2, b"network-bytes-in": 64}]]
+    expected = [[5, {"key-count": 2, "network-bytes-in": 64}]]
+
+    assert parse_cluster_slot_stats_unified(resp2) == expected
+    assert parse_cluster_slot_stats_unified(resp3) == expected
+    assert parse_cluster_slot_stats_unified([]) == []
 
 
 # pairs_to_dict / pairs_to_dict_typed turn a flat [k1, v1, k2, v2] reply into a

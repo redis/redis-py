@@ -105,6 +105,9 @@ ClusterLink = dict[str, Any] | list[Any]
 ClusterLinksResponse = list[ClusterLink]
 ClusterShard = dict[str, Any]
 ClusterShardsResponse = list[ClusterShard]
+# CLUSTER SLOT-STATS: ``[slot, {statistic: value, ...}]`` per slot.
+ClusterSlotStats = list[int | dict[bytes | str, int]]
+ClusterSlotStatsResponse = list[ClusterSlotStats]
 SentinelMasterAddress = tuple[bytes | str, int] | None
 SentinelMastersResponse = dict[str, dict[str, Any]] | list[dict[str, Any]]
 TimeSeriesSample = tuple[int, float] | list[int | float]

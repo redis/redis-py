@@ -106,7 +106,12 @@ from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis.himport import HIMPORT_SET
 from redis.maint_notifications import MaintNotificationsConfig
 from redis.utils import HIREDIS_AVAILABLE, str_if_bytes
-from tests.test_cluster import _SPIN_LIBRARY, _busy_node, _keys_on_every_shard
+from tests.test_cluster import (
+    _SPIN_LIBRARY,
+    _busy_node,
+    _keys_on_every_shard,
+    _slot_key_counts,
+)
 from tests.test_command_metadata import (
     CACHEABLE_KEYED,
     slot_routed_args,
@@ -5924,6 +5929,85 @@ class TestClusterRedisCommands:
             assert links_to == links_for
             for i in range(0, len(res) - 1, 2):
                 assert res[i][b"node"] == res[i + 1][b"node"]
+
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.2.0")
+    async def test_cluster_slot_stats_slotsrange(self, r: RedisCluster) -> None:
+        key = "{slot-stats}key"
+        slot = r.keyslot(key)
+        await r.set(key, "value")
+
+        # Each primary reports the slots it serves; the replies are put back in
+        # slot order
+        stats = await r.cluster_slot_stats(
+            start_slot=0, end_slot=REDIS_CLUSTER_HASH_SLOTS - 1
+        )
+
+        counts = _slot_key_counts(r, stats)
+        assert [entry[0] for entry in counts] == list(range(REDIS_CLUSTER_HASH_SLOTS))
+        assert counts[slot] == (slot, 1)
+        assert await r.cluster_slot_stats(start_slot=slot, end_slot=slot) == [
+            stats[slot]
+        ]
+
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.2.0")
+    async def test_cluster_slot_stats_orderby(self, r: RedisCluster) -> None:
+        # A slot on every shard, holding 1, 2, 3, ... keys
+        expected = []
+        for count, key in enumerate(_keys_on_every_shard(r, "slot-stats"), start=1):
+            await r.mset({f"{key}{index}": index for index in range(count)})
+            expected.insert(0, (r.keyslot(key), count))
+        used = {slot for slot, _ in expected}
+        empty = [slot for slot in range(REDIS_CLUSTER_HASH_SLOTS) if slot not in used]
+
+        # Each shard answers with its own best slots; they are merged and cut to the
+        # limit, as one node serving every slot would answer
+        top = await r.cluster_slot_stats(orderby="key-count", limit=len(expected) - 1)
+        assert _slot_key_counts(r, top) == expected[:-1]
+        bottom = await r.cluster_slot_stats(orderby="key-count", limit=2, asc=True)
+        assert _slot_key_counts(r, bottom) == [(empty[0], 0), (empty[1], 0)]
+        every_slot = await r.cluster_slot_stats(orderby="key-count")
+        assert len(every_slot) == REDIS_CLUSTER_HASH_SLOTS
+        assert _slot_key_counts(r, every_slot[: len(expected)]) == expected
+
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.2.0")
+    async def test_cluster_slot_stats_target_nodes(self, r: RedisCluster) -> None:
+        key = "{slot-stats}key"
+        await r.set(key, "value")
+        node = r.get_node_from_key(key)
+
+        stats = await r.cluster_slot_stats(
+            orderby="key-count", limit=1, target_nodes=node
+        )
+        assert _slot_key_counts(r, stats) == [(r.keyslot(key), 1)]
+        served = await r.cluster_slot_stats(orderby="key-count", target_nodes=node)
+        assert {entry[0] for entry in served} == {
+            slot
+            for slot in range(REDIS_CLUSTER_HASH_SLOTS)
+            if r.nodes_manager.get_node_from_slot(slot).name == node.name
+        }
+
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.2.0")
+    async def test_cluster_slot_stats_server_errors(self, r: RedisCluster) -> None:
+        with pytest.raises(ResponseError):
+            await r.cluster_slot_stats(start_slot=5, end_slot=1)
+        with pytest.raises(ResponseError):
+            await r.cluster_slot_stats(orderby="no-such-statistic")
+
+    async def test_cluster_slot_stats_invalid_arguments(self, r: RedisCluster) -> None:
+        with pytest.raises(DataError):
+            await r.cluster_slot_stats()
+        with pytest.raises(DataError):
+            await r.cluster_slot_stats(start_slot=0)
+        with pytest.raises(DataError):
+            await r.cluster_slot_stats(start_slot=0, end_slot=1, orderby="key-count")
+        with pytest.raises(DataError):
+            await r.cluster_slot_stats(start_slot=0, end_slot=1, limit=1)
+        with pytest.raises(DataError):
+            await r.cluster_slot_stats(start_slot=0, end_slot=1, asc=True)
 
     @skip_if_redis_enterprise()
     async def test_bgsave(self, r: RedisCluster) -> None:

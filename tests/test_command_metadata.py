@@ -614,6 +614,22 @@ class TestWithheldRoutingPolicies:
             assert metadata.has_nondeterministic_output is True, name
             assert static_resolver.is_cacheable(name) is False, name
 
+    def test_cluster_slot_stats_asks_every_shard(self):
+        """Tipped all_shards with no response policy: the cluster client merges the
+        replies with the command's result callback."""
+        static_resolver = StaticMetadataResolver()
+        metadata = static_resolver.resolve("cluster slot-stats")
+
+        assert metadata is not None
+        assert policy_pair(metadata) == (
+            RequestPolicy.ALL_SHARDS,
+            ResponsePolicy.DEFAULT_KEYLESS,
+        )
+        assert metadata.has_key_argument is False
+        assert metadata.is_readonly is False
+        assert metadata.has_nondeterministic_output is True
+        assert static_resolver.is_cacheable("cluster slot-stats") is False
+
     def test_the_movablekeys_reads_keep_their_cacheability(self):
         static_resolver = StaticMetadataResolver()
 
