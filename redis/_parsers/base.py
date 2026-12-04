@@ -67,8 +67,8 @@ from .socket import SERVER_CLOSED_CONNECTION_ERROR, SocketBuffer
 UNRECOVERABLE_PARSE_ERRORS = (InvalidResponse, UnicodeDecodeError, RecursionError)
 
 # Reading a reply that is already buffered never suspends, so the async parsers
-# yield to the event loop every this many values of a reply (#4722). Replies
-# with fewer values never yield.
+# yield to the event loop once every this many values they parse, counted across
+# replies (#4722).
 _REPLY_YIELD_MIN_VALUES = 1000
 
 
@@ -581,7 +581,7 @@ class _AsyncRESPBase(AsyncBaseParser):
         "_buffer",
         "_pos",
         "_chunks",
-        "_values",
+        "_values_until_yield",
         "may_yield",
     )
 
@@ -591,8 +591,9 @@ class _AsyncRESPBase(AsyncBaseParser):
         self._buffer = b""
         self._chunks = []
         self._pos = 0
-        self._values = 0
-        # Set by Connection for each read: off for a read with a user timeout
+        # Restarts only when the parser yields, so it counts across replies
+        self._values_until_yield = _REPLY_YIELD_MIN_VALUES
+        # Turned off by Connection.read_response() for a read with a user timeout
         self.may_yield = True
 
     def _clear(self):
@@ -642,19 +643,17 @@ class _AsyncRESPBase(AsyncBaseParser):
         return bool(self._stream._buffer)
 
     async def _yield_to_event_loop(self) -> None:
-        """Let other tasks run in the middle of a large reply, if allowed.
+        """Let other tasks run and restart the countdown to the next yield.
 
-        A read with a user timeout does not yield: when the timeout expires it
-        returns None, and the next read parses the reply again from its start,
-        so every read would stop at the same yield.
-
-        The connection can be closed while this task waits. The rest of the
-        reply would then come from a closed connection, so stop reading it.
+        A disconnect meanwhile leaves the buffered bytes in place, so the read
+        goes on as it would without the yield: it returns a reply that is already
+        buffered, or fails at EOF. A reconnect replaces the stream and clears the
+        buffers, so the rest of the reply is gone and the read stops.
         """
-        if not self.may_yield:
-            return
+        self._values_until_yield = _REPLY_YIELD_MIN_VALUES
+        stream = self._stream
         await asyncio.sleep(0)
-        if not self._connected:
+        if self._stream is not stream:
             raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
 
     async def _read(self, length: int) -> bytes:

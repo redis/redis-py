@@ -3,7 +3,7 @@ from typing import Any, Union
 from ..exceptions import ConnectionError, InvalidResponse, ResponseError
 from ..typing import EncodableT
 from ..utils import SENTINEL
-from .base import _REPLY_YIELD_MIN_VALUES, _AsyncRESPBase, _parse_int, _RESPBase
+from .base import _AsyncRESPBase, _parse_int, _RESPBase
 from .socket import SERVER_CLOSED_CONNECTION_ERROR
 
 
@@ -86,7 +86,6 @@ class _AsyncRESP2Parser(_AsyncRESPBase):
             self._buffer += b"".join(self._chunks)
             self._chunks.clear()
         self._pos = 0
-        self._values = 0
         response = await self._read_response(disable_decoding=disable_decoding)
         # Successfully parsing a response allows us to clear our parsing buffer
         self._clear()
@@ -95,8 +94,8 @@ class _AsyncRESP2Parser(_AsyncRESPBase):
     async def _read_response(
         self, disable_decoding: bool = False
     ) -> Union[EncodableT, ResponseError, None]:
-        self._values += 1
-        if not self._values % _REPLY_YIELD_MIN_VALUES:
+        self._values_until_yield -= 1
+        if self._values_until_yield <= 0 and self.may_yield:
             await self._yield_to_event_loop()
         raw = await self._readline()
         response: Any

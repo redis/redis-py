@@ -1657,12 +1657,18 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
                 else:
                     # The read returns None when this timeout expires and the
                     # next one parses the reply again, so it must not yield.
-                    async with timeout_context:
-                        response = await self._read_response_from_parser(
-                            disable_decoding=disable_decoding,
-                            push_request=push_request,
-                            may_yield=False,
-                        )
+                    parser = self._parser
+                    if isinstance(parser, _AsyncRESPBase):
+                        parser.may_yield = False
+                    try:
+                        async with timeout_context:
+                            response = await self._read_response_from_parser(
+                                disable_decoding=disable_decoding,
+                                push_request=push_request,
+                            )
+                    finally:
+                        if isinstance(parser, _AsyncRESPBase):
+                            parser.may_yield = True
             else:
                 response = await self._read_response_from_parser(
                     disable_decoding=disable_decoding,
@@ -1724,13 +1730,8 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         return response
 
     async def _read_response_from_parser(
-        self,
-        disable_decoding: bool = False,
-        push_request: bool | None = False,
-        may_yield: bool = True,
+        self, disable_decoding: bool = False, push_request: bool | None = False
     ):
-        if isinstance(self._parser, _AsyncRESPBase):
-            self._parser.may_yield = may_yield
         if check_protocol_version(self.protocol, 3):
             return await self._parser.read_response(
                 disable_decoding=disable_decoding, push_request=push_request
