@@ -1057,6 +1057,7 @@ class TestOCSPCertificateBinding:
             ).check_certificate("http://ocsp.test/", cert, "http://ca.test/ca.der")
 
     def test_ssl_connection_passes_connect_timeout_to_ocsp(self, monkeypatch):
+        pytest.importorskip("cryptography")
         import redis.ocsp
 
         received = {}
