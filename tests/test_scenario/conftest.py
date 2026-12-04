@@ -557,6 +557,7 @@ def get_standalone_client_maint_notifications(
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
     socket_timeout: float | None = None,
     socket_connect_timeout: float | None = None,
@@ -565,6 +566,8 @@ def get_standalone_client_maint_notifications(
     """Create a Redis standalone client for the database.
 
     enable_maintenance_notifications turns maintenance notifications on or off.
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
     host_config replaces the host of the endpoint URL, for example with the
     database's DNS name.
     """
@@ -590,7 +593,7 @@ def get_standalone_client_maint_notifications(
         retry = Retry(NoBackoff(), 0)
     else:
         retry = Retry(
-            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=10
+            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=retries
         )
 
     tls_enabled = True if parsed.scheme == "rediss" else False
@@ -640,12 +643,17 @@ def get_cluster_client_maint_notifications(
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
     socket_timeout: float | None = None,
     socket_connect_timeout: float | None = None,
     dynamic_startup_nodes: bool = True,
 ):
-    """Create Redis cluster client with maintenance notifications enabled."""
+    """Create Redis cluster client with maintenance notifications enabled.
+
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
+    """
     # Get credentials from the configuration
     username = endpoints_config.get("username")
     password = endpoints_config.get("password")
@@ -668,7 +676,7 @@ def get_cluster_client_maint_notifications(
         retry = Retry(NoBackoff(), 0)
     else:
         retry = Retry(
-            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=10
+            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=retries
         )
 
     tls_enabled = True if parsed.scheme == "rediss" else False

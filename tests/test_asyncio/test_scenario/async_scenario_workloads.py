@@ -247,6 +247,8 @@ class AsyncScenarioApp:
         with tracking_attempts() as attempts:
             try:
                 result = await call(self.client)
+                if attempts.timed_out:
+                    self.stats.recovered_after_timeouts(command, attempts.timed_out)
                 self.stats.ok()
                 return result
             except Exception as e:
