@@ -4953,6 +4953,30 @@ class ClusterPubSub(PubSub):
         for subscriptions in by_slot.values():
             self._resubscribe(subscriptions, self.ssubscribe)
 
+    def on_connect(self, connection) -> None:
+        """Re-subscribe to any channels and patterns previously subscribed to.
+
+        Shard channels are deliberately NOT replayed here. The cluster-level
+        connection never carries shard subscriptions: SSUBSCRIBE is sent on
+        the per-node pubsubs, which replay their own shard channels on their
+        own reconnects (see _get_node_pubsub). Replaying them here would
+        re-send SSUBSCRIBE on per-node connections that did not reconnect.
+        It also takes _shard_state_lock while the re-auth path holds _lock,
+        the lock-order cycle fixed for reset() in #4667 and removed here at
+        its cause (see #4716).
+
+        pending_unsubscribe_shard_channels is left alone for the same reason:
+        the per-node pubsubs own the subscriptions and drain their own
+        pending sets on their reconnects; the cluster-level mirror is drained
+        when the unsubscribe confirmation arrives (get_sharded_message).
+        """
+        self.pending_unsubscribe_channels.clear()
+        self.pending_unsubscribe_patterns.clear()
+        if self.channels:
+            self._resubscribe(self.channels, self.subscribe)
+        if self.patterns:
+            self._resubscribe(self.patterns, self.psubscribe)
+
     def _get_node_pubsub(self, node):
         try:
             return self.node_pubsub_mapping[node.name]
