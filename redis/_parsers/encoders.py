@@ -13,10 +13,10 @@ class Encoder:
 
     def encode(self, value):
         "Return a bytestring or bytes-like representation of the value"
-        if isinstance(value, str):
-            return value.encode(self.encoding, self.encoding_errors)
         if isinstance(value, (bytes, bytearray, memoryview)):
             return value
+        if isinstance(value, str):
+            return value.encode(self.encoding, self.encoding_errors)
         if isinstance(value, bool):
             # special case bool since it is a subclass of int
             raise DataError(
