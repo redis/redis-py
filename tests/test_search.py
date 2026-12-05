@@ -648,6 +648,27 @@ class TestBaseSearchFunctionality(SearchTestsBase):
             assert sug.payload.startswith("pl")
 
     @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
+    def test_sugadd_is_queued_in_pipeline(self, client):
+        p = client.ft().pipeline()
+        p.hset("doc1", "title", "hello")
+        assert p.sugadd("ac", Suggestion("hello"), Suggestion("help")) is p
+        assert client.ft().suglen("ac") == 0
+        p.reset()
+        assert client.ft().suglen("ac") == 0
+
+        p.hset("doc1", "title", "hello")
+        p.sugadd("ac", Suggestion("hello"), Suggestion("help"))
+        assert p.execute() == [1, 1, 2]
+        assert client.ft().suglen("ac") == 2
+
+        p = client.pipeline()
+        assert p.ft().sugadd("ac", Suggestion("hi")) is p
+        assert client.ft().suglen("ac") == 2
+        assert p.execute() == [3]
+
+    @pytest.mark.redismod
     def test_no_index(self, client):
         client.ft().create_index(
             (

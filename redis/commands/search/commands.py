@@ -1813,10 +1813,16 @@ class SearchCommands:
         If kwargs["increment"] is true and the terms are already in the
         server's dictionary, we increment their scores.
 
+        On a pipeline, queues one ``FT.SUGADD`` per suggestion and returns the
+        pipeline; ``execute()`` gets one reply per suggestion.
+
         For more information see `FT.SUGADD <https://redis.io/commands/ft.sugadd/>`_.
         """  # noqa
-        # If Transaction is not False it will MULTI/EXEC which will error
-        pipe = self.pipeline(transaction=False)
+        # On a caller's pipeline, queue there; otherwise batch in a private one
+        if isinstance(self.client, _PIPELINE_TYPES):
+            pipe = self.client
+        else:
+            pipe = self.pipeline(transaction=False)
         for sug in suggestions:
             args = [SUGADD_COMMAND, key, sug.string, sug.score]
             if kwargs.get("increment"):
@@ -1827,6 +1833,8 @@ class SearchCommands:
 
             pipe.execute_command(*args)
 
+        if pipe is self.client:
+            return pipe
         return pipe.execute()[-1]
 
     def suglen(self, key: str) -> int:
@@ -2306,10 +2314,16 @@ class AsyncSearchCommands(SearchCommands):
         If kwargs["increment"] is true and the terms are already in the
         server's dictionary, we increment their scores.
 
+        On a pipeline, queues one ``FT.SUGADD`` per suggestion and returns the
+        pipeline; ``execute()`` gets one reply per suggestion.
+
         For more information see `FT.SUGADD <https://redis.io/commands/ft.sugadd>`_.
         """  # noqa
-        # If Transaction is not False it will MULTI/EXEC which will error
-        pipe = self.pipeline(transaction=False)
+        # On a caller's pipeline, queue there; otherwise batch in a private one
+        if isinstance(self.client, _PIPELINE_TYPES):
+            pipe = self.client
+        else:
+            pipe = self.pipeline(transaction=False)
         for sug in suggestions:
             args = [SUGADD_COMMAND, key, sug.string, sug.score]
             if kwargs.get("increment"):
@@ -2320,6 +2334,8 @@ class AsyncSearchCommands(SearchCommands):
 
             pipe.execute_command(*args)
 
+        if pipe is self.client:
+            return pipe
         return (await pipe.execute())[-1]
 
     async def sugget(
