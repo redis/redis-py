@@ -1955,6 +1955,49 @@ class TestPubSubConnectionKilled:
         with pytest.raises(ConnectionError):
             wait_for_message(p)
 
+    def test_health_check_reply_lost_with_connection(self, request):
+        r = _get_client(
+            redis.Redis, request, health_check_interval=60, socket_timeout=1
+        )
+        p = r.pubsub()
+        try:
+            p.subscribe("foo")
+            assert wait_for_message(p) == make_message("subscribe", "foo", 1)
+            p.connection.next_health_check = 0
+            p.check_health()
+            p.connection.disconnect()
+            assert wait_for_message(p) == make_message("subscribe", "foo", 1)
+            p.unsubscribe("foo")
+            assert wait_for_message(p) == make_message("unsubscribe", "foo", 0)
+
+            start = time.monotonic()
+            p.subscribe("bar")
+            assert time.monotonic() - start < 1
+            assert wait_for_message(p) == make_message("subscribe", "bar", 1)
+        finally:
+            p.close()
+
+    def test_health_check_reply_lost_when_subscribe_reconnects(self, request):
+        r = _get_client(
+            redis.Redis, request, health_check_interval=60, socket_timeout=1
+        )
+        p = r.pubsub()
+        try:
+            p.subscribe("foo")
+            assert wait_for_message(p) == make_message("subscribe", "foo", 1)
+            p.unsubscribe("foo")
+            p.connection.next_health_check = 0
+            assert wait_for_message(p) == make_message("unsubscribe", "foo", 0)
+            assert p.health_check_response_counter == 1
+            p.connection.disconnect()
+
+            start = time.monotonic()
+            p.subscribe("bar")
+            assert time.monotonic() - start < 1
+            assert wait_for_message(p) == make_message("subscribe", "bar", 1)
+        finally:
+            p.close()
+
 
 class TestPubSubTimeouts:
     def test_get_message_with_timeout_returns_none(self, r):
