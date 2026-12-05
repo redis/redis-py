@@ -668,6 +668,13 @@ class TestBaseSearchFunctionality(SearchTestsBase):
         assert client.ft().suglen("ac") == 2
         assert p.execute() == [3]
 
+        # While WATCHing, before multi(), commands run immediately
+        p = client.ft().pipeline()
+        p.watch("ac")
+        assert p.sugadd("ac", Suggestion("hey"), Suggestion("hm")) == 5
+        assert client.ft().suglen("ac") == 5
+        p.reset()
+
     @pytest.mark.redismod
     def test_no_index(self, client):
         client.ft().create_index(

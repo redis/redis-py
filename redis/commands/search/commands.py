@@ -1814,13 +1814,15 @@ class SearchCommands:
         server's dictionary, we increment their scores.
 
         On a pipeline, queues one ``FT.SUGADD`` per suggestion and returns the
-        pipeline; ``execute()`` gets one reply per suggestion.
+        pipeline; ``execute()`` gets one reply per suggestion. While the pipeline
+        is WATCHing (before ``multi()``), they run immediately and the last reply
+        is returned, as for any other command.
 
         For more information see `FT.SUGADD <https://redis.io/commands/ft.sugadd/>`_.
         """  # noqa
         # On a caller's pipeline, queue there; otherwise batch in a private one
         if isinstance(self.client, _PIPELINE_TYPES):
-            pipe = self.client
+            pipe = res = self.client
         else:
             pipe = self.pipeline(transaction=False)
         for sug in suggestions:
@@ -1831,10 +1833,10 @@ class SearchCommands:
                 args.append("PAYLOAD")
                 args.append(sug.payload)
 
-            pipe.execute_command(*args)
+            res = pipe.execute_command(*args)
 
         if pipe is self.client:
-            return pipe
+            return res
         return pipe.execute()[-1]
 
     def suglen(self, key: str) -> int:
@@ -2315,13 +2317,15 @@ class AsyncSearchCommands(SearchCommands):
         server's dictionary, we increment their scores.
 
         On a pipeline, queues one ``FT.SUGADD`` per suggestion and returns the
-        pipeline; ``execute()`` gets one reply per suggestion.
+        pipeline; ``execute()`` gets one reply per suggestion. While the pipeline
+        is WATCHing (before ``multi()``), they run immediately and the last reply
+        is returned, as for any other command.
 
         For more information see `FT.SUGADD <https://redis.io/commands/ft.sugadd>`_.
         """  # noqa
         # On a caller's pipeline, queue there; otherwise batch in a private one
         if isinstance(self.client, _PIPELINE_TYPES):
-            pipe = self.client
+            pipe = res = self.client
         else:
             pipe = self.pipeline(transaction=False)
         for sug in suggestions:
@@ -2332,10 +2336,11 @@ class AsyncSearchCommands(SearchCommands):
                 args.append("PAYLOAD")
                 args.append(sug.payload)
 
-            pipe.execute_command(*args)
+            # A WATCHing pipeline returns a coroutine that runs the command
+            res = await pipe.execute_command(*args)
 
         if pipe is self.client:
-            return pipe
+            return res
         return (await pipe.execute())[-1]
 
     async def sugget(

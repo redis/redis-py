@@ -683,6 +683,13 @@ class TestBaseSearchFunctionality(AsyncSearchTestsBase):
         assert await decoded_r.ft().suglen("ac") == 2
         assert await p.execute() == [3]
 
+        # While WATCHing, before multi(), commands run immediately
+        p = decoded_r.ft().pipeline()
+        await p.watch("ac")
+        assert await p.sugadd("ac", Suggestion("hey"), Suggestion("hm")) == 5
+        assert await decoded_r.ft().suglen("ac") == 5
+        await p.reset()
+
     @pytest.mark.redismod
     async def test_no_index(self, decoded_r: redis.Redis):
         await decoded_r.ft().create_index(
