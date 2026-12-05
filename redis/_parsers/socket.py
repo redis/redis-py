@@ -1,7 +1,7 @@
 import errno
 import io
 import socket
-from io import SEEK_END
+from io import SEEK_CUR, SEEK_END
 from typing import Optional, Union
 
 from ..exceptions import ConnectionError, TimeoutError
@@ -163,6 +163,13 @@ class SocketBuffer:
             if missing:
                 # fill up the buffer and read the remainder
                 self._read_from_socket(length=missing, timeout=timeout)
+                if length > 4096:
+                    # read a large reply again from its start: joining the two
+                    # parts and slicing off the terminator copies it twice
+                    buf.seek(-len(data), SEEK_CUR)
+                    data = buf.read(length - 2)
+                    buf.seek(2, SEEK_CUR)
+                    return data
                 data += buf.read(missing)
         except ValueError:
             raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR) from None
