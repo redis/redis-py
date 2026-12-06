@@ -54,7 +54,9 @@ class TestSentinelManagedConnectionReconnect:
     replica.
     """
 
-    def _connection(self, connection_class=SentinelManagedConnection):
+    def _connection(
+        self, connection_class=SentinelManagedConnection, host="old-master"
+    ):
         connection_pool = mock.Mock()
         connection_pool.is_master = True
         connection_pool.check_connection = True
@@ -62,7 +64,7 @@ class TestSentinelManagedConnectionReconnect:
             return_value=("new-master", 6379)
         )
         return connection_class(
-            host="old-master",
+            host=host,
             port=6379,
             retry=Retry(NoBackoff(), 2),
             connection_pool=connection_pool,
@@ -161,7 +163,34 @@ class TestSentinelManagedConnectionReconnect:
         finally:
             await conn.disconnect()
 
-    async def test_subclass_override_sees_every_connect(self):
+    async def test_replica_reconnect_rotates_through_sentinel_replicas(self):
+        async def rotate_slaves():
+            for replica in [("replica-1", 6379), ("replica-2", 6379)]:
+                yield replica
+
+        conn = self._connection(host="old-replica")
+        conn.connection_pool.is_master = False
+        conn.connection_pool.rotate_slaves = rotate_slaves
+        connects, patch = self._record_connects(failures=1)
+        try:
+            with patch:
+                await conn.send_command("PING")
+            assert connects == [
+                ("replica-1", 6379, False),
+                ("replica-2", 6379, False),
+            ]
+        finally:
+            await conn.disconnect()
+
+    @pytest.mark.parametrize(
+        "reconnect, check_health",
+        [
+            (lambda conn: conn.send_command("PING"), False),
+            (lambda conn: conn.connect(), True),
+        ],
+        ids=["send_command", "connect"],
+    )
+    async def test_subclass_override_sees_every_connect(self, reconnect, check_health):
         calls = []
 
         class TracingConnection(SentinelManagedConnection):
@@ -175,9 +204,9 @@ class TestSentinelManagedConnectionReconnect:
         connects, patch = self._record_connects()
         try:
             with patch:
-                await conn.send_command("PING")
+                await reconnect(conn)
             assert calls == [True, False]
-            assert connects == [("new-master", 6379, False)]
+            assert connects == [("new-master", 6379, check_health)]
         finally:
             await conn.disconnect()
 

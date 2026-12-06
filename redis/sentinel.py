@@ -67,7 +67,7 @@ class SentinelManagedConnection(Connection):
             raise SlaveNotFoundError  # Never be here
 
     def connect(self):
-        return self.retry.call_with_retry(self._connect_retry, lambda error: None)
+        self.connect_check_health()
 
     def connect_check_health(
         self, check_health: bool = True, retry_socket_connect: bool = True
@@ -81,6 +81,7 @@ class SentinelManagedConnection(Connection):
                 with_failure_count=True,
             )
         else:
+            # connect_to() has already set the address.
             super().connect_check_health(
                 check_health=check_health, retry_socket_connect=False
             )

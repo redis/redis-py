@@ -77,10 +77,7 @@ class SentinelManagedConnection(Connection):
             raise SlaveNotFoundError  # Never be here
 
     async def connect(self):
-        return await self.retry.call_with_retry(
-            self._connect_retry,
-            lambda error: asyncio.sleep(0),
-        )
+        await self.connect_check_health()
 
     async def connect_check_health(
         self, check_health: bool = True, retry_socket_connect: bool = True
@@ -94,6 +91,7 @@ class SentinelManagedConnection(Connection):
                 with_failure_count=True,
             )
         else:
+            # connect_to() has already set the address.
             await super().connect_check_health(
                 check_health=check_health, retry_socket_connect=False
             )

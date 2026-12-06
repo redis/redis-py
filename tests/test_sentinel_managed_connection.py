@@ -56,13 +56,15 @@ class TestSentinelManagedConnectionReconnect:
     not to the previous address, which may now be a replica.
     """
 
-    def _connection(self, connection_class=SentinelManagedConnection):
+    def _connection(
+        self, connection_class=SentinelManagedConnection, host="old-master"
+    ):
         connection_pool = mock.Mock()
         connection_pool.is_master = True
         connection_pool.check_connection = True
         connection_pool.get_master_address.return_value = ("new-master", 6379)
         return connection_class(
-            host="old-master",
+            host=host,
             port=6379,
             retry=Retry(NoBackoff(), 2),
             connection_pool=connection_pool,
@@ -148,7 +150,32 @@ class TestSentinelManagedConnectionReconnect:
         finally:
             conn.disconnect()
 
-    def test_subclass_override_sees_every_connect(self):
+    def test_replica_reconnect_rotates_through_sentinel_replicas(self):
+        conn = self._connection(host="old-replica")
+        conn.connection_pool.is_master = False
+        conn.connection_pool.rotate_slaves.side_effect = lambda: iter(
+            [("replica-1", 6379), ("replica-2", 6379)]
+        )
+        connects, patch = self._record_connects(failures=1)
+        try:
+            with patch:
+                conn.send_command("PING")
+            assert connects == [
+                ("replica-1", 6379, False),
+                ("replica-2", 6379, False),
+            ]
+        finally:
+            conn.disconnect()
+
+    @pytest.mark.parametrize(
+        "reconnect, check_health",
+        [
+            (lambda conn: conn.send_command("PING"), False),
+            (lambda conn: conn.connect(), True),
+        ],
+        ids=["send_command", "connect"],
+    )
+    def test_subclass_override_sees_every_connect(self, reconnect, check_health):
         calls = []
 
         class TracingConnection(SentinelManagedConnection):
@@ -162,9 +189,9 @@ class TestSentinelManagedConnectionReconnect:
         connects, patch = self._record_connects()
         try:
             with patch:
-                conn.send_command("PING")
+                reconnect(conn)
             assert calls == [True, False]
-            assert connects == [("new-master", 6379, False)]
+            assert connects == [("new-master", 6379, check_health)]
         finally:
             conn.disconnect()
 
