@@ -45,29 +45,46 @@ class SentinelManagedConnection(Connection):
             s = s % host_info
         return s
 
-    def connect_to(self, address):
+    def connect_to(self, address, check_health: bool = True):
         self.host, self.port = address
 
         self.connect_check_health(
-            check_health=self.connection_pool.check_connection,
+            check_health=check_health and self.connection_pool.check_connection,
             retry_socket_connect=False,
         )
 
-    def _connect_retry(self):
+    def _connect_retry(self, check_health: bool = True):
         if self._sock:
             return  # already connected
         if self.connection_pool.is_master:
-            self.connect_to(self.connection_pool.get_master_address())
+            self.connect_to(self.connection_pool.get_master_address(), check_health)
         else:
             for slave in self.connection_pool.rotate_slaves():
                 try:
-                    return self.connect_to(slave)
-                except ConnectionError:
-                    continue
+                    return self.connect_to(slave, check_health)
+                except ConnectionError as error:
+                    self.disconnect(error=error)
             raise SlaveNotFoundError  # Never be here
 
     def connect(self):
-        return self.retry.call_with_retry(self._connect_retry, lambda error: None)
+        self.connect_check_health()
+
+    def connect_check_health(
+        self, check_health: bool = True, retry_socket_connect: bool = True
+    ):
+        if retry_socket_connect:
+            self.retry.call_with_retry(
+                lambda: self._connect_retry(check_health),
+                lambda error, failure_count: self.disconnect(
+                    error=error, failure_count=failure_count
+                ),
+                with_failure_count=True,
+            )
+        else:
+            # connect_to() has already set the address.
+            super().connect_check_health(
+                check_health=check_health, retry_socket_connect=False
+            )
 
     def read_response(
         self,

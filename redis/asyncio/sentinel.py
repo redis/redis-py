@@ -54,31 +54,47 @@ class SentinelManagedConnection(Connection):
             s += host_info
         return s + ")>"
 
-    async def connect_to(self, address):
+    async def connect_to(self, address, check_health: bool = True):
         self.host, self.port = address
         await self.connect_check_health(
-            check_health=self.connection_pool.check_connection,
+            check_health=check_health and self.connection_pool.check_connection,
             retry_socket_connect=False,
         )
 
-    async def _connect_retry(self):
+    async def _connect_retry(self, check_health: bool = True):
         if self._reader:
             return  # already connected
         if self.connection_pool.is_master:
-            await self.connect_to(await self.connection_pool.get_master_address())
+            await self.connect_to(
+                await self.connection_pool.get_master_address(), check_health
+            )
         else:
             async for slave in self.connection_pool.rotate_slaves():
                 try:
-                    return await self.connect_to(slave)
-                except ConnectionError:
-                    continue
+                    return await self.connect_to(slave, check_health)
+                except ConnectionError as error:
+                    await self.disconnect(error=error)
             raise SlaveNotFoundError  # Never be here
 
     async def connect(self):
-        return await self.retry.call_with_retry(
-            self._connect_retry,
-            lambda error: asyncio.sleep(0),
-        )
+        await self.connect_check_health()
+
+    async def connect_check_health(
+        self, check_health: bool = True, retry_socket_connect: bool = True
+    ):
+        if retry_socket_connect:
+            await self.retry.call_with_retry(
+                lambda: self._connect_retry(check_health),
+                lambda error, failure_count: self.disconnect(
+                    error=error, failure_count=failure_count
+                ),
+                with_failure_count=True,
+            )
+        else:
+            # connect_to() has already set the address.
+            await super().connect_check_health(
+                check_health=check_health, retry_socket_connect=False
+            )
 
     async def read_response(
         self,
