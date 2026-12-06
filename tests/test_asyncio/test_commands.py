@@ -909,7 +909,7 @@ class TestRedisCommands:
             "COMMAND COUNT"
         )
         assert await r.execute_command(
-            "COMMAND", "GETKEYS", "SET", "a", "b"
+            "COMMAND", "getkeys", "SET", "a", "b"
         ) == await r.execute_command("COMMAND GETKEYS", "SET", "a", "b")
         assert b"get" in await r.execute_command("COMMAND", "DOCS", "get")
         assert "get" in await r.execute_command("COMMAND", "INFO", "get")

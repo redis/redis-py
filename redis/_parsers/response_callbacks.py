@@ -574,7 +574,7 @@ def _get_response_callback_name(args: tuple) -> Any:
         and len(command) == 7
         and command.upper() == "COMMAND"
     ):
-        subcommand = str_if_bytes(args[1])
-        if subcommand.upper() != "INFO":
-            return f"{command} {subcommand}"
+        subcommand = str_if_bytes(args[1]).upper()
+        if subcommand != "INFO":
+            return f"COMMAND {subcommand}"
     return command
