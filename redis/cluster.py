@@ -39,6 +39,7 @@ from redis._defaults import DEFAULT_RETRY_BASE, DEFAULT_RETRY_CAP, DEFAULT_RETRY
 from redis._parsers import CommandsParser, Encoder
 from redis._parsers.base import DEMOTED_MASTER_UNBLOCKED_ERROR
 from redis._parsers.helpers import parse_scan
+from redis._parsers.response_callbacks import _get_response_callback_name
 from redis.backoff import ExponentialWithJitterBackoff, NoBackoff
 from redis.cache import CacheConfig, CacheFactory, CacheFactoryInterface, CacheInterface
 from redis.client import EMPTY_RESPONSE, CaseInsensitiveDict, PubSub, Redis
@@ -2899,7 +2900,9 @@ class RedisCluster(
                     kwargs.pop("keys", None)
                 else:
                     connection.send_command(*args, **kwargs)
-                    response = redis_node.parse_response(connection, command, **kwargs)
+                    response = redis_node.parse_response(
+                        connection, _get_response_callback_name(args), **kwargs
+                    )
 
                     # Remove keys entry, it needs only for cache.
                     kwargs.pop("keys", None)

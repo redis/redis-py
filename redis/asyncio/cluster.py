@@ -50,7 +50,10 @@ from redis._defaults import (
 )
 from redis._parsers import AsyncCommandsParser, Encoder
 from redis._parsers.helpers import decode_info, get_response_callbacks
-from redis._parsers.response_callbacks import _get_response_callback
+from redis._parsers.response_callbacks import (
+    _get_response_callback,
+    _get_response_callback_name,
+)
 from redis._parsers.socket import SERVER_CLOSED_CONNECTION_ERROR
 from redis.asyncio import _himport_exec
 from redis.asyncio.client import (
@@ -2887,7 +2890,9 @@ class ClusterNode:
             await connection.send_packed_command(connection.pack_command(*args))
 
             # Read response
-            return await self.parse_response(connection, args[0], **kwargs)
+            return await self.parse_response(
+                connection, _get_response_callback_name(args), **kwargs
+            )
         except ResponseError as e:
             if _is_unblocked_by_failover(e):
                 # The server closes the connection after this reply

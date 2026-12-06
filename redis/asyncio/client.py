@@ -41,7 +41,10 @@ from redis._defaults import (
     DEFAULT_SOCKET_TIMEOUT,
 )
 from redis._parsers.helpers import bool_ok, decode_info
-from redis._parsers.response_callbacks import _get_response_callback
+from redis._parsers.response_callbacks import (
+    _get_response_callback,
+    _get_response_callback_name,
+)
 from redis.asyncio import _himport_exec
 from redis.asyncio.connection import (
     AbstractConnection,
@@ -975,7 +978,7 @@ class Redis(
         """Execute a command and return a parsed response"""
         await self.initialize()
         pool = self.connection_pool
-        command_name = args[0]
+        command_name = _get_response_callback_name(args)
         conn = self.connection or await pool.get_connection()
 
         # Start timing for observability

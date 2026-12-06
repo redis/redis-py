@@ -556,3 +556,22 @@ def _get_response_callback(
             normalized_command, _RedisCallbacks.get(normalized_command)
         )
     return callback
+
+
+def _get_response_callback_name(args: tuple) -> Any:
+    """Return the command name to look up the response callback of ``args`` by.
+
+    ``COMMAND`` with its subcommand passed as a separate argument, such as
+    ``("COMMAND", "DOCS", "get")``, is looked up by the joined name, the same
+    as ``("COMMAND DOCS", "get")``, so the ``COMMAND`` callback does not run
+    on the subcommand's reply.
+    """
+    command = args[0]
+    if (
+        len(args) > 1
+        and isinstance(command, str)
+        and len(command) == 7
+        and command.upper() == "COMMAND"
+    ):
+        return f"{command} {str_if_bytes(args[1])}"
+    return command
