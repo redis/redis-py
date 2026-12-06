@@ -902,6 +902,18 @@ class TestRedisCommands:
             [b"mylist2", [b"RW", b"insert"]],
         ]
 
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    async def test_command_with_separate_subcommand(self, r: redis.Redis):
+        assert await r.execute_command("COMMAND", "COUNT") == await r.execute_command(
+            "COMMAND COUNT"
+        )
+        assert await r.execute_command(
+            "COMMAND", "getkeys", "SET", "a", "b"
+        ) == await r.execute_command("COMMAND GETKEYS", "SET", "a", "b")
+        assert b"get" in await r.execute_command("COMMAND", "DOCS", "get")
+        assert "get" in await r.execute_command("COMMAND", "INFO", "get")
+
     @pytest.mark.onlynoncluster
     async def test_slowlog_get(self, r: redis.Redis, slowlog):
         assert await r.slowlog_reset()

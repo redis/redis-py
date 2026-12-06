@@ -33,7 +33,10 @@ from redis._defaults import (
 )
 from redis._parsers.encoders import Encoder
 from redis._parsers.helpers import bool_ok, decode_info, get_response_callbacks
-from redis._parsers.response_callbacks import _get_response_callback
+from redis._parsers.response_callbacks import (
+    _get_response_callback,
+    _get_response_callback_name,
+)
 from redis.backoff import ExponentialWithJitterBackoff
 from redis.cache import CacheConfig, CacheInterface
 from redis.commands import (
@@ -959,7 +962,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
     def _execute_command(self, *args, **options):
         """Execute a command and return a parsed response"""
         pool = self.connection_pool
-        command_name = args[0]
+        command_name = _get_response_callback_name(args)
         conn = self.connection or pool.get_connection()
 
         # Start timing for observability

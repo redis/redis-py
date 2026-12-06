@@ -9730,6 +9730,18 @@ class TestRedisCommands:
             [b"mylist2", [b"RW", b"insert"]],
         ]
 
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    def test_command_with_separate_subcommand(self, r: redis.Redis):
+        assert r.execute_command("COMMAND", "COUNT") == r.execute_command(
+            "COMMAND COUNT"
+        )
+        assert r.execute_command(
+            "COMMAND", "getkeys", "SET", "a", "b"
+        ) == r.execute_command("COMMAND GETKEYS", "SET", "a", "b")
+        assert b"get" in r.execute_command("COMMAND", "DOCS", "get")
+        assert "get" in r.execute_command("COMMAND", "INFO", "get")
+
     @pytest.mark.redismod
     @pytest.mark.onlynoncluster
     @skip_if_server_version_lt("4.0.0")
