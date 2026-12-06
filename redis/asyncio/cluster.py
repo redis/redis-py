@@ -67,7 +67,7 @@ from redis.asyncio.connection import (
     SSLConnection,
     parse_url,
 )
-from redis.asyncio.lock import Lock
+from redis.asyncio.lock import Lock, _mark_lock_set_dispatch
 from redis.asyncio.maint_notifications import AsyncOSSMaintNotificationsHandler
 from redis.asyncio.observability.recorder import (
     record_error_count,
@@ -2884,6 +2884,7 @@ class ClusterNode:
                 await self.parse_response(connection, "ASKING")
 
             # Execute command
+            _mark_lock_set_dispatch(args)
             await connection.send_packed_command(connection.pack_command(*args))
 
             # Read response
