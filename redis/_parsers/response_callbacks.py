@@ -564,7 +564,8 @@ def _get_response_callback_name(args: tuple) -> Any:
     ``COMMAND`` with its subcommand passed as a separate argument, such as
     ``("COMMAND", "DOCS", "get")``, is looked up by the joined name, the same
     as ``("COMMAND DOCS", "get")``, so the ``COMMAND`` callback does not run
-    on the subcommand's reply.
+    on the subcommand's reply. ``COMMAND INFO`` keeps the ``COMMAND`` callback,
+    since its reply has the same shape as the ``COMMAND`` reply.
     """
     command = args[0]
     if (
@@ -573,5 +574,7 @@ def _get_response_callback_name(args: tuple) -> Any:
         and len(command) == 7
         and command.upper() == "COMMAND"
     ):
-        return f"{command} {str_if_bytes(args[1])}"
+        subcommand = str_if_bytes(args[1])
+        if subcommand.upper() != "INFO":
+            return f"{command} {subcommand}"
     return command

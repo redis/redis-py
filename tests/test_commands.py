@@ -9740,6 +9740,7 @@ class TestRedisCommands:
             "COMMAND", "GETKEYS", "SET", "a", "b"
         ) == r.execute_command("COMMAND GETKEYS", "SET", "a", "b")
         assert b"get" in r.execute_command("COMMAND", "DOCS", "get")
+        assert "get" in r.execute_command("COMMAND", "INFO", "get")
 
     @pytest.mark.redismod
     @pytest.mark.onlynoncluster

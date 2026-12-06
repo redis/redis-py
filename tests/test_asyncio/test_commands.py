@@ -912,6 +912,7 @@ class TestRedisCommands:
             "COMMAND", "GETKEYS", "SET", "a", "b"
         ) == await r.execute_command("COMMAND GETKEYS", "SET", "a", "b")
         assert b"get" in await r.execute_command("COMMAND", "DOCS", "get")
+        assert "get" in await r.execute_command("COMMAND", "INFO", "get")
 
     @pytest.mark.onlynoncluster
     async def test_slowlog_get(self, r: redis.Redis, slowlog):
