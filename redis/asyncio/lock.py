@@ -3,8 +3,9 @@ import logging
 import threading
 import uuid
 from asyncio import CancelledError, ensure_future, get_running_loop, shield
+from contextvars import ContextVar
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Awaitable, Literal, Optional, Union
+from typing import TYPE_CHECKING, Awaitable, Literal, Optional, Sequence, Union
 
 from redis.exceptions import LockError, LockNotOwnedError
 from redis.typing import Number
@@ -15,17 +16,66 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-async def _await_uncancellable(fut: asyncio.Future) -> None:
-    """Wait until *fut* is done even if this task is cancelled repeatedly."""
+# Independently bound the pending SET and the conditional release. Socket
+# timeouts don't bound pool checkout, reconnects, or the complete retry loop.
+_CANCEL_WAIT = 1.0
+_stopping_tasks: set[asyncio.Future] = set()
+
+
+class _LockSet:
+    def __init__(self, name: str, token: Union[str, bytes]):
+        self.command = ("SET", name, token)
+        self.dispatched = False
+
+
+_lock_set: ContextVar[_LockSet | None] = ContextVar("_lock_set", default=None)
+
+
+def _mark_lock_set_dispatch(args: Sequence) -> None:
+    state = _lock_set.get()
+    if state is not None and args[:3] == state.command:
+        state.dispatched = True
+
+
+async def _wait_for_lock_task(fut: asyncio.Future) -> bool:
+    """Wait for completion or a deadline, even on repeated caller cancellation."""
+    if fut.done():
+        return True
+
     # Imported lazily: redis.asyncio.client imports Lock at module level.
     from redis.asyncio.client import _UncancellableFuture
 
-    waiter = _UncancellableFuture(loop=get_running_loop())
-    fut.add_done_callback(lambda _: waiter.set_result(None))
+    loop = get_running_loop()
+    waiter = _UncancellableFuture(loop=loop)
+
+    def wake(_=None):
+        if not waiter.done():
+            waiter.set_result(None)
+
+    fut.add_done_callback(wake)
+    timer = loop.call_later(_CANCEL_WAIT, wake)
     try:
         await waiter
     except CancelledError:
+        # Task.cancel() can still make the await raise when the waiter wakes.
         pass
+    finally:
+        timer.cancel()
+        fut.remove_done_callback(wake)
+    return fut.done()
+
+
+def _cancel_lock_task(fut: asyncio.Future) -> None:
+    """Cancel without waiting past the deadline, and retrieve the eventual result."""
+
+    def done(task):
+        _stopping_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    _stopping_tasks.add(fut)
+    fut.add_done_callback(done)
+    fut.cancel()
 
 
 class Lock:
@@ -266,30 +316,52 @@ class Lock:
             timeout = int(self.timeout * 1000)
         else:
             timeout = None
-        # Shield SET NX so cancellation cannot orphan the key after Redis
-        # runs it. On CancelledError, wait for the SET, release with this
-        # call's token if it succeeded, and do not store the token locally.
-        set_task = ensure_future(self.redis.set(self.name, token, nx=True, px=timeout))
+        state = _LockSet(self.name, token)
+
+        async def set_lock():
+            context_token = _lock_set.set(state)
+            try:
+                return await self.redis.set(self.name, token, nx=True, px=timeout)
+            finally:
+                _lock_set.reset(context_token)
+
+        set_task = ensure_future(set_lock())
         try:
             acquired = await shield(set_task)
         except CancelledError:
-            await _await_uncancellable(set_task)
-            if not set_task.cancelled() and set_task.exception() is not None:
+            if not state.dispatched and not set_task.done():
+                # No command can have mutated the key while waiting for a
+                # connection or the single-connection client's lock.
+                _cancel_lock_task(set_task)
+                await _wait_for_lock_task(set_task)
+                raise
+
+            if not await _wait_for_lock_task(set_task):
+                _cancel_lock_task(set_task)
                 logger.warning(
-                    "Lock SET NX failed after a cancellation",
-                    exc_info=set_task.exception(),
+                    "Lock SET NX outcome unknown after cancellation; "
+                    "consider configuring a lock expiry"
                 )
-            elif not set_task.cancelled() and set_task.result():
-                release_task = ensure_future(self.do_release(token))
-                await _await_uncancellable(release_task)
-                if (
-                    not release_task.cancelled()
-                    and release_task.exception() is not None
-                ):
+            elif not set_task.cancelled():
+                error = set_task.exception()
+                if error is not None:
                     logger.warning(
-                        "Lock acquire cleanup failed after a cancellation",
-                        exc_info=release_task.exception(),
+                        "Lock SET NX failed after cancellation", exc_info=error
                     )
+                elif set_task.result():
+                    release_task = ensure_future(self.do_release(token))
+                    if not await _wait_for_lock_task(release_task):
+                        _cancel_lock_task(release_task)
+                        logger.warning("Lock release timed out after cancellation")
+                    elif not release_task.cancelled():
+                        error = release_task.exception()
+                        if error is not None and not isinstance(
+                            error, LockNotOwnedError
+                        ):
+                            logger.warning(
+                                "Lock acquire cleanup failed after cancellation",
+                                exc_info=error,
+                            )
             raise
         return bool(acquired)
 

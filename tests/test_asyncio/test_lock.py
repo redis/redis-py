@@ -4,7 +4,8 @@ import uuid
 import pytest
 import pytest_asyncio
 import redis.asyncio.lock as lock_module
-from redis.asyncio.lock import Lock
+from redis.asyncio import ConnectionPool, Redis
+from redis.asyncio.lock import Lock, _mark_lock_set_dispatch
 from redis.exceptions import LockError, LockNotOwnedError
 
 
@@ -509,6 +510,81 @@ class TestLock:
         assert await r.get("foo") is None
         assert await lock.acquire(blocking=False)
         await lock.release()
+
+
+@pytest.mark.fixed_client
+class TestLockAcquireCancellation:
+    async def test_pool_checkout_is_cancellable(self, monkeypatch):
+        waiting = asyncio.Event()
+        checkout_cancelled = asyncio.Event()
+        pool = ConnectionPool()
+
+        async def checkout():
+            waiting.set()
+            try:
+                await asyncio.Future()
+            finally:
+                checkout_cancelled.set()
+
+        monkeypatch.setattr(pool, "get_connection", checkout)
+        async with Redis(connection_pool=pool) as client:
+            lock = client.lock("lock")
+            task = asyncio.create_task(lock.acquire())
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                assert checkout_cancelled.is_set()
+                assert lock.local.token is None
+            finally:
+                task.cancel()
+
+    @pytest.mark.parametrize("blocked", ["reply", "release"])
+    async def test_pending_command_is_bounded(self, monkeypatch, blocked):
+        pending = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def wait_for_transport():
+            pending.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        async def set_lock(name, token, **kwargs):
+            _mark_lock_set_dispatch(("SET", name, token))
+            if blocked == "reply":
+                await wait_for_transport()
+            else:
+                # Let the caller cancel before a successful SET reply arrives.
+                pending.set()
+                await asyncio.sleep(0)
+            return True
+
+        async with Redis() as client:
+            monkeypatch.setattr(lock_module, "_CANCEL_WAIT", 0.02)
+            monkeypatch.setattr(client, "set", set_lock)
+            lock = client.lock("lock")
+
+            async def release(_):
+                await wait_for_transport()
+
+            monkeypatch.setattr(lock, "do_release", release)
+            task = asyncio.create_task(lock.acquire())
+            try:
+                await asyncio.wait_for(pending.wait(), 1)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                await asyncio.wait_for(cancelled.wait(), 1)
+                assert lock.local.token is None
+            finally:
+                task.cancel()
+                if not task.done():
+                    await asyncio.wait([task], timeout=1)
 
 
 @pytest.mark.onlynoncluster
