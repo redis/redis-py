@@ -182,6 +182,45 @@ class TestSentinelManagedConnectionReconnect:
         finally:
             await conn.disconnect()
 
+    async def test_failed_replica_is_disconnected_before_the_next_one(self):
+        async def rotate_slaves():
+            for replica in [("replica-1", 6379), ("replica-2", 6379)]:
+                yield replica
+
+        conn = self._connection(host="old-replica")
+        conn.connection_pool.is_master = False
+        conn.connection_pool.rotate_slaves = rotate_slaves
+        connects = []
+        failure = ConnectionError("Connect callback failed")
+
+        async def connect_check_health(
+            conn, check_health=True, retry_socket_connect=True
+        ):
+            if conn.is_connected:
+                return
+            connects.append((conn.host, conn.port))
+            self._open_socket(conn)
+            if len(connects) == 1:
+                raise failure
+
+        try:
+            with (
+                mock.patch.object(
+                    Connection, "connect_check_health", connect_check_health
+                ),
+                mock.patch(
+                    "redis.asyncio.connection.record_connection_closed",
+                    new_callable=mock.AsyncMock,
+                ) as closed,
+            ):
+                await conn.send_command("PING")
+            assert connects == [("replica-1", 6379), ("replica-2", 6379)]
+            closed.assert_awaited_once_with(
+                close_reason=CloseReason.ERROR, error_type=failure
+            )
+        finally:
+            await conn.disconnect()
+
     @pytest.mark.parametrize(
         "reconnect, check_health",
         [

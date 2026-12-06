@@ -72,8 +72,8 @@ class SentinelManagedConnection(Connection):
             async for slave in self.connection_pool.rotate_slaves():
                 try:
                     return await self.connect_to(slave, check_health)
-                except ConnectionError:
-                    continue
+                except ConnectionError as error:
+                    await self.disconnect(error=error)
             raise SlaveNotFoundError  # Never be here
 
     async def connect(self):
