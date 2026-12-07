@@ -115,7 +115,9 @@ async def test_unblocked_by_demotion_is_a_connection_error(connect_args):
         assert not conn.is_connected
         # The close is recorded as one the error caused
         closed.assert_awaited_once_with(
-            close_reason=CloseReason.ERROR, error_type=unblocked
+            close_reason=CloseReason.ERROR,
+            error_type=unblocked,
+            otel_config=conn.otel_config,
         )
     finally:
         await conn.disconnect()
