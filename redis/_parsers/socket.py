@@ -24,6 +24,9 @@ SERVER_CLOSED_CONNECTION_ERROR = "Connection closed by server."
 
 SYM_CRLF = b"\r\n"
 
+# replies longer than this are read from the buffer in one copy
+LARGE_REPLY_LENGTH = 4096
+
 
 class SocketBuffer:
     def __init__(
@@ -154,22 +157,30 @@ class SocketBuffer:
         )
 
     def read(self, length: int, timeout: Union[float, object] = SENTINEL) -> bytes:
-        length = length + 2  # make sure to read the \r\n terminator
         buf = self._live_buffer()
         try:
+            if length > LARGE_REPLY_LENGTH:
+                # fill the buffer first and read the reply in one call: reading
+                # it in parts and slicing off the terminator copies it again
+                buffered = self.unread_bytes()
+                if buffered < length + 2:
+                    # step over the buffered part while the socket is read, so a
+                    # failed read leaves the cursor where the short path leaves it
+                    buf.seek(buffered, SEEK_CUR)
+                    self._read_from_socket(
+                        length=length + 2 - buffered, timeout=timeout
+                    )
+                    buf.seek(-buffered, SEEK_CUR)
+                data = buf.read(length)
+                buf.seek(2, SEEK_CUR)
+                return data
+            length = length + 2  # make sure to read the \r\n terminator
             # BufferIO will return less than requested if buffer is short
             data = buf.read(length)
             missing = length - len(data)
             if missing:
                 # fill up the buffer and read the remainder
                 self._read_from_socket(length=missing, timeout=timeout)
-                if length > 4096:
-                    # read a large reply again from its start: joining the two
-                    # parts and slicing off the terminator copies it twice
-                    buf.seek(-len(data), SEEK_CUR)
-                    data = buf.read(length - 2)
-                    buf.seek(2, SEEK_CUR)
-                    return data
                 data += buf.read(missing)
         except ValueError:
             raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR) from None
