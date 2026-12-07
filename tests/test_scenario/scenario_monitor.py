@@ -67,6 +67,21 @@ def _now() -> float:
     return time.monotonic()
 
 
+# What to add to a _now() timestamp to get the wall-clock time
+_MONOTONIC_TO_WALL = time.time() - time.monotonic()
+
+
+def clock(at: float) -> str:
+    """The wall-clock time of the _now() timestamp at, as the log prints it.
+
+    Failure messages use it, so a time in a message can be found in the client log
+    and in the server logs.
+    """
+    wall = at + _MONOTONIC_TO_WALL
+    millis = int(wall % 1 * 1000)
+    return f"{time.strftime('%H:%M:%S', time.localtime(wall))}.{millis:03d}"
+
+
 # The timeline: the scenario's operations, run by the main thread.
 
 
@@ -205,8 +220,8 @@ class ClientMonitor:
     threads or tasks working for this monitor's client set with bound_to(). name
     labels the client in the log.
 
-    With maintenance notifications on, instrument_notifications() also records a
-    "timed_out" event for every command attempt that timed out.
+    The hooks of instrument() also record a "timed_out" event for every command
+    attempt that timed out (send_packed_command and read_response).
     """
 
     def __init__(self, snapshot: Callable[[], ClientSnapshot], name: str = ""):
@@ -419,9 +434,9 @@ def blocking_command() -> Iterator[None]:
         in_blocking.reset(token)
 
 
-# With maintenance notifications on: when the client relaxed the timeout of each
-# connection, and the attempts of each command that timed out.
-# instrument_notifications() feeds them.
+# The attempts of each command that timed out, which instrument() feeds.
+# With maintenance notifications on, also when the client relaxed the timeout of
+# each connection, which instrument_notifications() feeds.
 
 
 @dataclass(frozen=True)
@@ -451,6 +466,9 @@ class CommandAttempts:
     # id of a connection -> when the command was last sent on it
     sent: dict[int, float] = field(default_factory=dict)
     timed_out: list[TimedOutAttempt] = field(default_factory=list)
+    # How many handshakes AuthOutage rejected for the command, outside topology
+    # refreshes
+    auth_rejections: int = 0
 
 
 @dataclass(frozen=True)
@@ -526,6 +544,8 @@ def instrument(monkeypatch):
     original_move_slot = NodesManager.move_slot
     original_disconnect = AbstractConnection.disconnect
     original_wrap_socket_with_ssl = SSLConnection._wrap_socket_with_ssl
+    original_send_packed_command = AbstractConnection.send_packed_command
+    original_read_response = AbstractConnection.read_response
 
     def _connect(self):
         address = f"{self.host}:{self.port}"
@@ -575,44 +595,6 @@ def instrument(monkeypatch):
             record("moved", owners[0].name if owners else None)
         return original_move_slot(self, e)
 
-    monkeypatch.setattr(Connection, "_connect", _connect)
-    monkeypatch.setattr(SSLConnection, "_wrap_socket_with_ssl", _wrap_socket_with_ssl)
-    monkeypatch.setattr(
-        AbstractConnection, "connect_check_health", connect_check_health
-    )
-    monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
-    monkeypatch.setattr(NodesManager, "initialize", initialize)
-    monkeypatch.setattr(NodesManager, "move_slot", move_slot)
-
-
-def instrument_notifications(monkeypatch):
-    """Install the hooks of the scenarios with maintenance notifications on.
-
-    Call instrument() too: these hooks only add to it.
-    They record:
-    - when the client relaxes the timeout of a connection (set_tmp_settings with a
-      relaxed timeout), into relaxations.
-    - every send of the command that tracking_attempts tracks
-      (send_packed_command).
-    - every timeout of that command (send_packed_command and read_response),
-      also as a "timed_out" event of the monitor.
-
-    A timer the client schedules (MaintNotificationsPoolHandler._schedule) runs
-    bound to the monitor of the thread that scheduled it.
-    So the reconnects that a MOVING schedules are counted for its client.
-    """
-    relaxations.clear()
-    relaxed_connections.clear()
-    original_set_tmp_settings = MaintNotificationsAbstractConnection.set_tmp_settings
-    original_send_packed_command = AbstractConnection.send_packed_command
-    original_read_response = AbstractConnection.read_response
-    original_schedule = MaintNotificationsPoolHandler._schedule
-
-    def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
-        if tmp_relaxed_timeout != -1:
-            record_relaxed(self, tmp_relaxed_timeout)
-        return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
-
     def send_packed_command(self, command, check_health=True):
         record_sent(self)
         try:
@@ -628,6 +610,40 @@ def instrument_notifications(monkeypatch):
             record_timed_out(self)
             raise
 
+    monkeypatch.setattr(Connection, "_connect", _connect)
+    monkeypatch.setattr(SSLConnection, "_wrap_socket_with_ssl", _wrap_socket_with_ssl)
+    monkeypatch.setattr(
+        AbstractConnection, "connect_check_health", connect_check_health
+    )
+    monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
+    monkeypatch.setattr(NodesManager, "initialize", initialize)
+    monkeypatch.setattr(NodesManager, "move_slot", move_slot)
+    monkeypatch.setattr(AbstractConnection, "send_packed_command", send_packed_command)
+    monkeypatch.setattr(AbstractConnection, "read_response", read_response)
+
+
+def instrument_notifications(monkeypatch):
+    """Install the hooks of the scenarios with maintenance notifications on.
+
+    Call instrument() too: these hooks only add to it.
+    It records the sends and the timeouts of every command.
+    These hooks record when the client relaxes the timeout of a connection
+    (set_tmp_settings with a relaxed timeout), into relaxations.
+
+    A timer the client schedules (MaintNotificationsPoolHandler._schedule) runs
+    bound to the monitor of the thread that scheduled it.
+    So the reconnects that a MOVING schedules are counted for its client.
+    """
+    relaxations.clear()
+    relaxed_connections.clear()
+    original_set_tmp_settings = MaintNotificationsAbstractConnection.set_tmp_settings
+    original_schedule = MaintNotificationsPoolHandler._schedule
+
+    def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
+        if tmp_relaxed_timeout != -1:
+            record_relaxed(self, tmp_relaxed_timeout)
+        return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
+
     def _schedule(self, delay, callback, *args):
         monitor = current_monitor.get()
         if monitor is None:
@@ -642,8 +658,6 @@ def instrument_notifications(monkeypatch):
     monkeypatch.setattr(
         MaintNotificationsAbstractConnection, "set_tmp_settings", set_tmp_settings
     )
-    monkeypatch.setattr(AbstractConnection, "send_packed_command", send_packed_command)
-    monkeypatch.setattr(AbstractConnection, "read_response", read_response)
     monkeypatch.setattr(MaintNotificationsPoolHandler, "_schedule", _schedule)
 
 
@@ -765,6 +779,12 @@ class AuthOutage:
         with self._lock:
             self._rejections[monitor] += 1
             self._callers[monitor][caller] += 1
+        # The app command whose handshake this is, so validate_auth_outage can tell
+        # the handshakes the app's commands made from the ones the client makes
+        # on its own
+        attempts = command_attempts.get()
+        if attempts is not None and not in_refresh.get():
+            attempts.auth_rejections += 1
         return True
 
     def expected_dial(self, event: _Event) -> bool:

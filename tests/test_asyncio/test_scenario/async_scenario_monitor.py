@@ -69,6 +69,8 @@ def instrument(monkeypatch):
     original_initialize = NodesManager.initialize
     original_move_slot = NodesManager.move_slot
     original_disconnect = AbstractConnection.disconnect
+    original_send_packed_command = AbstractConnection.send_packed_command
+    original_read_response = AbstractConnection.read_response
 
     async def _connect(self):
         address = f"{self.host}:{self.port}"
@@ -108,34 +110,6 @@ def instrument(monkeypatch):
             record("moved", owners[0].name if owners else None)
         return await original_move_slot(self, e)
 
-    monkeypatch.setattr(Connection, "_connect", _connect)
-    monkeypatch.setattr(
-        AbstractConnection, "connect_check_health", connect_check_health
-    )
-    monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
-    monkeypatch.setattr(NodesManager, "initialize", initialize)
-    monkeypatch.setattr(NodesManager, "move_slot", move_slot)
-
-
-def instrument_notifications(monkeypatch):
-    """The async counterpart of instrument_notifications in the sync suite.
-
-    The pool handler schedules its deferred work as tasks, which inherit the
-    monitor binding of the task that scheduled them, so no hook is needed for it.
-    """
-    relaxations.clear()
-    relaxed_connections.clear()
-    original_set_tmp_settings = (
-        AsyncMaintNotificationsAbstractConnection.set_tmp_settings
-    )
-    original_send_packed_command = AbstractConnection.send_packed_command
-    original_read_response = AbstractConnection.read_response
-
-    def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
-        if tmp_relaxed_timeout != -1:
-            record_relaxed(self, tmp_relaxed_timeout)
-        return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
-
     async def send_packed_command(self, command, check_health=True):
         record_sent(self)
         try:
@@ -151,11 +125,37 @@ def instrument_notifications(monkeypatch):
             record_timed_out(self)
             raise
 
+    monkeypatch.setattr(Connection, "_connect", _connect)
+    monkeypatch.setattr(
+        AbstractConnection, "connect_check_health", connect_check_health
+    )
+    monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
+    monkeypatch.setattr(NodesManager, "initialize", initialize)
+    monkeypatch.setattr(NodesManager, "move_slot", move_slot)
+    monkeypatch.setattr(AbstractConnection, "send_packed_command", send_packed_command)
+    monkeypatch.setattr(AbstractConnection, "read_response", read_response)
+
+
+def instrument_notifications(monkeypatch):
+    """The async counterpart of instrument_notifications in the sync suite.
+
+    The pool handler schedules its deferred work as tasks, which inherit the
+    monitor binding of the task that scheduled them, so no hook is needed for it.
+    """
+    relaxations.clear()
+    relaxed_connections.clear()
+    original_set_tmp_settings = (
+        AsyncMaintNotificationsAbstractConnection.set_tmp_settings
+    )
+
+    def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
+        if tmp_relaxed_timeout != -1:
+            record_relaxed(self, tmp_relaxed_timeout)
+        return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
+
     monkeypatch.setattr(
         AsyncMaintNotificationsAbstractConnection, "set_tmp_settings", set_tmp_settings
     )
-    monkeypatch.setattr(AbstractConnection, "send_packed_command", send_packed_command)
-    monkeypatch.setattr(AbstractConnection, "read_response", read_response)
 
 
 def inject_auth_outage(monkeypatch, outage: AuthOutage):

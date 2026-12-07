@@ -60,6 +60,7 @@ from tests.test_scenario.scenario_monitor import (
     _slot_owners,
     _snapshot,
     bound_to,
+    clock,
     instrument,
     process_sockets_to,
     relaxations,
@@ -298,16 +299,38 @@ def log_summary(
     )
 
 
+def _describe_stall(error: CommandError) -> str:
+    """The command's attempts that timed out, in wall-clock time (see clock)."""
+    return f"{error.command}: " + ", ".join(
+        f"timed out at {clock(attempt.at)}"
+        + (
+            ""
+            if attempt.sent is None
+            else f", {attempt.at - attempt.sent:.1f}s after it was sent"
+        )
+        for attempt in error.timeouts
+    )
+
+
 def validate_errors(
     stats: WorkloadStats,
     timeline: Timeline,
     expected: Callable[[CommandError], bool] | None = None,
 ):
-    """Check the app's errors.
+    """Check the app's errors, with maintenance notifications off.
 
+    No command may time out, even when the client's retry then ran it.
+    With notifications off, a timeout means that the server stalled for longer
+    than the client's socket timeout.
     expected marks the errors a scenario causes on purpose. They are left out of
     every check here, and the scenario validates them itself.
     """
+    stalled = [e for e in stats.recovered if expected is None or not expected(e)]
+    assert not stalled, (
+        f"{len(stalled)} command(s) timed out and succeeded only on the retry: the "
+        f"server stalled for longer than the client's socket timeout. "
+        + "; ".join(_describe_stall(e) for e in stalled[:5])
+    )
     errors = [e for e in stats.errors if expected is None or not expected(e)]
     # RedisClusterUnreachableError is not a RedisError, so it lands here too.
     never_allowed = [e for e in errors if not e.is_redis_error or not e.is_transient]
@@ -376,8 +399,8 @@ def is_best_effort_timeout(error: CommandError, timeline: Timeline) -> bool:
     Then the deadline that fired is the one set before the relax.
     A timeout that the relaxed timeout let through is a real failure, even if the
     client relaxed the connection again later.
-    The hooks of instrument_notifications() record the attempts and the
-    relaxations.
+    The hooks of instrument() record the attempts.
+    The hooks of instrument_notifications() record the relaxations.
     """
     if error.error_type != "TimeoutError" or not error.timeouts:
         return False
@@ -413,24 +436,44 @@ def is_best_effort_timeout(error: CommandError, timeline: Timeline) -> bool:
     return all(timed_out_before_relaxed_deadline(a) for a in error.timeouts)
 
 
+def _notified_before_timeout(attempt: TimedOutAttempt, timeline: Timeline) -> bool:
+    """Whether a maintenance notification relaxed the connection of attempt during
+    its operation, before the attempt timed out."""
+    start = next(
+        (s for s, e in timeline.transition_windows() if s <= attempt.at <= e),
+        timeline.started,
+    )
+    return any(
+        start <= relax.at <= attempt.at
+        for relax in relaxations.get(id(attempt.connection), ())
+    )
+
+
+def _unnotified(error: CommandError, timeline: Timeline) -> bool:
+    """Whether every attempt of error timed out before a maintenance notification
+    reached its connection: the server paused traffic without notifying first."""
+    return bool(error.timeouts) and not any(
+        _notified_before_timeout(attempt, timeline) for attempt in error.timeouts
+    )
+
+
 def _describe_error(error: CommandError, timeline: Timeline) -> str:
     """The error, with its timed-out attempts and when their connections were
-    relaxed and to which timeout, in seconds after the timeline started."""
+    relaxed and to which timeout, in wall-clock time (see clock)."""
     description = f"{error.command} {error.error_type}: {error.message}"
     for attempt in error.timeouts:
-        sent = (
-            "never"
-            if attempt.sent is None
-            else f"{attempt.sent - timeline.started:.1f}s"
-        )
+        sent = "never" if attempt.sent is None else clock(attempt.sent)
         relaxed = [
-            f"{relax.at - timeline.started:.1f}s to {relax.timeout}s"
+            f"{clock(relax.at)} to {relax.timeout}s"
             for relax in relaxations.get(id(attempt.connection), ())
         ]
         description += (
-            f" (sent {sent}, timed out {attempt.at - timeline.started:.1f}s, "
-            f"connection relaxed at {relaxed or 'never'})"
+            f" (sent {sent}, timed out {clock(attempt.at)}, "
+            f"connection relaxed at {relaxed or 'never'}"
         )
+        if not _notified_before_timeout(attempt, timeline):
+            description += ", no maintenance notification before the timeout"
+        description += ")"
     return description
 
 
@@ -501,18 +544,25 @@ def validate_errors_with_notifications(
         f"the client relaxed their connection: "
         + "; ".join(_describe_error(e, timeline) for e in rejected[:5])
     )
+    unnotified = sum(1 for e in recovered_rejected if _unnotified(e, timeline))
     assert not recovered_rejected, (
         f"{len(recovered_rejected)} command(s) timed out during the maintenance "
         f"windows, besides the commands in flight when the client relaxed their "
-        f"connection, and succeeded only on the retry: "
+        f"connection, and succeeded only on the retry. "
+        + (
+            f"{unnotified} of them timed out before any maintenance notification "
+            f"reached their connection: the server paused traffic without "
+            f"notifying the client first. "
+            if unnotified
+            else ""
+        )
         + "; ".join(_describe_error(e, timeline) for e in recovered_rejected[:5])
     )
     assert not connect_timeouts, (
         f"{len(connect_timeouts)} connect(s) timed out during the maintenance "
         f"windows: "
         + "; ".join(
-            f"{event.address} at {event.at - timeline.started:.1f}s"
-            for event in connect_timeouts[:5]
+            f"{event.address} at {clock(event.at)}" for event in connect_timeouts[:5]
         )
     )
 
@@ -586,7 +636,7 @@ def validate_connections(
     peak, peak_at = monitor.peak_second("dial", after_warmup, end, expected_dials)
     assert peak <= MAX_DIALS_PER_SECOND, (
         f"{peak} new connections in one second (at most {MAX_DIALS_PER_SECOND}), "
-        f"at {peak_at - timeline.started:.1f}s, in "
+        f"at {clock(peak_at)}, in "
         f"{', '.join(phases_at(timeline, peak_at)) or 'no phase'}: "
         + second_activity(monitor, peak_at)
     )
@@ -762,7 +812,7 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     for snapshot in run:
         assert snapshot.open_sockets <= total_limit, (
             f"The client held {snapshot.open_sockets} connections at "
-            f"{snapshot.at - timeline.started:.1f}s, more than the "
+            f"{clock(snapshot.at)}, more than the "
             f"{baseline} it held after the warm-up, plus the {missing} the workers "
             f"still lacked, plus up to {joining} to the added nodes, plus "
             f"{TOTAL_CONNECTION_SLACK}"
@@ -770,7 +820,7 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
         crowded = {n: c for n, c in snapshot.sockets.items() if c > node_limit}
         assert not crowded, (
             f"The client held more than {node_limit} connections to a node at "
-            f"{snapshot.at - timeline.started:.1f}s: {crowded}"
+            f"{clock(snapshot.at)}: {crowded}"
         )
 
     low = min(s.open_sockets for s in steady)
@@ -828,7 +878,7 @@ def validate_slot_coverage(monitor: ClientMonitor, timeline: Timeline):
             continue
         assert snapshot.mapped_slots == REDIS_CLUSTER_HASH_SLOTS, (
             f"The client mapped {snapshot.mapped_slots} of {REDIS_CLUSTER_HASH_SLOTS} "
-            f"slots at {snapshot.at - timeline.started:.1f}s"
+            f"slots at {clock(snapshot.at)}"
         )
 
 
@@ -926,14 +976,26 @@ def validate_auth_outage(
 ):
     """The client rides out the AUTH outage without a reconnect loop.
 
-    The outage really happened for the client, the rejected handshakes stay within
-    what the app's commands need, and once AUTH works again the node gets only the
-    connections the app needs. Each command the app routes to the node while it
-    rejects AUTH dials it once and fails, so the app's command rate sets the dials
-    to it per second, and validate_connections leaves them out
-    (AuthOutage.expected_dial). A reconnect loop shows instead as more rejected
-    handshakes than failed commands. A topology refresh may try the node too and
-    fail over to the next one, so the handshakes a refresh makes are not counted.
+    The outage really happened for the client.
+    The rejected handshakes stay within what the app's commands need.
+    Once AUTH works again, the node gets only the connections the app needs.
+
+    Each command the app routes to the node while it rejects AUTH dials it and
+    fails.
+    So the app's command rate sets the dials to it per second, and
+    validate_connections leaves them out (AuthOutage.expected_dial).
+    A command sent once dials the node once.
+    A pipeline dials it once for each command it sends: a cluster pipeline sends
+    its commands again one at a time after a failed attempt, and raises only the
+    first error.
+    AuthOutage counts the rejected handshakes of each app command.
+
+    A reconnect loop shows instead in one of two ways:
+    - handshakes that no failed command made: the client redials on its own.
+    - a command with more rejected handshakes than the commands it sends.
+
+    A topology refresh may try the node too and fail over to the next one.
+    So the handshakes a refresh makes are not counted.
     """
     started, ended = outage.started(monitor), outage.ended(monitor)
     assert started is not None and ended is not None, (
@@ -957,6 +1019,14 @@ def validate_auth_outage(
     rejections = [e for e in failed_connects if e.error == AuthenticationError.__name__]
     rejected = [e for e in rejections if not e.in_refresh]
     auth_errors = sum(1 for e in stats.errors if outage.expected_for(monitor, e))
+    # The failed commands whose handshakes the node rejected. A pipeline raises its
+    # first error, which need not be the AuthenticationError.
+    rejected_commands = [
+        e
+        for e in stats.errors
+        if e.auth_rejections and started <= e.at <= ended + TRANSITION_MARGIN
+    ]
+    of_failed_commands = sum(e.auth_rejections for e in rejected_commands)
     peak, peak_at = monitor.peak_second("dial", started, ended)
     logging.info(
         f"AUTH outage on {outage.node} for {monitor.name}: "
@@ -964,15 +1034,28 @@ def validate_auth_outage(
         f"commands and {len(rejections) - len(rejected)} of refreshes, "
         f"{len(failed_connects) - len(rejections)} other failed connects, peak "
         f"{peak} new connections per second, {auth_errors} commands failed with "
-        f"AuthenticationError; rejected by caller: {outage.callers(monitor)}"
+        f"AuthenticationError, {of_failed_commands} rejected handshakes made by "
+        f"{len(rejected_commands)} failed commands; rejected by caller: "
+        f"{outage.callers(monitor)}"
     )
-    assert len(rejected) <= auth_errors, (
+    assert len(rejected) <= of_failed_commands, (
         f"{len(rejected)} rejected handshakes to {outage.node} during the AUTH "
-        f"outage, outside topology refreshes, but only {auth_errors} commands failed "
-        f"with AuthenticationError: the client redials the node on its own. Rejected "
-        f"handshakes by caller: {outage.callers(monitor)}. Peak {peak} new "
-        f"connections per second, {peak_at - started:.1f}s into it: "
+        f"outage, outside topology refreshes, but the commands that failed made "
+        f"only {of_failed_commands} of them: the client redials the node on its "
+        f"own. Rejected handshakes by caller: {outage.callers(monitor)}. Peak "
+        f"{peak} new connections per second, at {clock(peak_at)}: "
         + second_activity(monitor, peak_at)
+    )
+    redialed = [e for e in rejected_commands if e.auth_rejections > e.commands]
+    assert not redialed, (
+        f"{len(redialed)} command(s) had more rejected handshakes to "
+        f"{outage.node} than the commands they send: the client redials the node "
+        f"for the same command. "
+        + "; ".join(
+            f"{e.command} at {clock(e.at)}: {e.auth_rejections} rejected handshakes "
+            f"for {e.commands} command(s), failed with {e.error_type}"
+            for e in redialed[:5]
+        )
     )
     validate_joining_node(monitor, ended, end, outage.node)
 
@@ -1177,7 +1260,7 @@ def connections_kept_expectation(
 
     A command that times out drops its connection.
     Those drops are not counted: the scenario validates the timeouts themselves.
-    Only the hooks of instrument_notifications() record the timeouts.
+    The hooks of instrument() record the timeouts.
     """
 
     def reached(client) -> bool:

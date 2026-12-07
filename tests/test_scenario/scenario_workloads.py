@@ -30,6 +30,7 @@ from tests.test_scenario.scenario_monitor import (
     _now,
     blocking_command,
     bound_to,
+    clock,
     counting_drops,
     tracking_attempts,
 )
@@ -86,9 +87,12 @@ class CommandError:
     command: str
     is_redis_error: bool
     is_transient: bool
-    # The attempts of the command that timed out, recorded only by the hooks of
-    # instrument_notifications()
+    # The attempts of the command that timed out
     timeouts: tuple[TimedOutAttempt, ...] = ()
+    # The handshakes AuthOutage rejected for the command, and how many commands
+    # the call sends: a pipeline may dial a node once for each of them
+    auth_rejections: int = 0
+    commands: int = 1
 
 
 @dataclass
@@ -97,9 +101,9 @@ class WorkloadStats:
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     errors: list[CommandError] = field(default_factory=list)
-    # The commands that succeeded after an attempt of theirs timed out, recorded
-    # only by the hooks of instrument_notifications(). The client's retry ran
-    # them again. Each is a TimeoutError at the time of its last timeout.
+    # The commands that succeeded after an attempt of theirs timed out. The
+    # client's retry ran them again. Each is a TimeoutError at the time of its
+    # last timeout.
     recovered: list[CommandError] = field(default_factory=list)
     ok_per_second: dict[int, int] = field(default_factory=lambda: defaultdict(int))
     started_at: float = field(default_factory=_now)
@@ -122,6 +126,8 @@ class WorkloadStats:
         command: str,
         error: BaseException,
         timeouts: list[TimedOutAttempt] | None = None,
+        auth_rejections: int = 0,
+        commands: int = 1,
     ):
         is_transient = isinstance(error, (ConnectionError, TimeoutError)) and not (
             isinstance(error, AuthenticationError)
@@ -135,6 +141,8 @@ class WorkloadStats:
             isinstance(error, RedisError),
             is_transient,
             tuple(timeouts or ()),
+            auth_rejections,
+            commands,
         )
         with self.lock:
             self.errors.append(entry)
@@ -285,17 +293,19 @@ class MixedWorkload(Workload):
                 continue
         if iteration % 5 == 4:
             try:
-                run("EXISTS", lambda c: c.exists(*keys))
+                # A cluster client sends one EXISTS for each key's slot
+                run("EXISTS", lambda c: c.exists(*keys), commands=len(keys))
                 run("PING", lambda c: c.ping())
+                pipe_keys = keys[:3]
 
                 def pipeline(c):
                     pipe = c.pipeline(transaction=False)
-                    for key in keys[:3]:
+                    for key in pipe_keys:
                         pipe.set(f"{key}:pipe", "value")
                         pipe.get(f"{key}:pipe")
                     return pipe.execute()
 
-                run("PIPELINE", pipeline)
+                run("PIPELINE", pipeline, commands=2 * len(pipe_keys))
             except Exception:
                 pass
 
@@ -366,11 +376,10 @@ def describe_duplicates(
     remaining: list[str],
     queues: QueueStats,
     monitor: ClientMonitor | None = None,
-    since: float = 0.0,
 ) -> str:
     """For each duplicate of queue (see duplicates): where it was found, and its
     RPUSH and BLPOPs, with what the client did to its connections meanwhile.
-    Times are in seconds after since.
+    Times are wall-clock times (see clock).
 
     A push the client sent again after a dropped connection is allowed for.
     A value popped twice, or popped and still queued, then points at a pop the
@@ -387,12 +396,12 @@ def describe_duplicates(
             f"RPUSH {'acknowledged' if acked else 'raised'}"
         )
         if push is not None:
-            report += f" at {push[0] - since:.2f}-{push[1] - since:.2f}s"
+            report += f" at {clock(push[0])}-{clock(push[1])}"
             if monitor is not None:
                 report += f" ({_activity(monitor, *push)})"
         for popped_value, start, end in queues.pop_spans[queue]:
             if popped_value == value:
-                report += f"; BLPOP at {start - since:.2f}-{end - since:.2f}s"
+                report += f"; BLPOP at {clock(start)}-{clock(end)}"
                 if monitor is not None:
                     report += f" ({_activity(monitor, start, end)})"
         reports.append(report)
@@ -404,11 +413,10 @@ def validate_queue(
     remaining: list[str],
     queues: QueueStats,
     monitor: ClientMonitor | None = None,
-    since: float = 0.0,
 ) -> str | None:
     """Check one queue of the blocking workload. Returns the problem, if any.
 
-    monitor and since only add detail to the report of a duplicate; see
+    monitor only adds detail to the report of a duplicate; see
     describe_duplicates.
     """
     pushed = queues.pushed[queue]
@@ -419,7 +427,7 @@ def validate_queue(
             f"{queue}: a value was popped or queued more times than its push may "
             f"have run, so the server lost a pop or a push ran twice without a "
             f"dropped connection that explains it: "
-            + describe_duplicates(queue, remaining, queues, monitor, since)
+            + describe_duplicates(queue, remaining, queues, monitor)
         )
     seen = set(popped) | set(remaining)
     unknown = seen - maybe_pushed
@@ -519,9 +527,7 @@ class BlockingWorkload(Workload):
                 v.decode() if isinstance(v, bytes) else v
                 for v in app.client.lrange(queue, 0, -1)
             ]
-            problem = validate_queue(
-                queue, remaining, queues, app.monitor, app.stats.started_at
-            )
+            problem = validate_queue(queue, remaining, queues, app.monitor)
             if problem:
                 problems.append(problem)
         assert not problems, "; ".join(problems[:5])
@@ -573,7 +579,17 @@ class ScenarioApp:
             thread.join()
         self._threads = []
 
-    def run(self, command: str, call: Callable[[Redis | RedisCluster], Any]):
+    def run(
+        self,
+        command: str,
+        call: Callable[[Redis | RedisCluster], Any],
+        commands: int = 1,
+    ):
+        """Run call as the app's command named command.
+
+        commands is how many commands call sends: more than one for a pipeline,
+        which a cluster client may send one at a time.
+        """
         with tracking_attempts() as attempts:
             try:
                 result = call(self.client)
@@ -582,7 +598,9 @@ class ScenarioApp:
                 self.stats.ok()
                 return result
             except Exception as e:
-                self.stats.failed(command, e, attempts.timed_out)
+                self.stats.failed(
+                    command, e, attempts.timed_out, attempts.auth_rejections, commands
+                )
                 raise
 
     def counted(
