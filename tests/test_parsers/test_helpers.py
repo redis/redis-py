@@ -11,7 +11,6 @@ from redis._parsers.helpers import (
     parse_client_info,
     parse_client_list,
     parse_cluster_slot_stats,
-    parse_cluster_slot_stats_unified,
     parse_command,
     parse_function_stats_resp3_to_resp2_legacy,
     parse_function_stats_unified,
@@ -25,6 +24,7 @@ from redis._parsers.helpers import (
     zset_score_pairs_resp3_to_resp2_legacy,
     zset_score_pairs_resp3_to_resp2_legacy_flat,
 )
+from redis._parsers.response_callbacks import get_response_callbacks
 
 
 @pytest.mark.fixed_client
@@ -357,31 +357,43 @@ def test_parse_memory_stats_unified_converts_doubles_to_floats():
 
 
 @pytest.mark.fixed_client
-def test_parse_cluster_slot_stats_matches_the_resp3_reply():
+def test_parse_cluster_slot_stats_gives_one_shape_for_both_wire_formats():
     resp2 = [
-        [0, [b"key-count", 0, b"cpu-usec", 12]],
-        [1, [b"key-count", 3, b"cpu-usec", 0]],
+        [7, [b"key-count", 2, b"cpu-usec", 12]],
+        [3, [b"key-count", 0, b"cpu-usec", 0]],
     ]
     resp3 = [
-        [0, {b"key-count": 0, b"cpu-usec": 12}],
-        [1, {b"key-count": 3, b"cpu-usec": 0}],
+        [7, {b"key-count": 2, b"cpu-usec": 12}],
+        [3, {b"key-count": 0, b"cpu-usec": 0}],
     ]
+    # decode_responses=True decodes the statistic names on the wire already
+    resp2_decoded = [
+        [7, ["key-count", 2, "cpu-usec", 12]],
+        [3, ["key-count", 0, "cpu-usec", 0]],
+    ]
+    resp3_decoded = [
+        [7, {"key-count": 2, "cpu-usec": 12}],
+        [3, {"key-count": 0, "cpu-usec": 0}],
+    ]
+    expected = {
+        7: {"key-count": 2, "cpu-usec": 12},
+        3: {"key-count": 0, "cpu-usec": 0},
+    }
 
-    assert parse_cluster_slot_stats(resp2) == resp3
-    # decode_responses=True gives str statistic names, which are kept
-    assert parse_cluster_slot_stats([[0, ["key-count", 0]]]) == [[0, {"key-count": 0}]]
-    assert parse_cluster_slot_stats([]) == []
+    for reply in (resp2, resp3, resp2_decoded, resp3_decoded):
+        parsed = parse_cluster_slot_stats(reply)
+        assert parsed == expected
+        # The slots keep the order the server sent them in
+        assert list(parsed) == [7, 3]
+    assert parse_cluster_slot_stats([]) == {}
 
 
 @pytest.mark.fixed_client
-def test_parse_cluster_slot_stats_unified_is_protocol_independent():
-    resp2 = [[5, [b"key-count", 2, b"network-bytes-in", 64]]]
-    resp3 = [[5, {b"key-count": 2, b"network-bytes-in": 64}]]
-    expected = [[5, {"key-count": 2, "network-bytes-in": 64}]]
-
-    assert parse_cluster_slot_stats_unified(resp2) == expected
-    assert parse_cluster_slot_stats_unified(resp3) == expected
-    assert parse_cluster_slot_stats_unified([]) == []
+@pytest.mark.parametrize("protocol", [2, 3, None])
+@pytest.mark.parametrize("legacy_responses", [True, False])
+def test_cluster_slot_stats_uses_one_callback_in_every_mode(protocol, legacy_responses):
+    callbacks = get_response_callbacks(protocol, legacy_responses)
+    assert callbacks["CLUSTER SLOT-STATS"] is parse_cluster_slot_stats
 
 
 # pairs_to_dict / pairs_to_dict_typed turn a flat [k1, v1, k2, v2] reply into a

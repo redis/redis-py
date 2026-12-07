@@ -1125,8 +1125,9 @@ class ClusterManagementCommands(ManagementCommands):
                 slot order, an ``orderby`` query ordered by the statistic and cut to
                 ``limit``.
 
-        Returns a list of ``[slot, statistics]`` pairs, where ``statistics`` maps each
-        statistic name to its value.
+        Returns a dict that maps each slot to its statistics, a dict of statistic
+        name to value. The names are ``str`` whatever the protocol,
+        ``legacy_responses`` and ``decode_responses`` settings.
 
         For more information see https://redis.io/commands/cluster-slot-stats
         """

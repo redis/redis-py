@@ -1792,31 +1792,21 @@ def parse_cluster_links_resp3_to_resp2_legacy(response, **options):
 
 
 def parse_cluster_slot_stats(response, **options):
-    """RESP2-wire CLUSTER SLOT-STATS → ``[[slot, {statistic: value, …}], …]``.
+    """CLUSTER SLOT-STATS → ``{slot: {statistic: value, …}, …}`` in every mode.
 
-    Each slot's statistics arrive as a flat ``[name, value, …]`` list; pair
-    them into a ``dict`` so the Python shape matches the RESP3 map reply. The
-    statistic names keep the connection's decoding.
+    Each slot's statistics arrive as a flat ``[name, value, …]`` list on RESP2
+    and as a map on RESP3. Both become a ``dict`` with ``str`` statistic names,
+    whatever the protocol, ``legacy_responses`` and ``decode_responses``, and
+    the slots keep the order the server sent them in.
     """
-    return [[slot, pairs_to_dict(stats)] for slot, stats in response]
-
-
-def parse_cluster_slot_stats_unified(response, **options):
-    """CLUSTER SLOT-STATS → unified ``[[slot, {statistic: value, …}], …]``.
-
-    Accepts either RESP2 wire (flat ``[name, value, …]`` statistics) or RESP3
-    wire (a map per slot). Both are normalised to a ``dict`` with string
-    statistic names.
-    """
-    return [
-        [
-            slot,
+    return {
+        slot: (
             {str_if_bytes(name): value for name, value in stats.items()}
             if isinstance(stats, dict)
-            else pairs_to_dict(stats, decode_keys=True),
-        ]
+            else pairs_to_dict(stats, decode_keys=True)
+        )
         for slot, stats in response
-    ]
+    }
 
 
 def string_keys_to_dict(key_string, callback):

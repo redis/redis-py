@@ -200,7 +200,8 @@ def parse_pubsub_numsub(command, res, **options):
 
 def parse_cluster_slot_stats_result(command, res, **options):
     """
-    Merge the CLUSTER SLOT-STATS replies of several nodes into one list.
+    Merge the ``{slot: statistics}`` CLUSTER SLOT-STATS replies of several nodes
+    into one.
 
     Each primary reports only the slots it serves. An ``orderby`` query, as
     ``cluster_slot_stats`` passes it, is ordered the way the server orders it - by that
@@ -213,28 +214,21 @@ def parse_cluster_slot_stats_result(command, res, **options):
     if len(res) == 1:
         return next(iter(res.values()))
 
-    stats = list(chain.from_iterable(res.values()))
+    stats = [entry for reply in res.values() for entry in reply.items()]
     orderby = options.get("orderby")
     if orderby is None:
         stats.sort(key=lambda entry: entry[0])
-        return stats
+        return dict(stats)
 
-    # The statistic names keep the connection's decoding, while the server matches
-    # ``orderby`` case-insensitively
+    # The server matches ``orderby`` case-insensitively
     name = str_if_bytes(orderby).lower()
-    raw_name = name.encode()
-
-    def statistic(entry):
-        values = entry[1]
-        return values[name] if name in values else values[raw_name]
-
     if options.get("asc"):
-        stats.sort(key=lambda entry: (statistic(entry), entry[0]))
+        stats.sort(key=lambda entry: (entry[1][name], entry[0]))
     else:
-        stats.sort(key=lambda entry: (-statistic(entry), entry[0]))
+        stats.sort(key=lambda entry: (-entry[1][name], entry[0]))
 
     limit = options.get("limit")
-    return stats if limit is None else stats[:limit]
+    return dict(stats if limit is None else stats[:limit])
 
 
 def _first_successful_reply(res: Dict[str, Any]) -> Any:

@@ -107,6 +107,7 @@ from redis.himport import HIMPORT_SET
 from redis.maint_notifications import MaintNotificationsConfig
 from redis.utils import HIREDIS_AVAILABLE, str_if_bytes
 from tests.test_cluster import (
+    _SLOT_STATS_MODES,
     _SPIN_LIBRARY,
     _busy_node,
     _keys_on_every_shard,
@@ -5943,12 +5944,11 @@ class TestClusterRedisCommands:
             start_slot=0, end_slot=REDIS_CLUSTER_HASH_SLOTS - 1
         )
 
-        counts = _slot_key_counts(r, stats)
-        assert [entry[0] for entry in counts] == list(range(REDIS_CLUSTER_HASH_SLOTS))
-        assert counts[slot] == (slot, 1)
-        assert await r.cluster_slot_stats(start_slot=slot, end_slot=slot) == [
-            stats[slot]
-        ]
+        assert list(stats) == list(range(REDIS_CLUSTER_HASH_SLOTS))
+        assert stats[slot]["key-count"] == 1
+        assert await r.cluster_slot_stats(start_slot=slot, end_slot=slot) == {
+            slot: stats[slot]
+        }
 
     @skip_if_redis_enterprise()
     @skip_if_server_version_lt("8.2.0")
@@ -5964,12 +5964,44 @@ class TestClusterRedisCommands:
         # Each shard answers with its own best slots; they are merged and cut to the
         # limit, as one node serving every slot would answer
         top = await r.cluster_slot_stats(orderby="key-count", limit=len(expected) - 1)
-        assert _slot_key_counts(r, top) == expected[:-1]
+        assert _slot_key_counts(top) == expected[:-1]
         bottom = await r.cluster_slot_stats(orderby="key-count", limit=2, asc=True)
-        assert _slot_key_counts(r, bottom) == [(empty[0], 0), (empty[1], 0)]
+        assert _slot_key_counts(bottom) == [(empty[0], 0), (empty[1], 0)]
         every_slot = await r.cluster_slot_stats(orderby="key-count")
         assert len(every_slot) == REDIS_CLUSTER_HASH_SLOTS
-        assert _slot_key_counts(r, every_slot[: len(expected)]) == expected
+        assert _slot_key_counts(every_slot)[: len(expected)] == expected
+
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.2.0")
+    async def test_cluster_slot_stats_same_reply_in_every_mode(
+        self, request: FixtureRequest, r: RedisCluster
+    ) -> None:
+        # A slot on every shard, holding 1, 2, 3, ... keys
+        expected = {}
+        for count, key in enumerate(_keys_on_every_shard(r, "slot-stats"), start=1):
+            await r.mset({f"{key}{index}": index for index in range(count)})
+            expected[r.keyslot(key)] = count
+
+        url = request.config.getoption("--redis-url")
+        replies = []
+        for mode in _SLOT_STATS_MODES:
+            async with RedisCluster.from_url(url, **mode) as client:
+                slot_range = await client.cluster_slot_stats(
+                    start_slot=0, end_slot=REDIS_CLUSTER_HASH_SLOTS - 1
+                )
+                top = await client.cluster_slot_stats(
+                    orderby="key-count", limit=len(expected)
+                )
+            # The order of the slots is part of the reply, so compare the items
+            replies.append((list(slot_range.items()), list(top.items())))
+
+        slot_range, top = replies[0]
+        assert all(isinstance(name, str) for _, stats in slot_range for name in stats)
+        assert [(slot, stats["key-count"]) for slot, stats in top] == sorted(
+            expected.items(), key=lambda entry: (-entry[1], entry[0])
+        )
+        for mode, reply in zip(_SLOT_STATS_MODES[1:], replies[1:]):
+            assert reply == replies[0], mode
 
     @skip_if_redis_enterprise()
     @skip_if_server_version_lt("8.2.0")
@@ -5981,9 +6013,9 @@ class TestClusterRedisCommands:
         stats = await r.cluster_slot_stats(
             orderby="key-count", limit=1, target_nodes=node
         )
-        assert _slot_key_counts(r, stats) == [(r.keyslot(key), 1)]
+        assert _slot_key_counts(stats) == [(r.keyslot(key), 1)]
         served = await r.cluster_slot_stats(orderby="key-count", target_nodes=node)
-        assert {entry[0] for entry in served} == {
+        assert set(served) == {
             slot
             for slot in range(REDIS_CLUSTER_HASH_SLOTS)
             if r.nodes_manager.get_node_from_slot(slot).name == node.name
