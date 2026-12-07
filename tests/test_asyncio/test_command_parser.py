@@ -137,6 +137,7 @@ class TestAsyncCommandParser:
 
     @skip_if_server_version_lt("8.10.0")
     @pytest.mark.asyncio
+    @skip_if_redis_enterprise()
     async def test_get_command_policies_json_debug_movablekeys_stays_keyed(self, r):
         """
         From 8.10, JSON.DEBUG is ``movablekeys`` and its key is only in the key specs, as
