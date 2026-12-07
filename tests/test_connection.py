@@ -806,6 +806,25 @@ def test_socket_buffer_read_reply_split_across_recv_calls(length):
 
 
 @pytest.mark.fixed_client
+@pytest.mark.parametrize("length", [100, 4097, 70000])
+def test_socket_buffer_read_replies_already_buffered(length):
+    # MGET and pipelines: every reply is in the buffer before it is read
+    first = bytes(range(256)) * (length // 256) + b"x" * (length % 256)
+    second = first[::-1]
+    stream = b"$%d\r\n%s\r\n$%d\r\n%s\r\n" % (length, first, length, second)
+    sock = Mock()
+    sock.recv.side_effect = [stream]
+    socket_buffer = SocketBuffer(sock, socket_read_size=65536, socket_timeout=None)
+
+    assert socket_buffer.readline() == b"$%d" % length
+    assert socket_buffer.read(length) == first
+    assert socket_buffer.readline() == b"$%d" % length
+    assert socket_buffer.read(length) == second
+    assert socket_buffer.unread_bytes() == 0
+    assert sock.recv.call_count == 1
+
+
+@pytest.mark.fixed_client
 def test_socket_buffer_read_reports_concurrent_close_as_connection_error():
     """
     A close that lands while the read is blocked in recv reports a gone connection.

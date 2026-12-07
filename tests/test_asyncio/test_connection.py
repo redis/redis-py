@@ -336,6 +336,25 @@ async def test_async_resp_read_response_raises_after_disconnect(parser_class):
     assert stream.read_called is False
 
 
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("length", [100, 4097, 70000])
+@pytest.mark.parametrize("split", [2, 3000, -3, -2, -1])
+@pytest.mark.parametrize("parser_class", [_AsyncRESP2Parser, _AsyncRESP3Parser])
+async def test_async_resp_read_reply_split_across_reads(parser_class, split, length):
+    # the parser has part of the reply and reads the rest from the stream
+    reply = bytes(range(256)) * (length // 256) + b"x" * (length % 256)
+    frame = b"$%d\r\n" % length + reply + b"\r\n"
+    split = split if split > 0 else len(frame) + split
+    stream = asyncio.StreamReader()
+    stream.feed_data(frame[split:] + b"+next\r\n")
+    parser = parser_class(socket_read_size=65536)
+    parser.on_connect(types.SimpleNamespace(_reader=stream, encoder=mock.Mock()))
+    parser._buffer = frame[:split]
+
+    assert await parser.read_response(disable_decoding=True) == reply
+    assert await parser.read_response(disable_decoding=True) == b"next"
+
+
 # A burst of consecutive push frames ahead of a reply, far more than the default
 # recursion limit allows. Client-side cache invalidations arrive one per key, so
 # writes to many cached keys while a command is in flight queue that many frames
