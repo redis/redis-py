@@ -246,9 +246,9 @@ _BLOCK_TIME_SPECS: dict[str, tuple[int | None, float]] = {
 # The same table keyed by both spellings a command name is sent with, upper and lower
 # case. Every command is checked against it before its reply is read, so a command that
 # does not block costs one dict lookup on the name as sent, with no normalisation. A
-# name in mixed case, or sent as bytes, is not found and keeps ``socket_timeout``. The
-# table holds no bytes keys: an ASCII str and its bytes hash alike, so the two would be
-# compared, which ``python -b`` reports as a BytesWarning.
+# name in mixed case, or sent as bytes, keeps ``socket_timeout``. The table holds no bytes
+# keys, and callers look up only a str: an ASCII str and its bytes hash alike, so the two
+# would be compared, which ``python -bb`` turns into an error.
 _BLOCK_TIME_ARGUMENTS: Mapping[str, tuple[int | None, float]] = MappingProxyType(
     {
         spelling: spec
@@ -269,8 +269,8 @@ def _upper_token(arg: object) -> str | None:
 def _block_time_seconds(args: tuple) -> float | None:
     """Return the block time a command carries, in seconds.
 
-    Callers on the command path check ``args[0] in _BLOCK_TIME_ARGUMENTS`` first, so
-    a command that does not block never reaches this function.
+    Callers on the command path look the command name up in ``_BLOCK_TIME_ARGUMENTS``
+    first, so a command that does not block never reaches this function.
 
     Args:
         args: The command as ``execute_command`` receives it, name first.

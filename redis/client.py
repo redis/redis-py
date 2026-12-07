@@ -914,7 +914,10 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             conn,
             command_name,
             _block_time=(
-                _block_time_seconds(args) if args[0] in _BLOCK_TIME_ARGUMENTS else None
+                _block_time_seconds(args)
+                if isinstance(command_name, str)
+                and command_name in _BLOCK_TIME_ARGUMENTS
+                else None
             ),
             **options,
         )

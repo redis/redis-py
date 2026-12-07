@@ -16,12 +16,14 @@ from tests.test_blocking_command_timeouts import (
     CASE_PARAMS,
     FREEZE_AT,
     FREEZE_TIME,
+    HUGE_BLOCK_TIME,
     NEXT,
     SOCKET_TIMEOUT,
     SRC,
     TRACKED,
     UNBLOCK_DELAY,
     UNBLOCK_PARAMS,
+    BytesName,
     _flatten,
 )
 
@@ -110,6 +112,22 @@ class TestBlockTimeLongerThanSocketTimeout:
         r = await self._client(create_redis, protocol, socket_timeout=None)
         assert await r.blpop(SRC, timeout=BLOCK_TIME) is None
 
+    async def test_block_time_beyond_the_socket_timeout_range(
+        self, create_redis, protocol
+    ):
+        r = await self._client(create_redis, protocol)
+        await r.rpush(SRC, "v")
+        assert _flatten(await r.blpop(SRC, timeout=HUGE_BLOCK_TIME)) == [SRC, "v"]
+        await _assert_next_command_gets_its_own_reply(r)
+
+    @pytest.mark.onlynoncluster
+    async def test_bytes_command_name_is_not_compared_with_str(
+        self, create_redis, protocol
+    ):
+        r = await self._client(create_redis, protocol)
+        assert await r.execute_command(BytesName(b"WAIT"), 0, 0) >= 0
+        await _assert_next_command_gets_its_own_reply(r)
+
 
 @pytest.mark.fixed_client
 @pytest.mark.onlynoncluster
@@ -145,7 +163,7 @@ class TestRelaxedTimeoutDuringBlock:
         tasks = [
             asyncio.create_task(_after(0.05, helper.set, TRACKED, "changed")),
             asyncio.create_task(
-                _after(FREEZE_AT, helper.execute_command, "DEBUG", "SLEEP", 0.8)
+                _after(FREEZE_AT, helper.execute_command, "DEBUG", "SLEEP", FREEZE_TIME)
             ),
         ]
         try:
@@ -156,7 +174,7 @@ class TestRelaxedTimeoutDuringBlock:
 
     async def test_relaxation_does_not_cut_the_block_short(self, create_redis):
         r = await self._client(create_redis, retry=Retry(NoBackoff(), 0))
-        await self._relax_on_push(r, relaxed_timeout=0.05)
+        await self._relax_on_push(r, relaxed_timeout=0.2)
         helper = await self._client(create_redis, flushdb=False, socket_timeout=10)
         # The relaxed timeout runs out long before the data is pushed, but only
         # starts once the block ends.

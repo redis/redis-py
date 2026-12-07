@@ -1678,7 +1678,8 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
                             )
                         finally:
                             self._active_read_timeout = None
-                            self._active_read_block_end = None
+                            if _block_time is not None:
+                                self._active_read_block_end = None
                 else:
                     async with timeout_context:
                         response = await self._read_response_from_parser(

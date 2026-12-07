@@ -22,14 +22,16 @@ from redis.retry import Retry
 
 from .conftest import _get_client
 
-SOCKET_TIMEOUT = 0.1
-BLOCK_TIME = 0.4
+# The server ends a block up to 1/hz late, 100 ms by default, so SOCKET_TIMEOUT has to
+# leave room for that on top of a slow CI machine.
+SOCKET_TIMEOUT = 0.25
+BLOCK_TIME = 0.6
 # Unblocks the command after SOCKET_TIMEOUT has passed, and before BLOCK_TIME ends.
-UNBLOCK_DELAY = 0.25
+UNBLOCK_DELAY = 0.4
 # The server is frozen from FREEZE_AT for FREEZE_TIME, so the reply arrives just after
 # the deadline, BLOCK_TIME + SOCKET_TIMEOUT.
 FREEZE_AT = 0.1
-FREEZE_TIME = 0.6
+FREEZE_TIME = 1
 # More replicas than any test topology has, so WAIT always blocks.
 WAIT_REPLICAS = 1024
 
@@ -37,6 +39,19 @@ WAIT_REPLICAS = 1024
 SRC = "{blocking}src"
 NEXT = "{blocking}next"
 TRACKED = "{blocking}tracked"
+
+# Valid for the server, and more seconds than a socket timeout can hold.
+HUGE_BLOCK_TIME = 10**10
+
+
+class BytesName(bytes):
+    """A command name that fails when compared with a str, as under ``python -bb``."""
+
+    __hash__ = bytes.__hash__
+
+    def __eq__(self, other):
+        assert not isinstance(other, str), "bytes command name compared with a str"
+        return super().__eq__(other)
 
 
 def _flatten(reply: Any) -> list:
@@ -193,6 +208,18 @@ class TestBlockTimeLongerThanSocketTimeout:
         r = self._client(request, protocol, socket_timeout=None)
         assert r.blpop(SRC, timeout=BLOCK_TIME) is None
 
+    def test_block_time_beyond_the_socket_timeout_range(self, request, protocol):
+        r = self._client(request, protocol)
+        r.rpush(SRC, "v")
+        assert _flatten(r.blpop(SRC, timeout=HUGE_BLOCK_TIME)) == [SRC, "v"]
+        _assert_next_command_gets_its_own_reply(r)
+
+    @pytest.mark.onlynoncluster
+    def test_bytes_command_name_is_not_compared_with_str(self, request, protocol):
+        r = self._client(request, protocol)
+        assert r.execute_command(BytesName(b"WAIT"), 0, 0) >= 0
+        _assert_next_command_gets_its_own_reply(r)
+
 
 @pytest.mark.fixed_client
 @pytest.mark.onlynoncluster
@@ -240,7 +267,9 @@ class TestRelaxedTimeoutDuringBlock:
         # deadline, BLOCK_TIME + SOCKET_TIMEOUT, but not past BLOCK_TIME + 2.
         timers = [
             self._after(0.05, helper.set, TRACKED, "changed"),
-            self._after(FREEZE_AT, helper.execute_command, "DEBUG", "SLEEP", 0.8),
+            self._after(
+                FREEZE_AT, helper.execute_command, "DEBUG", "SLEEP", FREEZE_TIME
+            ),
         ]
         try:
             assert r.blpop(SRC, timeout=BLOCK_TIME) is None
@@ -251,7 +280,7 @@ class TestRelaxedTimeoutDuringBlock:
 
     def test_relaxation_does_not_cut_the_block_short(self, request):
         r = self._client(request, retry=Retry(NoBackoff(), 0))
-        self._relax_on_push(r, relaxed_timeout=0.05)
+        self._relax_on_push(r, relaxed_timeout=0.2)
         helper = self._client(request, flushdb=False, socket_timeout=10)
         # The relaxed timeout runs out long before the data is pushed, but only
         # starts once the block ends.

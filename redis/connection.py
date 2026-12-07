@@ -181,6 +181,11 @@ def add_debug_log_for_connection_failure(
         )
 
 
+# The longest timeout, in seconds, that a socket wait can hold: poll() takes a C int of
+# milliseconds. Above it, ``settimeout`` raises OverflowError or the wait is truncated.
+_MAX_SOCKET_TIMEOUT = (2**31 - 1) // 1000
+
+
 class HiredisRespSerializer:
     def __init__(self, fallback=None, encode=None):
         self._fallback = fallback
@@ -384,12 +389,6 @@ class MaintNotificationsAbstractConnection:
 
     All logic related to maintenance notifications is encapsulated in this class.
     """
-
-    # While the reply to a blocking command is read: when the server stops blocking,
-    # on the ``time.monotonic()`` clock, or ``math.inf`` for a block time of 0.
-    # ``update_current_socket_timeout`` reads it so a relaxed timeout never cuts the
-    # block short. None when no blocking read is in flight.
-    _read_block_end: Optional[float] = None
 
     def __init__(
         self,
@@ -1027,14 +1026,15 @@ class MaintNotificationsAbstractConnection:
         """Return the socket timeout that keeps ``timeout`` past the end of a block.
 
         Outside the reply to a blocking command this is ``timeout`` itself. During
-        one, the read may wait out the rest of the block before ``timeout`` starts.
+        one, the read may wait out the rest of the block before ``timeout`` starts. A
+        sum the socket can't hold is None, no deadline, so the block is not cut short.
         """
-        block_end = self._read_block_end
+        block_end = getattr(self, "_read_block_end", None)
         if block_end is None or timeout is None:
             return timeout
-        if block_end == math.inf:
-            return None
-        return max(block_end - time.monotonic(), 0) + timeout
+        socket_timeout = max(block_end - time.monotonic(), 0) + timeout
+        # Also taken for a block time of 0, whose block end is ``math.inf``.
+        return None if socket_timeout > _MAX_SOCKET_TIMEOUT else socket_timeout
 
     def update_parser_timeout(self, timeout: Optional[float] = None):
         parser = self._get_parser()
@@ -1193,6 +1193,10 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         self._resp2_fallback = False
         self._client_side_caching = False
         self._sock = None
+        # When the server stops blocking, on the ``time.monotonic()`` clock, while the
+        # reply to a blocking command is read: ``math.inf`` for a block time of 0, None
+        # when no such read is in flight. See read_response.
+        self._read_block_end: Optional[float] = None
         self._socket_read_size = socket_read_size
         self._connect_callbacks = []
         self._buffer_cutoff = 6000
@@ -1788,36 +1792,31 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
 
         host_error = self._host_error()
 
+        block_deadline_armed = False
+
         try:
-            try:
+            if _block_time is not None:
                 sock = self._sock
-                if (
-                    _block_time is not None
-                    and sock is not None
-                    and self.socket_timeout is not None
-                ):
+                if sock is not None and self.socket_timeout is not None:
                     # The deadline is armed on the socket, not passed to the parser
                     # as a per-call timeout: the parser arms a per-call timeout
                     # again before every recv, which would undo a relaxation
                     # applied by a maintenance notification during the block.
+                    block_deadline_armed = True
                     self._read_block_end = (
                         time.monotonic() + _block_time if _block_time else math.inf
                     )
                     sock.settimeout(self._timeout_past_block_end(self.socket_timeout))
-                if self.protocol in ["3", 3]:
-                    response = self._parser.read_response(
-                        disable_decoding=disable_decoding,
-                        push_request=push_request,
-                        timeout=timeout,
-                    )
-                else:
-                    response = self._parser.read_response(
-                        disable_decoding=disable_decoding, timeout=timeout
-                    )
-            finally:
-                if self._read_block_end is not None:
-                    self._read_block_end = None
-                    self._restore_socket_timeout()
+            if self.protocol in ["3", 3]:
+                response = self._parser.read_response(
+                    disable_decoding=disable_decoding,
+                    push_request=push_request,
+                    timeout=timeout,
+                )
+            else:
+                response = self._parser.read_response(
+                    disable_decoding=disable_decoding, timeout=timeout
+                )
         except socket.timeout as e:
             if disconnect_on_error:
                 add_debug_log_for_connection_failure(self, e, "reading response")
@@ -1859,6 +1858,10 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
                 add_debug_log_for_connection_failure(self, e, "reading response")
                 self.disconnect()
             raise
+        finally:
+            if block_deadline_armed:
+                self._read_block_end = None
+                self._restore_socket_timeout()
 
         if self.health_check_interval:
             self.next_health_check = time.monotonic() + self.health_check_interval

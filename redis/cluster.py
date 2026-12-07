@@ -2906,7 +2906,8 @@ class RedisCluster(
                         command,
                         _block_time=(
                             _block_time_seconds(args)
-                            if args[0] in _BLOCK_TIME_ARGUMENTS
+                            if isinstance(command, str)
+                            and command in _BLOCK_TIME_ARGUMENTS
                             else None
                         ),
                         **kwargs,
