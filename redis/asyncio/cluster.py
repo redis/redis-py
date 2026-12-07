@@ -2067,18 +2067,17 @@ class RedisCluster(
 
         while ttl > 0:
             ttl -= 1
-            ask_himport = False
+            ask = False
             try:
                 if asking:
                     target_node = self.get_node(*redirect_addr)
-                    if parse_himport_set_args(args) is not None:
-                        # ASKING must sit on the same connection as the SET,
-                        # immediately before it. HIMPORT SET's own executor folds
-                        # ASKING into the SET's packed write after the session setup,
-                        # so don't send it here as a separately pooled command.
-                        ask_himport = True
-                    else:
-                        await target_node.execute_command("ASKING")
+                    # ASKING is a one-shot allowance on the connection that sends
+                    # it, so it must go out on the same connection as the command,
+                    # immediately before it. ClusterNode.execute_command sends it
+                    # on the connection it checks out; sending it here as a
+                    # separately pooled command would grant it to one free
+                    # connection and send the command on another.
+                    ask = True
                     asking = False
                 elif moved:
                     # MOVED occurred and the slots cache was updated,
@@ -2096,7 +2095,7 @@ class RedisCluster(
                     moved = False
 
                 response = await target_node.execute_command(
-                    *args, asking=ask_himport, **kwargs
+                    *args, asking=ask, **kwargs
                 )
                 await self._record_command_metric(
                     command_name=command,
@@ -2883,6 +2882,17 @@ class ClusterNode:
                 return await self._himport_execute_set(
                     connection, key, fieldset_name, values, asking=asking
                 )
+
+            if asking:
+                # ASKING is a one-shot allowance on the connection that sends
+                # it, so it goes out on this connection, and its reply is read,
+                # before the redirected command is sent. Sending it as a
+                # separately pooled command would grant the allowance on one
+                # free connection and send the command on another, and sending
+                # the command in the same write as ASKING would run it even
+                # when ASKING failed. Mirrors the sync client.
+                await connection.send_command("ASKING")
+                await self.parse_response(connection, "ASKING")
 
             # Execute command
             await connection.send_packed_command(connection.pack_command(*args))

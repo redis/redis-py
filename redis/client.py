@@ -1291,32 +1291,39 @@ class PubSub:
             pass
 
     def reset(self) -> None:
-        if self.connection:
-            # Detach before disconnecting: a reader blocked on this connection
-            # in another thread wakes up as soon as the socket is closed, and
-            # its retry must already see that the pubsub no longer owns it.
-            connection, self.connection = self.connection, None
-            connection.disconnect()
-            connection.deregister_connect_callback(self.on_connect)
-            if self.push_handler_func is not None:
-                # The handler is set on the parser of a pooled connection: put
-                # the parser's own back, or the next PubSub that gets this
-                # connection has its messages handed to ours
-                parser = connection._get_parser()
-                if (
-                    getattr(parser, "pubsub_push_handler_func", None)
-                    is self.push_handler_func
-                ):
-                    parser.set_pubsub_push_handler(parser.handle_pubsub_push_response)
-            self.connection_pool.release(connection)
-        self.health_check_response_counter = 0
-        self.channels = {}
-        self.pending_unsubscribe_channels = set()
-        self.shard_channels = {}
-        self.pending_unsubscribe_shard_channels = set()
-        self.patterns = {}
-        self.pending_unsubscribe_patterns = set()
-        self.subscribed_event.clear()
+        # Hold the lock across the teardown, as the async _aclose() does, so a
+        # re-authentication already running on this connection finishes before
+        # it is released, and one that has not started yet sees no connection.
+        with self._lock:
+            if self.connection:
+                # Detach before disconnecting: a reader blocked on this
+                # connection in another thread wakes up as soon as the socket
+                # is closed, and its retry must already see that the pubsub no
+                # longer owns it.
+                connection, self.connection = self.connection, None
+                connection.disconnect()
+                connection.deregister_connect_callback(self.on_connect)
+                if self.push_handler_func is not None:
+                    # The handler is set on the parser of a pooled connection:
+                    # put the parser's own back, or the next PubSub that gets
+                    # this connection has its messages handed to ours
+                    parser = connection._get_parser()
+                    if (
+                        getattr(parser, "pubsub_push_handler_func", None)
+                        is self.push_handler_func
+                    ):
+                        parser.set_pubsub_push_handler(
+                            parser.handle_pubsub_push_response
+                        )
+                self.connection_pool.release(connection)
+            self.health_check_response_counter = 0
+            self.channels = {}
+            self.pending_unsubscribe_channels = set()
+            self.shard_channels = {}
+            self.pending_unsubscribe_shard_channels = set()
+            self.patterns = {}
+            self.pending_unsubscribe_patterns = set()
+            self.subscribed_event.clear()
 
     def close(self) -> None:
         self.reset()
@@ -1364,7 +1371,11 @@ class PubSub:
                 self.connection._parser.set_pubsub_push_handler(self.push_handler_func)
             self._event_dispatcher.dispatch(
                 AfterPubSubConnectionInstantiationEvent(
-                    self.connection, self.connection_pool, ClientType.SYNC, self._lock
+                    self.connection,
+                    self.connection_pool,
+                    ClientType.SYNC,
+                    self._lock,
+                    pubsub=self,
                 )
             )
         connection = self.connection
@@ -2068,10 +2079,13 @@ class Pipeline(Redis):
         self.explicit_transaction = False
 
         # we can safely return the connection to the pool here since we're
-        # sure we're no longer WATCHing anything
+        # sure we're no longer WATCHing anything. Drop self.connection before
+        # releasing it: release() can raise, for example from a listener, and
+        # a pipeline still holding the reference would release the same
+        # connection again, which BlockingConnectionPool cannot detect.
         if self.connection:
-            self.connection_pool.release(self.connection)
-            self.connection = None
+            connection, self.connection = self.connection, None
+            self.connection_pool.release(connection)
 
     def close(self) -> None:
         """Close the pipeline"""
