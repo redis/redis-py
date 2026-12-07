@@ -3039,7 +3039,10 @@ class SSLConnection(Connection):
             ssl_ca_path: The path to a directory containing several CA certificates in PEM format. Defaults to None.
             ssl_password: Password for unlocking an encrypted private key. Defaults to None.
 
-            ssl_validate_ocsp: If set, perform a full ocsp validation (i.e not a stapled verification)
+            ssl_validate_ocsp: If set, perform a full ocsp validation (i.e not a stapled verification).
+                The requests to the certificate issuer and the OCSP responder are bounded by
+                socket_connect_timeout, so a responder slower than that fails the connect;
+                raise socket_connect_timeout if your responder needs more time.
             ssl_validate_ocsp_stapled: If set, perform a validation on a stapled ocsp response
             ssl_ocsp_context: A fully initialized OpenSSL.SSL.Context object to be used in verifying the ssl_ocsp_expected_cert
             ssl_ocsp_expected_cert: A PEM armoured string containing the expected certificate to be returned from the ocsp verification service.
@@ -3222,7 +3225,13 @@ class SSLConnection(Connection):
         if self.ssl_validate_ocsp is True and CRYPTOGRAPHY_AVAILABLE:
             from .ocsp import OCSPVerifier
 
-            o = OCSPVerifier(sslsock, self.host, self.port, self.ca_certs)
+            o = OCSPVerifier(
+                sslsock,
+                self.host,
+                self.port,
+                self.ca_certs,
+                timeout=self.socket_connect_timeout,
+            )
             if o.is_valid():
                 return sslsock
             else:

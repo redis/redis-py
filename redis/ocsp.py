@@ -216,13 +216,18 @@ class OCSPVerifier:
 
     @see https://datatracker.ietf.org/doc/html/rfc6960
     @see https://datatracker.ietf.org/doc/html/rfc6961
+
+    Args:
+        timeout: Seconds to wait for the issuer and OCSP responder HTTP
+            requests. None waits indefinitely.
     """
 
-    def __init__(self, sock, host, port, ca_certs=None):
+    def __init__(self, sock, host, port, ca_certs=None, timeout=None):
         self.SOCK = sock
         self.HOST = host
         self.PORT = port
         self.CA_CERTS = ca_certs
+        self.TIMEOUT = timeout
 
     def _bin2ascii(self, der):
         """Convert SSL certificates in a binary (DER) format to ASCII PEM."""
@@ -316,7 +321,7 @@ class OCSPVerifier:
     def check_certificate(self, server, cert, issuer_url):
         """Checks the validity of an ocsp server for an issuer"""
 
-        r = requests.get(issuer_url)
+        r = requests.get(issuer_url, timeout=self.TIMEOUT)
         if not r.ok:
             raise ConnectionError("failed to fetch issuer certificate")
         der = r.content
@@ -329,7 +334,7 @@ class OCSPVerifier:
             "Host": urlparse(ocsp_url).netloc,
             "Content-Type": "application/ocsp-request",
         }
-        r = requests.get(ocsp_url, headers=header)
+        r = requests.get(ocsp_url, headers=header, timeout=self.TIMEOUT)
         if not r.ok:
             raise ConnectionError("failed to fetch ocsp certificate")
         return _check_certificate(issuer_cert, cert, r.content, True)
