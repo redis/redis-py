@@ -73,6 +73,10 @@ Each scenario adds its own checks on top. The scenarios:
   - data_movement_conn_drop and conn_drop: the endpoint moves to another node, and
     the standalone client loses its connections. The client replaces each lost
     connection at most once, and ends connected only to the new node.
+    data_movement_conn_drop also moves data. A trigger that fails over the moved
+    shards first, such as maintenance_mode, makes the old masters answer UNBLOCKED,
+    so a few BLPOP errors are expected, as for data_movement_no_conn_drop.
+    conn_drop only moves the endpoint, so no error is expected.
   The standalone dns_resolution_change effect does not run yet; see
   STANDALONE_EFFECT_EXPECTATIONS.
 """
