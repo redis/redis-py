@@ -2336,8 +2336,10 @@ class AsyncSearchCommands(SearchCommands):
                 args.append("PAYLOAD")
                 args.append(sug.payload)
 
-            # A WATCHing pipeline returns a coroutine that runs the command
-            res = await pipe.execute_command(*args)
+            res = pipe.execute_command(*args)
+            # Only a WATCHing pipeline returns a coroutine that runs the command
+            if res is not pipe:
+                res = await res
 
         if pipe is self.client:
             return res
