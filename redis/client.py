@@ -33,7 +33,10 @@ from redis._defaults import (
 )
 from redis._parsers.encoders import Encoder
 from redis._parsers.helpers import bool_ok, decode_info, get_response_callbacks
-from redis._parsers.response_callbacks import _get_response_callback
+from redis._parsers.response_callbacks import (
+    _get_response_callback,
+    _get_response_callback_name,
+)
 from redis.backoff import ExponentialWithJitterBackoff
 from redis.cache import CacheConfig, CacheInterface
 from redis.commands import (
@@ -978,7 +981,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         try:
             result = conn.retry.call_with_retry(
                 lambda: self._send_command_parse_response(
-                    conn, command_name, *args, **options
+                    conn, _get_response_callback_name(args), *args, **options
                 ),
                 failure_callback,
                 with_failure_count=True,

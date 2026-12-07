@@ -41,7 +41,10 @@ from redis._defaults import (
     DEFAULT_SOCKET_TIMEOUT,
 )
 from redis._parsers.helpers import bool_ok, decode_info
-from redis._parsers.response_callbacks import _get_response_callback
+from redis._parsers.response_callbacks import (
+    _get_response_callback,
+    _get_response_callback_name,
+)
 from redis.asyncio import _himport_exec
 from redis.asyncio.connection import (
     AbstractConnection,
@@ -997,7 +1000,7 @@ class Redis(
         try:
             result = await conn.retry.call_with_retry(
                 lambda: self._send_command_parse_response(
-                    conn, command_name, *args, **options
+                    conn, _get_response_callback_name(args), *args, **options
                 ),
                 failure_callback,
                 with_failure_count=True,
