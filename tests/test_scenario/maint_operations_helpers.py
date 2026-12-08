@@ -108,6 +108,11 @@ MAX_TRANSITION_ERROR_RATIO = 0.005
 # A node that keeps its shards needs no new connection; this covers a worker that
 # happens to need one more connection to it while the load shifts.
 STABLE_NODE_DIAL_SLACK = WORKERS
+# The Redis Software version under test, which the scenario workflow exports.
+RS_VERSION = os.environ.get("RS_VERSION", "")
+# Redis Software 8.0.16 closes the connections that block on any shard at the end
+# of every failover drain, also on shards that do not move.
+CLOSES_BLOCKED_CONNECTIONS_ON_FAILOVER = RS_VERSION == "8.0.16"
 # A command the old topology routed can still dial a node after the client dropped
 # it, one per worker. Any more means the client keeps sending commands there.
 DROPPED_NODE_DIAL_SLACK = WORKERS
@@ -118,6 +123,10 @@ MAX_STEADY_DIALS = 2
 # The default topology_refresh_min_interval of the cluster clients.
 TOPOLOGY_REFRESH_MIN_INTERVAL = 1.0
 REFRESH_SLACK = 2
+# How long after a timeout the new connection of its retry and the topology refresh
+# it asks for can come. The retry of the app clients backs off up to 1 s, and the
+# refresh runs once due, TOPOLOGY_REFRESH_MIN_INTERVAL after the previous one.
+TIMEOUT_FOLLOW_UP = 1.0 + TOPOLOGY_REFRESH_MIN_INTERVAL
 # The connections the client holds. Each worker needs at most one connection per
 # node, so the client holds about WORKERS per node once it is warm; the warm-up
 # total is the baseline the whole scenario is held to.
@@ -586,6 +595,71 @@ def second_activity(monitor: ClientMonitor, at: float) -> str:
     )
 
 
+def timeouts_activity(
+    monitor: ClientMonitor, start: float, end: float, address: str | None = None
+) -> str:
+    """The timeouts between start and end, to address if given, each with what the
+    client did in the second after it, for a failure message."""
+    limit = 5
+    timeouts = monitor.events(
+        "timed_out",
+        start=start,
+        end=end,
+        addresses=None if address is None else {address},
+    )
+    if not timeouts:
+        return "no timeouts"
+    described = [
+        f"timeout at {clock(event.at)} on {event.address}, then "
+        + second_activity(monitor, event.at)
+        for event in timeouts[:limit]
+    ]
+    if len(timeouts) > limit:
+        described.append(f"{len(timeouts) - limit} more timeouts")
+    return "; ".join(described)
+
+
+def _peak_dial_second(
+    monitor: ClientMonitor,
+    start: float,
+    end: float,
+    skip: Callable[[_Event], bool] | None,
+) -> tuple[int, int, float]:
+    """The second between start and end with the most new connections beyond the
+    timeouts that explain them.
+
+    Each timeout from TIMEOUT_FOLLOW_UP before the second to its end explains one
+    new connection in it.
+    Returns the new connections of that second, its timeouts and when it starts.
+    The new connections skip accepts are left out.
+    """
+    dials = sorted(
+        event.at
+        for event in monitor.events("dial", start=start, end=end)
+        if skip is None or not skip(event)
+    )
+    timeouts = sorted(
+        event.at
+        for event in monitor.events(
+            "timed_out", start=start - TIMEOUT_FOLLOW_UP, end=end
+        )
+    )
+    excess, peak, peak_timeouts, peak_at = 0, 0, 0, start
+    first = 0
+    for last, at in enumerate(dials):
+        # The second that ends with this new connection
+        while at - dials[first] >= 1:
+            first += 1
+        count = last - first + 1
+        explained = bisect.bisect_right(timeouts, at) - bisect.bisect_left(
+            timeouts, dials[first] - TIMEOUT_FOLLOW_UP
+        )
+        if count - explained > excess or not peak:
+            excess = count - explained
+            peak, peak_timeouts, peak_at = count, explained, dials[first]
+    return peak, peak_timeouts, peak_at
+
+
 def validate_connections(
     monitor: ClientMonitor,
     timeline: Timeline,
@@ -596,6 +670,20 @@ def validate_connections(
     expected_dials marks the new connections a scenario causes on purpose.
     They are not counted against the stable nodes or in the peak per second.
     The scenario validates them itself.
+
+    Each timeout allows one more new connection to its node, and one more
+    topology refresh: the retry of the timed-out command needs a new connection,
+    and in a cluster the timeout asks for a refresh.
+    Requests merge, and whichever command finds the refresh due runs it, so the
+    refreshes are counted against the timeouts rather than by the command that ran
+    them.
+    The allowance covers the TIMEOUT_FOLLOW_UP after each timeout.
+    validate_errors and validate_errors_with_notifications bound the timeouts
+    themselves.
+
+    On Redis Software 8.0.16 (CLOSES_BLOCKED_CONNECTIONS_ON_FAILOVER), a stable
+    node may also get one new connection for each blocked connection to it that
+    dropped without a timeout.
     """
     after_warmup = timeline.warmed_up
     end = timeline.steady_done
@@ -614,10 +702,32 @@ def validate_connections(
             dials = refresh_dials if event.in_refresh else stable_dials
             dials[event.address or ""] += 1
     refreshes = monitor.count("refresh", start=after_warmup, end=end)
+    timeouts = monitor.by_address(
+        "timed_out", start=after_warmup - TIMEOUT_FOLLOW_UP, end=end
+    )
+    # The blocked connections the server closed, which their workers reopen. A
+    # blocked connection that timed out is the client's own drop, which its timeout
+    # allows for.
+    closed_blocked: dict[str, int] = defaultdict(int)
+    if CLOSES_BLOCKED_CONNECTIONS_ON_FAILOVER:
+        for event in monitor.events("drop", start=after_warmup, end=end):
+            if event.in_blocking:
+                closed_blocked[event.address or ""] += 1
+        for event in monitor.events("timed_out", start=after_warmup, end=end):
+            if event.in_blocking:
+                closed_blocked[event.address or ""] -= 1
     for address in stable:
-        assert stable_dials.get(address, 0) <= STABLE_NODE_DIAL_SLACK, (
-            f"{stable_dials.get(address, 0)} new connections to node {address}, "
-            f"which kept its shards (at most {STABLE_NODE_DIAL_SLACK})"
+        closed = max(closed_blocked.get(address, 0), 0)
+        timed_out = timeouts.get(address, 0)
+        allowed = f"at most {STABLE_NODE_DIAL_SLACK}"
+        if timed_out:
+            allowed += f", plus {timed_out} for its timeouts"
+        if closed:
+            allowed += f", plus {closed} blocked connections the server closed"
+        dials = stable_dials.get(address, 0)
+        assert dials <= STABLE_NODE_DIAL_SLACK + timed_out + closed, (
+            f"{dials} new connections to node {address}, which kept its shards "
+            f"({allowed}); " + timeouts_activity(monitor, after_warmup, end, address)
         )
         assert refresh_dials.get(address, 0) <= refreshes, (
             f"{refresh_dials.get(address, 0)} new connections to node {address} "
@@ -633,10 +743,12 @@ def validate_connections(
             f"it from its topology (at most {DROPPED_NODE_DIAL_SLACK})"
         )
 
-    peak, peak_at = monitor.peak_second("dial", after_warmup, end, expected_dials)
-    assert peak <= MAX_DIALS_PER_SECOND, (
-        f"{peak} new connections in one second (at most {MAX_DIALS_PER_SECOND}), "
-        f"at {clock(peak_at)}, in "
+    peak, peak_timeouts, peak_at = _peak_dial_second(
+        monitor, after_warmup, end, expected_dials
+    )
+    assert peak <= MAX_DIALS_PER_SECOND + peak_timeouts, (
+        f"{peak} new connections in one second (at most {MAX_DIALS_PER_SECOND}, "
+        f"plus {peak_timeouts} for timeouts), at {clock(peak_at)}, in "
         f"{', '.join(phases_at(timeline, peak_at)) or 'no phase'}: "
         + second_activity(monitor, peak_at)
     )
@@ -648,18 +760,30 @@ def validate_connections(
         f"{failed_after_settled} failed connects after the client recovered"
     )
 
+    # A timeout just before the steady window can still dial and refresh in it.
+    steady_from = timeline.steady_started - TIMEOUT_FOLLOW_UP
+    steady_timeouts = monitor.count(
+        "timed_out", start=steady_from, end=timeline.steady_done
+    )
     steady_dials = monitor.count(
         "dial", start=timeline.steady_started, end=timeline.steady_done
     )
-    assert steady_dials <= MAX_STEADY_DIALS, (
+    assert steady_dials <= MAX_STEADY_DIALS + steady_timeouts, (
         f"{steady_dials} new connections in the steady window "
-        f"(at most {MAX_STEADY_DIALS})"
+        f"(at most {MAX_STEADY_DIALS}, plus {steady_timeouts} for timeouts); "
+        + timeouts_activity(monitor, steady_from, timeline.steady_done)
+    )
+    # A failed refresh asks for another one.
+    steady_refresh_requests = steady_timeouts + monitor.count(
+        "refresh_failure", start=steady_from, end=timeline.steady_done
     )
     steady_refreshes = monitor.count(
         "refresh", start=timeline.steady_started, end=timeline.steady_done
     )
-    assert steady_refreshes == 0, (
-        f"{steady_refreshes} topology refreshes in the steady window"
+    assert steady_refreshes <= steady_refresh_requests, (
+        f"{steady_refreshes} topology refreshes in the steady window "
+        f"(at most {steady_refresh_requests}, one for each timeout or failed "
+        "refresh); " + timeouts_activity(monitor, steady_from, timeline.steady_done)
     )
     steady_changes = monitor.changes_between(
         timeline.steady_started, timeline.steady_done
