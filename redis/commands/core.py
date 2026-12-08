@@ -9010,10 +9010,10 @@ class StreamCommands(CommandsProtocol):
 
         name: name of the stream
 
-        min: first stream ID. defaults to '+',
+        max: first stream ID. defaults to '+',
              meaning the latest available.
 
-        max: last stream ID. defaults to '-',
+        min: last stream ID. defaults to '-',
              meaning the earliest available.
 
         count: if set, only return this many items, beginning with the
