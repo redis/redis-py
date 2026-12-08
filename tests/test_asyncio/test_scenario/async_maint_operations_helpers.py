@@ -31,6 +31,7 @@ from tests.test_asyncio.test_scenario.async_scenario_workloads import (
 from tests.test_asyncio.test_scenario.conftest import (
     get_async_cluster_client_maint_notifications,
     get_async_standalone_client_maint_notifications,
+    initialize_cluster_client,
 )
 from tests.test_asyncio.test_scenario.test_maint_notifications import (
     TestAsyncPushNotificationsBase,
@@ -571,7 +572,7 @@ class AsyncClusterMaintScenarioBase(AsyncMaintScenarioBase):
             dynamic_startup_nodes=dynamic_startup_nodes,
         )
         # The async cluster discovers its topology lazily.
-        await client.initialize()
+        await initialize_cluster_client(client)
         validate_notifications_disabled(client)
         return client
 

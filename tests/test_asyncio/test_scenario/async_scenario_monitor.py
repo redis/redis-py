@@ -30,6 +30,7 @@ from tests.test_scenario.scenario_monitor import (
     record,
     record_relaxed,
     record_sent,
+    record_socket_state,
     record_timed_out,
     refreshing,
     relaxations,
@@ -90,6 +91,7 @@ def instrument(monkeypatch):
 
     async def disconnect(self, *args, **kwargs):
         if self.is_connected:
+            record_socket_state(self)
             record("drop", f"{self.host}:{self.port}")
         return await original_disconnect(self, *args, **kwargs)
 

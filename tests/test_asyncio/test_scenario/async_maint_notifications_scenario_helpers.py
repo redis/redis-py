@@ -24,6 +24,7 @@ from tests.test_asyncio.test_scenario.async_scenario_monitor import (
 from tests.test_asyncio.test_scenario.conftest import (
     get_async_cluster_client_maint_notifications,
     get_async_standalone_client_maint_notifications,
+    initialize_cluster_client,
 )
 from tests.test_scenario.maint_notifications_scenario_helpers import (
     NOTIFICATIONS_CONNECT_TIMEOUT,
@@ -108,7 +109,7 @@ class AsyncClusterNotificationsScenarioBase(
             dynamic_startup_nodes=dynamic_startup_nodes,
         )
         # The async cluster discovers its topology lazily.
-        await client.initialize()
+        await initialize_cluster_client(client)
         assert client._oss_cluster_maint_notifications_handler is not None, (
             "The client has no maintenance notifications handler"
         )

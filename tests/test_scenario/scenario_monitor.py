@@ -15,6 +15,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
 import os
+import socket
+import struct
 import threading
 import time
 import traceback
@@ -439,6 +441,125 @@ def blocking_command() -> Iterator[None]:
 # each connection, which instrument_notifications() feeds.
 
 
+# struct tcp_info of Linux (linux/tcp.h), up to tcpi_total_retrans: 8 one-byte
+# fields, then 24 four-byte ones.
+_TCP_INFO = struct.Struct("=8B24I")
+
+
+@dataclass(frozen=True)
+class TcpInfo:
+    """The kernel's TCP state of a connection's socket (Linux TCP_INFO).
+
+    unacked is how many sent segments the server has not acknowledged yet.
+    retransmits is how many retransmission timeouts in a row the oldest of them
+    hit.
+    lost is how many of them the kernel counts as lost.
+    retrans is how many of them it retransmitted.
+    total_retrans is every retransmit in the connection's life.
+    rtt_ms is the smoothed round-trip time.
+    last_data_recv_ms is how long ago data last came from the server.
+    last_ack_recv_ms is how long ago an acknowledgement last came.
+    """
+
+    unacked: int
+    retransmits: int
+    lost: int
+    retrans: int
+    total_retrans: int
+    rtt_ms: float
+    last_data_recv_ms: int
+    last_ack_recv_ms: int
+
+    @property
+    def network_loss(self) -> bool:
+        """Whether the server had not acknowledged everything the client sent.
+
+        A server whose process stalls still has its kernel acknowledge the
+        command, so the stall leaves nothing unacknowledged.
+        A command still unacknowledged when the socket timeout fires, with round
+        trips of tens of milliseconds, was lost on the network, or its
+        acknowledgement was.
+        A reply lost on the network leaves no trace here: the server
+        retransmits it, not the client.
+        """
+        return self.unacked > 0
+
+    def __str__(self) -> str:
+        return (
+            f"TCP: unacked {self.unacked}, retransmits {self.retransmits}, "
+            f"lost {self.lost}, retransmitted {self.retrans}, total retransmits "
+            f"{self.total_retrans}, rtt {self.rtt_ms:.1f}ms, last data received "
+            f"{self.last_data_recv_ms}ms ago, last ACK received "
+            f"{self.last_ack_recv_ms}ms ago"
+        )
+
+
+def _socket_of(connection):
+    """The socket of a sync or async connection, or None if it has none."""
+    writer = getattr(connection, "_writer", None)
+    if writer is not None:
+        return writer.transport.get_extra_info("socket")
+    return getattr(connection, "_sock", None)
+
+
+def tcp_info(connection) -> TcpInfo | None:
+    """The TCP state of the socket of connection.
+
+    None if the connection has no socket, or the platform has no TCP_INFO (it is
+    Linux only).
+    """
+    sock = _socket_of(connection)
+    option = getattr(socket, "TCP_INFO", None)
+    if sock is None or option is None:
+        return None
+    try:
+        raw = sock.getsockopt(socket.IPPROTO_TCP, option, _TCP_INFO.size)
+    except OSError:
+        return None
+    if len(raw) < _TCP_INFO.size:
+        return None
+    fields = _TCP_INFO.unpack_from(raw)
+    return TcpInfo(
+        unacked=fields[12],
+        retransmits=fields[2],
+        lost=fields[14],
+        retrans=fields[15],
+        total_retrans=fields[31],
+        rtt_ms=fields[23] / 1000,
+        last_data_recv_ms=fields[19],
+        last_ack_recv_ms=fields[20],
+    )
+
+
+# The TCP state of the socket the current thread or task dropped last, with the id
+# of its connection. A timeout drops the connection before the hooks of instrument()
+# see the TimeoutError, so the disconnect hooks keep the state for
+# record_timed_out.
+dropped_socket_state: ContextVar[tuple[int, TcpInfo | None] | None] = ContextVar(
+    "dropped_socket_state", default=None
+)
+
+
+def record_socket_state(connection):
+    """Keep the TCP state of the socket of connection, which is dropped next."""
+    dropped_socket_state.set((id(connection), tcp_info(connection)))
+
+
+def _timed_out_socket_state(connection) -> TcpInfo | None:
+    """The TCP state of the socket the current command timed out on.
+
+    The socket of connection if it is still connected, else the state the
+    disconnect hook kept.
+    """
+    if _socket_of(connection) is not None:
+        return tcp_info(connection)
+    dropped = dropped_socket_state.get()
+    if dropped is None or dropped[0] != id(connection):
+        return None
+    dropped_socket_state.set(None)
+    return dropped[1]
+
+
 @dataclass(frozen=True)
 class TimedOutAttempt:
     """One attempt of a command that timed out on connection.
@@ -448,6 +569,8 @@ class TimedOutAttempt:
     at is when it timed out.
     in_refresh is whether a topology refresh the command ran timed out, and not
     the command itself.
+    tcp is the TCP state of the socket when the attempt timed out, or None if it
+    could not be read.
     The attempt holds the connection.
     So the id that relaxations records the connection by stays unique while the
     attempt is kept.
@@ -457,6 +580,13 @@ class TimedOutAttempt:
     sent: float | None
     at: float
     in_refresh: bool = False
+    tcp: TcpInfo | None = None
+
+    @property
+    def network_loss(self) -> bool:
+        """Whether the socket shows that the attempt was lost on the network; see
+        TcpInfo.network_loss."""
+        return self.tcp is not None and self.tcp.network_loss
 
 
 @dataclass
@@ -517,14 +647,22 @@ def record_sent(connection):
 
 
 def record_timed_out(connection):
-    """Record that the current command timed out on connection."""
+    """Record that the current command timed out on connection, with the TCP
+    state of its socket."""
     at = _now()
-    record("timed_out", f"{connection.host}:{connection.port}")
+    address = f"{connection.host}:{connection.port}"
+    tcp = _timed_out_socket_state(connection)
+    record("timed_out", address)
+    logging.info(f"Timeout on {address}: {tcp or 'TCP: unknown'}")
     attempts = command_attempts.get()
     if attempts is not None:
         attempts.timed_out.append(
             TimedOutAttempt(
-                connection, attempts.sent.get(id(connection)), at, in_refresh.get()
+                connection,
+                attempts.sent.get(id(connection)),
+                at,
+                in_refresh.get(),
+                tcp,
             )
         )
 
@@ -565,6 +703,7 @@ def instrument(monkeypatch):
 
     def disconnect(self, *args, **kwargs):
         if self._sock is not None:
+            record_socket_state(self)
             record("drop", f"{self.host}:{self.port}")
         return original_disconnect(self, *args, **kwargs)
 

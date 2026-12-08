@@ -309,7 +309,8 @@ def log_summary(
 
 
 def _describe_stall(error: CommandError) -> str:
-    """The command's attempts that timed out, in wall-clock time (see clock)."""
+    """The command's attempts that timed out, in wall-clock time (see clock), with
+    the TCP state of their sockets."""
     return f"{error.command}: " + ", ".join(
         f"timed out at {clock(attempt.at)}"
         + (
@@ -317,8 +318,29 @@ def _describe_stall(error: CommandError) -> str:
             if attempt.sent is None
             else f", {attempt.at - attempt.sent:.1f}s after it was sent"
         )
+        + f" ({attempt.tcp or 'TCP: unknown'})"
         for attempt in error.timeouts
     )
+
+
+def lost_on_the_network(error: CommandError) -> bool:
+    """Whether the socket of every timed-out attempt of error shows that the
+    attempt was lost on the network; see TcpInfo.network_loss.
+
+    Such a timeout is no stall of the server, and no failure of the client.
+    """
+    return bool(error.timeouts) and all(a.network_loss for a in error.timeouts)
+
+
+def _log_network_losses(
+    errors: list[CommandError], describe: Callable[[CommandError], str]
+):
+    """Log the timeouts that lost_on_the_network leaves out of a check."""
+    if errors:
+        logging.warning(
+            f"{len(errors)} command(s) timed out because the network lost them, and "
+            f"succeeded on the retry: " + "; ".join(describe(e) for e in errors[:5])
+        )
 
 
 def validate_errors(
@@ -331,10 +353,16 @@ def validate_errors(
     No command may time out, even when the client's retry then ran it.
     With notifications off, a timeout means that the server stalled for longer
     than the client's socket timeout.
+    A command the retry ran again is logged and left out when the sockets of its
+    timeouts show that the network lost them (see lost_on_the_network).
     expected marks the errors a scenario causes on purpose. They are left out of
     every check here, and the scenario validates them itself.
     """
-    stalled = [e for e in stats.recovered if expected is None or not expected(e)]
+    recovered = [e for e in stats.recovered if expected is None or not expected(e)]
+    _log_network_losses(
+        [e for e in recovered if lost_on_the_network(e)], _describe_stall
+    )
+    stalled = [e for e in recovered if not lost_on_the_network(e)]
     assert not stalled, (
         f"{len(stalled)} command(s) timed out and succeeded only on the retry: the "
         f"server stalled for longer than the client's socket timeout. "
@@ -478,7 +506,8 @@ def _describe_error(error: CommandError, timeline: Timeline) -> str:
         ]
         description += (
             f" (sent {sent}, timed out {clock(attempt.at)}, "
-            f"connection relaxed at {relaxed or 'never'}"
+            f"connection relaxed at {relaxed or 'never'}, "
+            f"{attempt.tcp or 'TCP: unknown'}"
         )
         if not _notified_before_timeout(attempt, timeline):
             description += ", no maintenance notification before the timeout"
@@ -509,6 +538,9 @@ def validate_errors_with_notifications(
       is_best_effort_timeout allows.
     - no connect may time out, apart from the connects of a topology refresh,
       after which the client tries another node.
+    A command the retry ran again is logged and left out of the first check when
+    the sockets of its timeouts show that the network lost them (see
+    lost_on_the_network).
     Outside these windows, the retry may hide a timeout.
     expected marks the errors a scenario causes on purpose.
     They are left out here, and the scenario validates them itself.
@@ -536,6 +568,11 @@ def validate_errors_with_notifications(
     recovered_rejected = [
         error for error in recovered if not is_best_effort_timeout(error, timeline)
     ]
+    _log_network_losses(
+        [e for e in recovered_rejected if lost_on_the_network(e)],
+        lambda e: _describe_error(e, timeline),
+    )
+    recovered_rejected = [e for e in recovered_rejected if not lost_on_the_network(e)]
     connect_timeouts = [
         event
         for event in monitor.events("dial_failure")

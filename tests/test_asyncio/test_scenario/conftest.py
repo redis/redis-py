@@ -19,11 +19,12 @@ from redis.asyncio.retry import Retry
 from redis.backoff import ExponentialBackoff, ExponentialWithJitterBackoff, NoBackoff
 from redis.asyncio.multidb.healthcheck import DEFAULT_HEALTH_CHECK_TIMEOUT
 from redis.event import AsyncEventListenerInterface, EventDispatcher
-from redis.exceptions import ResponseError
+from redis.exceptions import RedisClusterUnreachableError, ResponseError
 from redis.maint_notifications import EndpointType, MaintNotificationsConfig
 from redis.multidb.failure_detector import DEFAULT_MIN_NUM_FAILURES
 from tests.test_scenario.conftest import (
     CLIENT_TIMEOUT,
+    FIRST_DISCOVERY_ATTEMPTS,
     MULTI_DB_READY_INTERVAL,
     MULTI_DB_READY_TIMEOUT,
     MULTI_DB_STABLE_SECONDS,
@@ -352,6 +353,25 @@ def get_async_cluster_client_maint_notifications(
         dynamic_startup_nodes=dynamic_startup_nodes,
         **tls_kwargs,
     )
+
+
+async def initialize_cluster_client(client: RedisCluster) -> RedisCluster:
+    """Run the first topology discovery of client.
+
+    A discovery that reached no node runs again (see FIRST_DISCOVERY_ATTEMPTS).
+    A client whose first discovery failed has closed its connections and has
+    no topology yet, so it runs its first discovery again.
+    """
+    for attempt in range(1, FIRST_DISCOVERY_ATTEMPTS + 1):
+        try:
+            return await client.initialize()
+        except RedisClusterUnreachableError as e:
+            if attempt == FIRST_DISCOVERY_ATTEMPTS:
+                raise
+            logging.warning(
+                f"The first topology discovery reached no node, running it again: {e}"
+            )
+    return client
 
 
 @pytest_asyncio.fixture()
