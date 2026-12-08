@@ -254,9 +254,8 @@ class DefaultCommandExecutor(SyncCommandExecutor, BaseCommandExecutor):
 
     def execute_command(self, *args, **options):
         def callback():
-            response = self._active_database.client.execute_command(*args, **options)
             self._register_command_execution(args)
-            return response
+            return self._active_database.client.execute_command(*args, **options)
 
         return self._execute_with_failure_detection(callback, args)
 
@@ -266,9 +265,8 @@ class DefaultCommandExecutor(SyncCommandExecutor, BaseCommandExecutor):
                 for command, options in command_stack:
                     pipe.execute_command(*command, **options)
 
-                response = pipe.execute()
                 self._register_command_execution(command_stack)
-                return response
+                return pipe.execute()
 
         return self._execute_with_failure_detection(callback, command_stack)
 
@@ -276,11 +274,10 @@ class DefaultCommandExecutor(SyncCommandExecutor, BaseCommandExecutor):
         self, transaction: Callable[[Pipeline], None], *watches, **options
     ):
         def callback():
-            response = self._active_database.client.transaction(
+            self._register_command_execution(())
+            return self._active_database.client.transaction(
                 transaction, *watches, **options
             )
-            self._register_command_execution(())
-            return response
 
         return self._execute_with_failure_detection(callback)
 
@@ -296,9 +293,8 @@ class DefaultCommandExecutor(SyncCommandExecutor, BaseCommandExecutor):
     def execute_pubsub_method(self, method_name: str, *args, **kwargs):
         def callback():
             method = getattr(self.active_pubsub, method_name)
-            response = method(*args, **kwargs)
             self._register_command_execution(args)
-            return response
+            return method(*args, **kwargs)
 
         return self._execute_with_failure_detection(callback, args)
 
@@ -345,6 +341,11 @@ class DefaultCommandExecutor(SyncCommandExecutor, BaseCommandExecutor):
             self._schedule_next_fallback()
 
     def _register_command_execution(self, cmd: tuple):
+        """
+        Registers a command with the failure detectors. Called before the command
+        runs, so a command that fails still counts towards the total the failure
+        rate is computed over.
+        """
         for detector in self._failure_detectors:
             detector.register_command_execution(cmd)
 

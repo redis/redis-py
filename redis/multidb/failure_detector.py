@@ -80,7 +80,11 @@ class CommandFailureDetector(FailureDetector):
 
     def register_command_execution(self, cmd: tuple) -> None:
         with self._lock:
-            if not self._start_time < datetime.now() < self._end_time:
+            # A command registered at the same instant the window started is inside
+            # it. Clocks that tick coarsely (15.6 ms on Windows before Python 3.13)
+            # report that instant for every command until they tick, and resetting on
+            # each of them would drop the failures registered in between.
+            if not self._start_time <= datetime.now() < self._end_time:
                 self._reset()
 
             self._commands_executed += 1

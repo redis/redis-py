@@ -1,8 +1,10 @@
 import asyncio
-from unittest.mock import AsyncMock, Mock
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
+from redis.asyncio.client import Pipeline
 from redis.asyncio.multidb.failure_detector import FailureDetectorAsyncWrapper
 from redis.event import EventDispatcher, OnCommandsFailEvent
 from redis.exceptions import (
@@ -166,7 +168,7 @@ class TestDefaultCommandExecutor:
         mock_selector = AsyncMock(side_effect=[mock_db1, mock_db2, mock_db1])
         type(mock_fs).database = mock_selector
         threshold = 3
-        fd = FailureDetectorAsyncWrapper(CommandFailureDetector(threshold, 1))
+        fd = FailureDetectorAsyncWrapper(CommandFailureDetector(threshold, 0.0, 1))
         ed = EventDispatcher()
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
 
@@ -222,7 +224,7 @@ class TestDefaultCommandExecutor:
         mock_selector = AsyncMock(side_effect=[mock_db1, mock_db2])
         type(mock_fs).database = mock_selector
         threshold = 3
-        fd = FailureDetectorAsyncWrapper(CommandFailureDetector(threshold, 1))
+        fd = FailureDetectorAsyncWrapper(CommandFailureDetector(threshold, 0.0, 1))
         ed = EventDispatcher()
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
 
@@ -423,3 +425,122 @@ class TestDefaultCommandExecutor:
         event = mock_ed.dispatch_async.call_args[0][0]
         assert isinstance(event, OnCommandsFailEvent)
         assert event.commands == ("channel-1",)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_db,mock_db1,mock_db2",
+        [
+            (
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_failure_rate_counts_failed_commands(
+        self, mock_db, mock_db1, mock_db2, mock_fs
+    ):
+        mock_db1.client.execute_command = AsyncMock(
+            side_effect=[
+                "OK1",
+                "OK1",
+                "OK1",
+                ConnectionError,
+                ConnectionError,
+                ConnectionError,
+            ]
+        )
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+
+        # Drive the detector's clock so the whole test stays in one window.
+        now = [datetime(2026, 1, 1)]
+
+        def tick():
+            now[0] += timedelta(microseconds=1)
+            return now[0]
+
+        with patch("redis.multidb.failure_detector.datetime") as mock_datetime:
+            mock_datetime.now.side_effect = tick
+
+            fd = FailureDetectorAsyncWrapper(
+                CommandFailureDetector(
+                    min_num_failures=1,
+                    failure_rate_threshold=0.5,
+                    failure_detection_window=10,
+                )
+            )
+            executor = DefaultCommandExecutor(
+                failure_detectors=[fd],
+                databases=databases,
+                failover_strategy=mock_fs,
+                event_dispatcher=EventDispatcher(),
+                command_retry=Retry(NoBackoff(), 0),
+            )
+            fd.set_command_executor(command_executor=executor)
+            await executor.set_active_database(mock_db1, GeoFailoverReason.MANUAL)
+
+            for _ in range(3):
+                assert await executor.execute_command("GET", "key") == "OK1"
+            for _ in range(2):
+                with pytest.raises(ConnectionError):
+                    await executor.execute_command("GET", "key")
+
+            # 2 of 5 commands failed, below the 50% threshold. Counting only the
+            # commands that succeeded made it 2 of 3 and opened the circuit.
+            assert mock_db1.circuit.state == CBState.CLOSED
+
+            with pytest.raises(ConnectionError):
+                await executor.execute_command("GET", "key")
+
+            # 3 of 6 commands failed.
+            assert mock_db1.circuit.state == CBState.OPEN
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_db,mock_db1,mock_db2",
+        [
+            (
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    @pytest.mark.parametrize(
+        "operation", ["command", "pipeline", "transaction", "pubsub_method"]
+    )
+    async def test_failed_operation_is_registered_as_command_execution(
+        self, mock_db, mock_db1, mock_db2, mock_fd, mock_fs, mock_ed, operation
+    ):
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+        executor = DefaultCommandExecutor(
+            failure_detectors=[mock_fd],
+            databases=databases,
+            failover_strategy=mock_fs,
+            event_dispatcher=mock_ed,
+            command_retry=Retry(NoBackoff(), 0),
+        )
+        await executor.set_active_database(mock_db1, GeoFailoverReason.MANUAL)
+
+        with pytest.raises(ConnectionError):
+            if operation == "command":
+                mock_db1.client.execute_command = AsyncMock(side_effect=ConnectionError)
+                await executor.execute_command("GET", "key")
+            elif operation == "pipeline":
+                pipe = Mock(spec=Pipeline)
+                pipe.__aenter__ = AsyncMock(return_value=pipe)
+                pipe.__aexit__ = AsyncMock(return_value=None)
+                pipe.execute = AsyncMock(side_effect=ConnectionError)
+                mock_db1.client.pipeline.return_value = pipe
+                await executor.execute_pipeline(((("GET", "key"), {}),))
+            elif operation == "transaction":
+                mock_db1.client.transaction = AsyncMock(side_effect=ConnectionError)
+                await executor.execute_transaction(lambda pipe: None)
+            else:
+                executor.active_pubsub = AsyncMock()
+                executor.active_pubsub.subscribe.side_effect = ConnectionError
+                await executor.execute_pubsub_method("subscribe", "channel-1")
+
+        assert mock_fd.register_command_execution.call_count == 1

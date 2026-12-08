@@ -127,3 +127,22 @@ class TestCommandFailureDetector:
         fd.register_failure(ConnectionError(), ("SET", "key1", "value1"))
 
         assert mock_db.circuit.state == CBState.OPEN
+
+    def test_failure_detector_counts_commands_registered_at_window_start(self):
+        # A coarse clock reports the instant the window started for every command
+        # until it ticks.
+        with patch("redis.multidb.failure_detector.datetime") as mock_datetime:
+            mock_datetime.now.return_value = datetime(2026, 1, 1)
+
+            fd = CommandFailureDetector(3, 0.5)
+            mock_db = Mock(spec=Database)
+            mock_db.circuit.state = CBState.CLOSED
+            mock_ce = Mock(spec=SyncCommandExecutor)
+            mock_ce.active_database = mock_db
+            fd.set_command_executor(mock_ce)
+
+            for _ in range(3):
+                fd.register_command_execution(("GET", "key"))
+                fd.register_failure(Exception(), ("GET", "key"))
+
+            assert mock_db.circuit.state == CBState.OPEN

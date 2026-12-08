@@ -1,9 +1,11 @@
+from datetime import datetime, timedelta
 from time import sleep
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from redis.backoff import NoBackoff
+from redis.client import Pipeline
 from redis.event import EventDispatcher, OnCommandsFailEvent
 from redis.exceptions import (
     ConnectionError,
@@ -362,3 +364,116 @@ class TestDefaultCommandExecutor:
         event = mock_ed.dispatch.call_args[0][0]
         assert isinstance(event, OnCommandsFailEvent)
         assert event.commands == ("channel-1",)
+
+    @pytest.mark.parametrize(
+        "mock_db,mock_db1,mock_db2",
+        [
+            (
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    def test_failure_rate_counts_failed_commands(
+        self, mock_db, mock_db1, mock_db2, mock_fs
+    ):
+        mock_db1.client.execute_command.side_effect = [
+            "OK1",
+            "OK1",
+            "OK1",
+            ConnectionError,
+            ConnectionError,
+            ConnectionError,
+        ]
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+
+        # Drive the detector's clock so the whole test stays in one window.
+        now = [datetime(2026, 1, 1)]
+
+        def tick():
+            now[0] += timedelta(microseconds=1)
+            return now[0]
+
+        with patch("redis.multidb.failure_detector.datetime") as mock_datetime:
+            mock_datetime.now.side_effect = tick
+
+            fd = CommandFailureDetector(
+                min_num_failures=1,
+                failure_rate_threshold=0.5,
+                failure_detection_window=10,
+            )
+            executor = DefaultCommandExecutor(
+                failure_detectors=[fd],
+                databases=databases,
+                failover_strategy=mock_fs,
+                event_dispatcher=EventDispatcher(),
+                command_retry=Retry(NoBackoff(), 0),
+            )
+            fd.set_command_executor(command_executor=executor)
+            executor.active_database = (mock_db1, GeoFailoverReason.MANUAL)
+
+            for _ in range(3):
+                assert executor.execute_command("GET", "key") == "OK1"
+            for _ in range(2):
+                with pytest.raises(ConnectionError):
+                    executor.execute_command("GET", "key")
+
+            # 2 of 5 commands failed, below the 50% threshold. Counting only the
+            # commands that succeeded made it 2 of 3 and opened the circuit.
+            assert mock_db1.circuit.state == CBState.CLOSED
+
+            with pytest.raises(ConnectionError):
+                executor.execute_command("GET", "key")
+
+            # 3 of 6 commands failed.
+            assert mock_db1.circuit.state == CBState.OPEN
+
+    @pytest.mark.parametrize(
+        "mock_db,mock_db1,mock_db2",
+        [
+            (
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    @pytest.mark.parametrize(
+        "operation", ["command", "pipeline", "transaction", "pubsub_method"]
+    )
+    def test_failed_operation_is_registered_as_command_execution(
+        self, mock_db, mock_db1, mock_db2, mock_fd, mock_fs, mock_ed, operation
+    ):
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+        executor = DefaultCommandExecutor(
+            failure_detectors=[mock_fd],
+            databases=databases,
+            failover_strategy=mock_fs,
+            event_dispatcher=mock_ed,
+            command_retry=Retry(NoBackoff(), 0),
+        )
+        executor.active_database = (mock_db1, GeoFailoverReason.MANUAL)
+
+        with pytest.raises(ConnectionError):
+            if operation == "command":
+                mock_db1.client.execute_command.side_effect = ConnectionError
+                executor.execute_command("GET", "key")
+            elif operation == "pipeline":
+                pipe = Mock(spec=Pipeline)
+                pipe.__enter__ = Mock(return_value=pipe)
+                pipe.__exit__ = Mock(return_value=None)
+                pipe.execute.side_effect = ConnectionError
+                mock_db1.client.pipeline.return_value = pipe
+                executor.execute_pipeline(((("GET", "key"), {}),))
+            elif operation == "transaction":
+                mock_db1.client.transaction.side_effect = ConnectionError
+                executor.execute_transaction(lambda pipe: None)
+            else:
+                executor.active_pubsub = Mock()
+                executor.active_pubsub.subscribe.side_effect = ConnectionError
+                executor.execute_pubsub_method("subscribe", "channel-1")
+
+        assert mock_fd.register_command_execution.call_count == 1

@@ -228,11 +228,8 @@ class DefaultCommandExecutor(BaseCommandExecutor, AsyncCommandExecutor):
 
     async def execute_command(self, *args, **options):
         async def callback():
-            response = await self._active_database.client.execute_command(
-                *args, **options
-            )
             await self._register_command_execution(args)
-            return response
+            return await self._active_database.client.execute_command(*args, **options)
 
         return await self._execute_with_failure_detection(callback, args)
 
@@ -242,9 +239,8 @@ class DefaultCommandExecutor(BaseCommandExecutor, AsyncCommandExecutor):
                 for command, options in command_stack:
                     pipe.execute_command(*command, **options)
 
-                response = await pipe.execute()
                 await self._register_command_execution(command_stack)
-                return response
+                return await pipe.execute()
 
         return await self._execute_with_failure_detection(callback, command_stack)
 
@@ -257,21 +253,21 @@ class DefaultCommandExecutor(BaseCommandExecutor, AsyncCommandExecutor):
         watch_delay: Optional[float] = None,
     ):
         async def callback():
-            response = await self._active_database.client.transaction(
+            await self._register_command_execution(())
+            return await self._active_database.client.transaction(
                 func,
                 *watches,
                 shard_hint=shard_hint,
                 value_from_callable=value_from_callable,
                 watch_delay=watch_delay,
             )
-            await self._register_command_execution(())
-            return response
 
         return await self._execute_with_failure_detection(callback)
 
     async def execute_pubsub_method(self, method_name: str, *args, **kwargs):
         async def callback():
             method = getattr(self.active_pubsub, method_name)
+            await self._register_command_execution(args)
             response = method(*args, **kwargs)
             # Some PubSub methods (e.g. unsubscribe/sunsubscribe) are plain
             # methods that return an awaitable, so await by result, not by
@@ -279,7 +275,6 @@ class DefaultCommandExecutor(BaseCommandExecutor, AsyncCommandExecutor):
             if isawaitable(response):
                 response = await response
 
-            await self._register_command_execution(args)
             return response
 
         return await self._execute_with_failure_detection(callback, args)
@@ -337,6 +332,11 @@ class DefaultCommandExecutor(BaseCommandExecutor, AsyncCommandExecutor):
         )
 
     async def _register_command_execution(self, cmd: tuple):
+        """
+        Registers a command with the failure detectors. Called before the command
+        runs, so a command that fails still counts towards the total the failure
+        rate is computed over.
+        """
         for detector in self._failure_detectors:
             await detector.register_command_execution(cmd)
 
