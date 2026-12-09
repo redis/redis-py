@@ -4298,6 +4298,20 @@ def test_parse_url_invalid_db_keeps_stable_message():
 
 
 @pytest.mark.fixed_client
+def test_parse_url_health_check_interval_keeps_fractional_value():
+    kw = parse_url("redis://localhost:6379/?health_check_interval=0.5")
+    assert kw["health_check_interval"] == 0.5
+    assert isinstance(kw["health_check_interval"], float)
+
+
+@pytest.mark.fixed_client
+def test_parse_url_health_check_interval_still_accepts_whole_seconds():
+    kw = parse_url("redis://localhost:6379/?health_check_interval=2")
+    assert kw["health_check_interval"] == 2
+    assert isinstance(kw["health_check_interval"], float)
+
+
+@pytest.mark.fixed_client
 @pytest.mark.parametrize(
     ("url", "expected_port"),
     (
