@@ -81,7 +81,7 @@ from redis.asyncio.observability.recorder import (
 )
 from redis.asyncio.retry import Retry, _to_async_retry
 from redis.backoff import NoBackoff
-from redis.connection import HiredisRespSerializer
+from redis.connection import HiredisRespSerializer, _normalize_memoryview
 from redis.credentials import CredentialProvider, UsernamePasswordCredentialProvider
 from redis.event import MaintenanceCompletedEvent
 from redis.exceptions import (
@@ -1744,7 +1744,7 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         assert not isinstance(args[0], float)
         if isinstance(args[0], str):
             args = tuple(args[0].encode().split()) + args[1:]
-        elif b" " in args[0]:
+        elif not isinstance(args[0], memoryview) and b" " in args[0]:
             args = tuple(args[0].split()) + args[1:]
 
         buff = b"*%d\r\n" % len(args)
@@ -1753,12 +1753,11 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         for arg in map(self.encoder.encode, args):
             # to avoid large string mallocs, chunk the command into the
             # output list if we're sending large values or memoryviews
+            is_memoryview = isinstance(arg, memoryview)
+            if is_memoryview:
+                arg = _normalize_memoryview(arg)
             arg_length = len(arg)
-            if (
-                len(buff) > buffer_cutoff
-                or arg_length > buffer_cutoff
-                or isinstance(arg, memoryview)
-            ):
+            if len(buff) > buffer_cutoff or arg_length > buffer_cutoff or is_memoryview:
                 output.append(b"%s$%d\r\n" % (buff, arg_length))
                 output.append(arg)
                 buff = SYM_CRLF
@@ -1776,18 +1775,19 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
 
         for cmd in commands:
             for chunk in self.pack_command(*cmd):
-                chunklen = len(chunk)
+                is_memoryview = isinstance(chunk, memoryview)
+                chunklen = chunk.nbytes if is_memoryview else len(chunk)
                 if (
                     buffer_length > buffer_cutoff
                     or chunklen > buffer_cutoff
-                    or isinstance(chunk, memoryview)
+                    or is_memoryview
                 ):
                     if pieces:
                         output.append(SYM_EMPTY.join(pieces))
                     buffer_length = 0
                     pieces = []
 
-                if chunklen > buffer_cutoff or isinstance(chunk, memoryview):
+                if chunklen > buffer_cutoff or is_memoryview:
                     output.append(chunk)
                 else:
                     pieces.append(chunk)

@@ -195,7 +195,7 @@ class HiredisRespSerializer:
 
         if isinstance(args[0], str):
             args = tuple(args[0].encode().split()) + args[1:]
-        elif b" " in args[0]:
+        elif not isinstance(args[0], memoryview) and b" " in args[0]:
             args = tuple(args[0].split()) + args[1:]
         args = tuple(
             bytes(arg)
@@ -214,6 +214,15 @@ class HiredisRespSerializer:
         return output
 
 
+def _normalize_memoryview(arg: memoryview) -> bytes | memoryview:
+    """Return a contiguous byte buffer whose length equals its byte count."""
+    if not arg.c_contiguous:
+        return arg.tobytes()
+    if arg.ndim != 1 or arg.format != "B":
+        return arg.cast("B")
+    return arg
+
+
 class PythonRespSerializer:
     def __init__(self, buffer_cutoff, encode) -> None:
         self._buffer_cutoff = buffer_cutoff
@@ -229,7 +238,7 @@ class PythonRespSerializer:
         # not encoded.
         if isinstance(args[0], str):
             args = tuple(args[0].encode().split()) + args[1:]
-        elif b" " in args[0]:
+        elif not isinstance(args[0], memoryview) and b" " in args[0]:
             args = tuple(args[0].split()) + args[1:]
 
         buff = b"*%d\r\n" % len(args)
@@ -238,12 +247,11 @@ class PythonRespSerializer:
         for arg in map(self.encode, args):
             # to avoid large string mallocs, chunk the command into the
             # output list if we're sending large values or memoryviews
+            is_memoryview = isinstance(arg, memoryview)
+            if is_memoryview:
+                arg = _normalize_memoryview(arg)
             arg_length = len(arg)
-            if (
-                len(buff) > buffer_cutoff
-                or arg_length > buffer_cutoff
-                or isinstance(arg, memoryview)
-            ):
+            if len(buff) > buffer_cutoff or arg_length > buffer_cutoff or is_memoryview:
                 output.append(b"%s$%d\r\n" % (buff, arg_length))
                 output.append(arg)
                 buff = SYM_CRLF
@@ -1836,18 +1844,19 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
 
         for cmd in commands:
             for chunk in self._command_packer.pack(*cmd):
-                chunklen = len(chunk)
+                is_memoryview = isinstance(chunk, memoryview)
+                chunklen = chunk.nbytes if is_memoryview else len(chunk)
                 if (
                     buffer_length > buffer_cutoff
                     or chunklen > buffer_cutoff
-                    or isinstance(chunk, memoryview)
+                    or is_memoryview
                 ):
                     if pieces:
                         output.append(SYM_EMPTY.join(pieces))
                     buffer_length = 0
                     pieces = []
 
-                if chunklen > buffer_cutoff or isinstance(chunk, memoryview):
+                if chunklen > buffer_cutoff or is_memoryview:
                     output.append(chunk)
                 else:
                     pieces.append(chunk)
