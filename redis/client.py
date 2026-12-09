@@ -2220,7 +2220,8 @@ class Pipeline(Redis):
             [args for args, options in cmds if EMPTY_RESPONSE not in options]
         )
         connection.send_packed_command(all_cmds)
-        errors = []
+        response_inserts = []
+        multi_error = first_error = None
 
         # parse off the response for MULTI
         # NOTE: we need to handle ResponseErrors here and continue
@@ -2229,25 +2230,27 @@ class Pipeline(Redis):
         try:
             self.parse_response(connection, "_")
         except ResponseError as e:
-            errors.append((0, e))
+            multi_error = first_error = e
 
         # and all the other commands
         for i, command in enumerate(commands):
             if EMPTY_RESPONSE in command[1]:
-                errors.append((i, command[1][EMPTY_RESPONSE]))
+                response_inserts.append((i, command[1][EMPTY_RESPONSE]))
             else:
                 try:
                     self.parse_response(connection, "_")
                 except ResponseError as e:
                     self.annotate_exception(e, i + 1, command[0])
-                    errors.append((i, e))
+                    response_inserts.append((i, e))
+                    if first_error is None:
+                        first_error = e
 
         # parse the EXEC.
         try:
             response = self.parse_response(connection, "_")
         except ExecAbortError:
-            if errors:
-                raise errors[0][1]
+            if first_error is not None:
+                raise first_error
             raise
 
         # EXEC clears any watched keys
@@ -2256,9 +2259,12 @@ class Pipeline(Redis):
         if response is None:
             raise WatchError("Watched variable changed.")
 
-        # put any parse errors into the response
-        for i, e in errors:
-            response.insert(i, e)
+        # MULTI has no command index in the EXEC response.
+        if multi_error is not None:
+            raise multi_error
+
+        for i, value in response_inserts:
+            response.insert(i, value)
 
         if len(response) != len(commands):
             self.connection.disconnect()

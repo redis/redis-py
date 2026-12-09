@@ -7936,7 +7936,8 @@ class TransactionStrategy(AbstractStrategy):
         start_time = time.monotonic()
 
         connection.send_packed_command(packed_commands)
-        errors = []
+        response_inserts = []
+        multi_error = first_error = None
 
         # parse off the response for MULTI
         # NOTE: we need to handle ResponseErrors here and continue
@@ -7946,7 +7947,7 @@ class TransactionStrategy(AbstractStrategy):
             redis_node.parse_response(connection, "MULTI")
         except ResponseError as e:
             self.annotate_exception(e, 0, "MULTI")
-            errors.append(e)
+            multi_error = first_error = e
         except self.CONNECTION_ERRORS as cluster_error:
             self.annotate_exception(cluster_error, 0, "MULTI")
             raise
@@ -7954,27 +7955,26 @@ class TransactionStrategy(AbstractStrategy):
         # and all the other commands
         for i, command in enumerate(self._command_queue):
             if EMPTY_RESPONSE in command.options:
-                errors.append((i, command.options[EMPTY_RESPONSE]))
+                response_inserts.append((i, command.options[EMPTY_RESPONSE]))
             else:
                 try:
                     _ = redis_node.parse_response(connection, "_")
-                except self.SLOT_REDIRECT_ERRORS as slot_error:
-                    self.annotate_exception(slot_error, i + 1, command.args)
-                    errors.append(slot_error)
                 except self.CONNECTION_ERRORS as cluster_error:
                     self.annotate_exception(cluster_error, i + 1, command.args)
                     raise
                 except ResponseError as e:
                     self.annotate_exception(e, i + 1, command.args)
-                    errors.append(e)
+                    response_inserts.append((i, e))
+                    if first_error is None:
+                        first_error = e
 
         response = None
         # parse the EXEC.
         try:
             response = redis_node.parse_response(connection, "EXEC")
         except ExecAbortError:
-            if errors:
-                raise errors[0]
+            if first_error is not None:
+                raise first_error
             raise
 
         self._executing = False
@@ -7994,9 +7994,12 @@ class TransactionStrategy(AbstractStrategy):
         if response is None:
             raise WatchError("Watched variable changed.")
 
-        # put any parse errors into the response
-        for i, e in errors:
-            response.insert(i, e)
+        # MULTI has no command index in the EXEC response.
+        if multi_error is not None:
+            raise multi_error
+
+        for i, value in response_inserts:
+            response.insert(i, value)
 
         if len(response) != len(self._command_queue):
             raise InvalidPipelineStack(
@@ -8007,7 +8010,7 @@ class TransactionStrategy(AbstractStrategy):
             )
 
         # find any errors in the response and raise if necessary
-        if raise_on_error or len(errors) > 0:
+        if raise_on_error:
             self._raise_first_error(
                 response,
                 self._command_queue,
