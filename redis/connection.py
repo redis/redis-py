@@ -3316,6 +3316,7 @@ def parse_retry_on_error(value):
 
 URL_QUERY_ARGUMENT_PARSERS = {
     "db": int,
+    "decode_responses": to_bool,
     "socket_timeout": float,
     "socket_connect_timeout": float,
     "socket_read_size": int,

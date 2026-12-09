@@ -1135,6 +1135,26 @@ class TestConnectionPoolURLParsing:
         ):
             assert expected is to_bool(value)
 
+    def test_decode_responses_in_querystring(self):
+        # A false value must come through as the bool False, not the
+        # truthy string "False" (see #4463).
+        for value, expected in (
+            ("False", False),
+            ("false", False),
+            ("0", False),
+            ("no", False),
+            ("True", True),
+            ("yes", True),
+        ):
+            pool = redis.ConnectionPool.from_url(
+                f"redis://localhost/0?decode_responses={value}"
+            )
+            assert pool.connection_kwargs["decode_responses"] is expected
+
+        client = redis.Redis.from_url("redis://localhost/0?decode_responses=false")
+        assert client.get_encoder().decode_responses is False
+        assert client.get_encoder().decode(b"x") == b"x"
+
     def test_client_name_in_querystring(self):
         pool = redis.ConnectionPool.from_url("redis://location?client_name=test-client")
         assert pool.connection_kwargs["client_name"] == "test-client"
