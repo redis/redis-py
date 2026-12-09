@@ -216,6 +216,8 @@ class HiredisRespSerializer:
 
 def _normalize_memoryview(arg: memoryview) -> bytes | memoryview:
     """Return a contiguous byte buffer whose length equals its byte count."""
+    if arg.nbytes == 0:
+        return b""
     if not arg.c_contiguous:
         return arg.tobytes()
     if arg.ndim != 1 or arg.format != "B":

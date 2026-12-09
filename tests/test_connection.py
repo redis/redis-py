@@ -1,4 +1,5 @@
 import copy
+import ctypes
 import gc
 import os
 import platform
@@ -1412,6 +1413,12 @@ class TestMemoryviewPacking:
             pytest.param(memoryview(bytes(range(16))).cast("B", (4, 4)), id="2d"),
             pytest.param(memoryview(b"abcd").cast("I", ()), id="0d"),
             pytest.param(memoryview(array("f")), id="empty-typed"),
+            pytest.param(
+                memoryview(((ctypes.c_ubyte * 2) * 0)()), id="empty-2d-outer"
+            ),
+            pytest.param(
+                memoryview(((ctypes.c_ubyte * 0) * 2)()), id="empty-2d-inner"
+            ),
             pytest.param(memoryview(b"abcdef")[::2], id="strided"),
             pytest.param(memoryview(b"some_arg"), id="bytes"),
         ],
@@ -1428,7 +1435,7 @@ class TestMemoryviewPacking:
             chunks = connection.pack_command(*args)
 
         assert b"".join(chunks) == expected
-        if arg.c_contiguous:
+        if arg.c_contiguous and arg.nbytes > 0:
             (chunk,) = [chunk for chunk in chunks if isinstance(chunk, memoryview)]
             assert chunk.obj is arg.obj
             assert chunk.ndim == 1
