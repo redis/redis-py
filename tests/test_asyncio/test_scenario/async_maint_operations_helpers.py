@@ -70,6 +70,7 @@ from tests.test_scenario.maint_operations_helpers import (
     validate_slot_coverage,
     validate_slots,
     validate_standalone_notifications_disabled,
+    validate_steady_throughput,
 )
 from tests.test_scenario.scenario_monitor import (
     Timeline,
@@ -381,6 +382,7 @@ class AsyncMaintScenarioBase(TestAsyncPushNotificationsBase):
                     await run.app.validate()
                     validate_connections(run.monitor, timeline, expected_dials)
                     validate_held_connections(run.monitor, timeline)
+                    validate_steady_throughput(run.app.stats, run.baseline, timeline)
                     await self._validate_client_state(run)
                 if validate_run is not None:
                     validate_run(run)

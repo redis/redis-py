@@ -899,11 +899,17 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
 
     The baseline is what the client held at the end of the warm-up. From then on,
     in every snapshot, the client holds at most the baseline plus slack in total,
-    and at most WORKERS plus slack per node. In the steady window it is back at
+    and at most WORKERS plus slack per node. In the steady window it holds at most
     the baseline, less what it held to the primaries that are no longer in its
-    topology, and stays there. And every new connection after the warm-up
+    topology, and the count stays put. And every new connection after the warm-up
     replaces one that was lost: a client that opens connections without losing
     any keeps more than it needs, whatever the timing.
+
+    The client may hold fewer connections in the steady window than after the
+    warm-up. Once it lost connections to a node, it opens to the node only as many
+    as its workers use at the same time. A node that gave slots away, or left and
+    came back, can need fewer than its warm-up connections. So no lower bound
+    applies here: validate_steady_throughput checks that the load is back.
 
     The warm-up can end before every worker has its connection to every primary:
     a worker connects to a node only when it sends the node a command, and a
@@ -913,12 +919,6 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     The limits also allow the connections to a primary that joined the topology for
     good, as an added node does. Each worker with a key on it needs one new
     connection, which replaces none.
-
-    A primary that left the topology and came back, as a node does on failback,
-    starts again with no connections.
-    The client then opens to it only as many as its workers use at the same time.
-    For the blocking workload that can be fewer than after the warm-up, so the
-    steady lower bound counts only the connections to the primaries that never left.
     """
     baseline_snapshots = [s for s in monitor.snapshots if s.at <= timeline.warmed_up]
     assert baseline_snapshots, "No snapshot of the client before the warm-up ended"
@@ -935,18 +935,6 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     removed = warm.primaries - steady[-1].primaries
     added = steady[-1].primaries - warm.primaries
     steady_baseline = baseline - sum(warm.sockets.get(n, 0) for n in removed)
-    # A node that left and came back holds only what the workers' concurrency
-    # needs, so its warm-up connections are not required back.
-    returned = (
-        warm.primaries
-        & steady[-1].primaries
-        & {
-            n
-            for c in monitor.changes_between(timeline.warmed_up, timeline.steady_done)
-            for n in c.removed
-        }
-    )
-    stayed_baseline = steady_baseline - sum(warm.sockets.get(n, 0) for n in returned)
     missing = missing_connections(warm, warm.primaries)
     steady_missing = missing_connections(warm, warm.primaries - removed)
     joining = WORKERS * len(added)
@@ -959,8 +947,7 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     peak = max(run, key=lambda s: s.open_sockets)
     logging.info(
         f"Held connections: {baseline} after the warm-up ({steady_baseline} without "
-        f"the removed nodes {sorted(removed)}, {stayed_baseline} also without the "
-        f"returned nodes {sorted(returned)}), {missing} short of what the "
+        f"the removed nodes {sorted(removed)}), {missing} short of what the "
         f"workers need, up to {joining} to the added nodes {sorted(added)}, peak "
         f"{peak.open_sockets}, steady "
         f"{min(s.open_sockets for s in steady)}-"
@@ -986,14 +973,13 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
 
     low = min(s.open_sockets for s in steady)
     high = max(s.open_sockets for s in steady)
-    assert stayed_baseline - TOTAL_CONNECTION_SLACK <= low and (
-        high <= steady_baseline + steady_missing + joining + TOTAL_CONNECTION_SLACK
-    ), (
-        f"The client held {low}-{high} connections in the steady window, not at "
-        f"least the {stayed_baseline} it held after the warm-up to the nodes that "
-        f"never left its topology, and not at most the {steady_baseline} to the "
-        f"nodes still in it, plus up to the {steady_missing} the workers still "
-        f"lacked to them, plus up to {joining} to the added nodes"
+    steady_limit = steady_baseline + steady_missing + joining + TOTAL_CONNECTION_SLACK
+    assert high <= steady_limit, (
+        f"The client held {low}-{high} connections in the steady window, more than "
+        f"the {steady_baseline} it held after the warm-up to the nodes still in its "
+        f"topology, plus up to the {steady_missing} the workers still lacked to "
+        f"them, plus up to {joining} to the added nodes, plus "
+        f"{TOTAL_CONNECTION_SLACK}"
     )
     assert high - low <= STEADY_CONNECTION_DRIFT, (
         f"The held connections still moved between {low} and {high} in the "
@@ -1004,6 +990,24 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
         f"{new} new connections after the warm-up, but only {lost} were lost, "
         f"the workers lacked {missing} and the added nodes need up to {joining}: "
         f"the client opened {new - lost - missing - joining} more than it needed"
+    )
+
+
+def validate_steady_throughput(
+    stats: WorkloadStats, baseline: float, timeline: Timeline
+):
+    """The load is back: in the steady window, the app runs at least
+    MIN_RECOVERED_THROUGHPUT_RATIO of the throughput it had after the warm-up.
+
+    The recovery wait checks the same ratio right after each operation, over a few
+    seconds. This check covers the whole steady window, so a client that recovered
+    and then lost its pace again fails too.
+    """
+    steady = stats.throughput(timeline.steady_started, timeline.steady_done)
+    assert steady >= MIN_RECOVERED_THROUGHPUT_RATIO * baseline, (
+        f"The load did not recover: {steady:.0f} commands/s in the steady window, "
+        f"less than {MIN_RECOVERED_THROUGHPUT_RATIO:.0%} of the {baseline:.0f}/s "
+        f"after the warm-up"
     )
 
 
@@ -1875,6 +1879,7 @@ class MaintScenarioBase(TestPushNotificationsBase):
                     run.app.validate()
                     validate_connections(run.monitor, timeline, expected_dials)
                     validate_held_connections(run.monitor, timeline)
+                    validate_steady_throughput(run.app.stats, run.baseline, timeline)
                     self._validate_client_state(run)
                 if validate_run is not None:
                     validate_run(run)
