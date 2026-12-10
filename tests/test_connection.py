@@ -5545,6 +5545,22 @@ class TestAuthErrorKeepsTheSocket:
         assert calls[0] is not calls[1]
         assert conn._sock is calls[1]
 
+    def test_handshake_on_a_kept_socket_keeps_the_himport_tracking(self):
+        # The kept session still holds its prepared fieldsets, which a later
+        # discard must find
+        conn = Connection(protocol=2)
+        conn._sock = mock.Mock()
+        conn._parser = mock.Mock()
+        conn._himport_prepared = {"fs": 1}
+        conn.send_command = mock.Mock()
+        conn.read_response = mock.Mock(return_value=b"OK")
+
+        conn.connect()
+
+        assert conn._himport_prepared == {"fs": 1}
+        conn.disconnect()
+        assert conn._himport_prepared == {}
+
     def test_re_auth_skips_a_connection_that_needs_the_handshake(self):
         conn = Connection()
         conn._sock = mock.Mock()

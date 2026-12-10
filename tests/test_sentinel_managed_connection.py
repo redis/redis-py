@@ -73,6 +73,34 @@ def test_connect_runs_the_handshake_again_on_the_kept_socket():
 
 
 @pytest.mark.fixed_client
+def test_replica_rotation_opens_a_socket_for_the_next_replica():
+    """
+    A replica that rejects the AUTH keeps its socket. Rotating on to the next
+    replica must not run the handshake on that socket, but open its own.
+    """
+    connection_pool = mock.Mock()
+    connection_pool.is_master = False
+    connection_pool.rotate_slaves.return_value = iter(
+        [("replica-1", 6379), ("replica-2", 6379)]
+    )
+    conn = SentinelManagedConnection(
+        connection_pool=connection_pool, retry=Retry(NoBackoff(), 0)
+    )
+    first_sock, second_sock = mock.Mock(), mock.Mock()
+    conn._connect = mock.Mock(side_effect=[first_sock, second_sock])
+    conn.on_connect_check_health = mock.Mock(
+        side_effect=[redis.AuthenticationError("WRONGPASS"), None]
+    )
+
+    conn.connect()
+
+    assert conn._connect.call_count == 2
+    first_sock.close.assert_called_once()
+    assert conn._sock is second_sock
+    assert (conn.host, conn.port) == ("replica-2", 6379)
+
+
+@pytest.mark.fixed_client
 class TestSentinelManagedConnectionReadResponseTimeout:
     """
     Tests for timeout parameter propagation in SentinelManagedConnection.read_response().

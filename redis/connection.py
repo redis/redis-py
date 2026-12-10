@@ -1453,7 +1453,8 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         # himport_set must re-prepare on this connection. ``_himport_prepared`` maps
         # fieldset name -> the version prepared on the server; ``_himport_reconciled
         # _revision`` is the registry revision this connection last reconciled discards
-        # against. Both are reset on connect/disconnect since the session is gone.
+        # against. Both are reset when the connection is created and on disconnect,
+        # since the session is gone.
         self._himport_prepared: dict[str, int] = {}
         self._himport_reconciled_revision: int = 0
 
@@ -1534,10 +1535,9 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
 
     def on_connect_check_health(self, check_health: bool = True):
         "Initialize the connection, authenticate and select a database"
-        # A new server session has no prepared HIMPORT fieldsets. After an auth
-        # error the session is kept, but tracking none only makes the next
-        # HIMPORT SET prepare its fieldset again.
-        self._reset_himport_state()
+        # The HIMPORT tracking is not reset here. A new socket already starts
+        # with none, and after an auth error the kept session still holds its
+        # prepared fieldsets, which a later discard must find.
         self._parser.on_connect(self)
         parser = self._parser
 
