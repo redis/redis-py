@@ -46,6 +46,10 @@ class SentinelManagedConnection(Connection):
         return s
 
     def connect_to(self, address):
+        if self._sock is not None and (self.host, self.port) != tuple(address):
+            # An auth error kept the socket of another address. Moving on to
+            # this one, such as the next replica, needs a socket of its own.
+            self.disconnect()
         self.host, self.port = address
 
         self.connect_check_health(
