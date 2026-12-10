@@ -5,6 +5,7 @@ from ..exceptions import ConnectionError, InvalidResponse, ResponseError
 from ..typing import EncodableT
 from ..utils import SENTINEL
 from .base import (
+    _REPLY_YIELD_MIN_VALUES,
     AsyncPushNotificationsParser,
     PushNotificationsParser,
     _AsyncRESPBase,
@@ -199,6 +200,7 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
             self._buffer += b"".join(self._chunks)
             self._chunks.clear()
         self._pos = 0
+        self._values = 0
         response = await self._read_response(
             disable_decoding=disable_decoding, push_request=push_request
         )
@@ -210,6 +212,9 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
         self, disable_decoding: bool = False, push_request: bool = False
     ) -> Union[EncodableT, ResponseError, None]:
         while True:
+            self._values += 1
+            if not self._values % _REPLY_YIELD_MIN_VALUES:
+                await self._yield_to_event_loop()
             if not self._stream or not self.encoder:
                 raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
             raw = await self._readline()
