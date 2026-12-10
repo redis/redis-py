@@ -62,6 +62,7 @@ from redis.connection import (
     Connection,
     ConnectionPool,
     SSLConnection,
+    _builtin_connect_func,
     parse_url,
 )
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
@@ -1550,7 +1551,14 @@ class RedisCluster(
         # If the user passed on_connect function we'll save it and run it
         # inside the RedisCluster.on_connect() function
         self.user_on_connect_func = kwargs.pop("redis_connect_func", None)
-        kwargs.update({"redis_connect_func": self.on_connect})
+        if self.user_on_connect_func is None:
+            # Only redis-py's own handshake and READONLY run then, so an auth
+            # error from them keeps the socket, as after the default handshake
+            kwargs.update(
+                {"redis_connect_func": _builtin_connect_func(self.on_connect)}
+            )
+        else:
+            kwargs.update({"redis_connect_func": self.on_connect})
         kwargs = cleanup_kwargs(**kwargs)
         self.otel_config = otel_config
         if otel_config is not None:
@@ -6466,6 +6474,9 @@ class NodeCommands:
         """ """
         connection = self.connection
         unblocked = None
+        # An auth error keeps the socket, so the node's remaining replies are
+        # read before every command of the node is failed with it
+        auth_error = None
         for c in self.commands:
             # if there is a result on this command,
             # it means we ran into an exception
@@ -6488,6 +6499,9 @@ class NodeCommands:
             if c.result is _UNANSWERED:
                 try:
                     c.result = self.parse_response(connection, c.args[0], **c.options)
+                except AuthenticationError as e:
+                    if auth_error is None:
+                        auth_error = e
                 except (ConnectionError, TimeoutError) as e:
                     for c in self.commands:
                         c.result = e
@@ -6496,6 +6510,10 @@ class NodeCommands:
                     c.result = sys.exc_info()[1]
                     if _is_unblocked_by_failover(c.result):
                         unblocked = c.result
+        if auth_error is not None:
+            for c in self.commands:
+                c.result = auth_error
+            return
         if unblocked is not None:
             # The server closes the connection after the UNBLOCKED reply. It
             # was the last reply of this node: a command sent after it gets
@@ -7725,6 +7743,9 @@ class TransactionStrategy(AbstractStrategy):
                 is_retryable=RedisCluster._is_retryable_cluster_error,
                 with_failure_count=True,
             )
+        except AuthenticationError:
+            self._disconnect_after_auth_error_while_watching()
+            raise
         except (ConnectionError, TimeoutError) as e:
             raise _error_to_raise(self._nodes_manager._last_refresh_unreachable_args, e)
         finally:
@@ -7931,11 +7952,23 @@ class TransactionStrategy(AbstractStrategy):
                 is_retryable=RedisCluster._is_retryable_cluster_error,
                 with_failure_count=True,
             )
+        except AuthenticationError:
+            self._disconnect_after_auth_error_while_watching()
+            raise
         except (ConnectionError, TimeoutError) as e:
             raise _error_to_raise(self._nodes_manager._last_refresh_unreachable_args, e)
         finally:
             # The error of a retried attempt serves the run's next attempt only
             self._retrying = None
+
+    def _disconnect_after_auth_error_while_watching(self) -> None:
+        """
+        An auth error keeps the socket, so the handshake runs again on it.
+        While keys are watched it does not: the WATCH is dropped with the
+        socket, as for other connection errors.
+        """
+        if self._watching and self._transaction_connection is not None:
+            self._transaction_connection.disconnect()
 
     def _execute_transaction(
         self, stack: List["PipelineCommand"], raise_on_error: bool
@@ -7975,6 +8008,9 @@ class TransactionStrategy(AbstractStrategy):
 
         connection.send_packed_command(packed_commands)
         errors = []
+        # An auth error keeps the socket, so every reply up to and including
+        # the EXEC is read before it is raised
+        auth_error = None
 
         # parse off the response for MULTI
         # NOTE: we need to handle ResponseErrors here and continue
@@ -7985,6 +8021,9 @@ class TransactionStrategy(AbstractStrategy):
         except ResponseError as e:
             self.annotate_exception(e, 0, "MULTI")
             errors.append(e)
+        except AuthenticationError as e:
+            self.annotate_exception(e, 0, "MULTI")
+            auth_error = e
         except self.CONNECTION_ERRORS as cluster_error:
             self.annotate_exception(cluster_error, 0, "MULTI")
             raise
@@ -7999,6 +8038,10 @@ class TransactionStrategy(AbstractStrategy):
                 except self.SLOT_REDIRECT_ERRORS as slot_error:
                     self.annotate_exception(slot_error, i + 1, command.args)
                     errors.append(slot_error)
+                except AuthenticationError as e:
+                    if auth_error is None:
+                        self.annotate_exception(e, i + 1, command.args)
+                        auth_error = e
                 except self.CONNECTION_ERRORS as cluster_error:
                     self.annotate_exception(cluster_error, i + 1, command.args)
                     raise
@@ -8011,9 +8054,15 @@ class TransactionStrategy(AbstractStrategy):
         try:
             response = redis_node.parse_response(connection, "EXEC")
         except ExecAbortError:
+            if auth_error is not None:
+                raise auth_error
             if errors:
                 raise errors[0]
             raise
+        except AuthenticationError as e:
+            raise auth_error or e
+        if auth_error is not None:
+            raise auth_error
 
         self._executing = False
 

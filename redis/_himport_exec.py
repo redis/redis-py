@@ -13,7 +13,7 @@ The async mirror lives in :mod:`redis.asyncio._himport_exec`; the two are kept
 separate on purpose (the project maintains parallel sync/async stacks by hand).
 """
 
-from redis.exceptions import NoSuchFieldsetError, ResponseError
+from redis.exceptions import AuthenticationError, NoSuchFieldsetError, ResponseError
 from redis.himport import (
     HIMPORT_DISCARD,
     HIMPORT_PREPARE,
@@ -51,13 +51,14 @@ def reconcile_discards(node, conn):
         )
         # One reply per packed DISCARD must be read regardless of a per-command
         # ResponseError, otherwise the unread replies desync the pooled socket.
-        # Drain every reply, then surface the first error (ConnectionError is not
-        # caught: it tears the socket down, so no desync is possible).
+        # Drain every reply, then surface the first error. An auth error keeps the
+        # socket, so it is drained too. Any other ConnectionError is not caught: it
+        # tears the socket down, so no desync is possible.
         first_error = None
         for n in stale:
             try:
                 node.parse_response(conn, HIMPORT_DISCARD)
-            except ResponseError as e:
+            except (ResponseError, AuthenticationError) as e:
                 first_error = first_error or e
             conn._himport_prepared.pop(n, None)
         if first_error is not None:
@@ -82,18 +83,19 @@ def prepare_and_set(node, conn, key, fieldset_name, values, fieldset, asking=Fal
     conn.send_packed_command(conn.pack_commands(commands))
     prep_error = ask_error = set_error = None
     set_resp = None
+    # An auth error keeps the socket, so it is drained like a ResponseError
     try:
         node.parse_response(conn, HIMPORT_PREPARE)
-    except ResponseError as e:
+    except (ResponseError, AuthenticationError) as e:
         prep_error = e
     if asking:
         try:
             node.parse_response(conn, "ASKING")
-        except ResponseError as e:
+        except (ResponseError, AuthenticationError) as e:
             ask_error = e
     try:
         set_resp = node.parse_response(conn, HIMPORT_SET)
-    except ResponseError as e:
+    except (ResponseError, AuthenticationError) as e:
         set_error = e
 
     if prep_error:
@@ -141,14 +143,14 @@ def execute_set(node, conn, key, fieldset_name, values, asking=False):
         )
         try:
             node.parse_response(conn, "ASKING")
-        except ResponseError as ask_error:
+        except (ResponseError, AuthenticationError) as ask_error:
             # ASKING and SET were one packed write, so the SET reply is still
             # queued. Drain it before surfacing the ASKING error, otherwise the
             # connection returns to the pool with an unread reply and desyncs the
-            # next borrower.
+            # next borrower. An auth error keeps the socket, so it is drained too.
             try:
                 node.parse_response(conn, HIMPORT_SET)
-            except ResponseError:
+            except (ResponseError, AuthenticationError):
                 pass
             raise ask_error
     else:
@@ -239,15 +241,16 @@ def drain_pipeline_prepares(node, conn, fieldsets):
     """Drain the ``len(fieldsets)`` leading PREPARE replies of a folded pipeline
     write, marking each fieldset prepared on success.
 
-    Returns the first ``ResponseError`` (or ``None``). The caller must still drain
-    the queued command replies and only then surface this error: every reply on
-    the wire has to be read before raising, or the pooled socket desyncs.
+    Returns the first ``ResponseError`` or ``AuthenticationError`` (or ``None``).
+    The caller must still drain the queued command replies and only then surface
+    this error: every reply on the wire has to be read before raising, or the
+    pooled socket desyncs. An auth error keeps the socket, so it is drained too.
     """
     first_error = None
     for fs in fieldsets:
         try:
             node.parse_response(conn, HIMPORT_PREPARE)
-        except ResponseError as e:
+        except (ResponseError, AuthenticationError) as e:
             first_error = first_error or e
             continue
         conn._himport_prepared[fs.name] = fs.version

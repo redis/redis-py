@@ -117,6 +117,8 @@ class _HiredisParser(BaseParser, PushNotificationsParser):
             raise RedisError("Hiredis is not installed")
         self.socket_read_size = socket_read_size
         self._buffer = bytearray(socket_read_size)
+        self._sock = None
+        self._reader = None
         self.pubsub_push_handler_func = self.handle_pubsub_push_response
         self.node_moving_push_handler_func = None
         self.maintenance_push_handler_func = None
@@ -138,6 +140,11 @@ class _HiredisParser(BaseParser, PushNotificationsParser):
     def on_connect(self, connection, **kwargs):
         import hiredis
 
+        if self._reader is not None and self._sock is connection._sock:
+            # The handshake runs again on the same socket after an auth
+            # error. Keep the reader: it may hold data already read, such as
+            # push notifications.
+            return
         self._sock = connection._sock
         self._socket_timeout = connection.socket_timeout
         kwargs = {

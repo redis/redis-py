@@ -12,7 +12,12 @@ from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio.connection import ConnectionPool as AsyncConnectionPool
 from redis.connection import BlockingConnectionPool, ConnectionPool
 from redis._parsers.base import BaseParser
-from redis.exceptions import DataError, NoSuchFieldsetError, ResponseError
+from redis.exceptions import (
+    AuthenticationError,
+    DataError,
+    NoSuchFieldsetError,
+    ResponseError,
+)
 from redis.himport import (
     HIMPORT_SET,
     HImportFieldset,
@@ -428,6 +433,20 @@ class TestHImportBatchedReadDrain:
         assert pr.call_count == 3  # every packed DISCARD reply drained
         assert conn._himport_prepared == {}  # every stale name dropped regardless
 
+    def test_reconcile_discards_drains_all_replies_on_auth_error(self):
+        # An auth error keeps the socket, so the rest of the DISCARD replies are
+        # drained too
+        registry = HImportRegistry()
+        registry.prepare("a", ["f"])
+        registry.discard("a")
+        conn = _RecordingConn(registry, {"a": 1, "b": 1, "c": 1})
+        client = Redis()
+        replies = [AuthenticationError("NOAUTH"), True, True]
+        with mock.patch.object(client, "parse_response", side_effect=replies) as pr:
+            with pytest.raises(AuthenticationError, match="NOAUTH"):
+                client._himport_reconcile_discards(conn)
+        assert pr.call_count == 3
+
     def test_prepare_pipeline_drains_all_replies_on_error(self):
         registry = HImportRegistry()
         registry.prepare("a", ["f"])
@@ -726,6 +745,27 @@ class TestHImportAskRedirectSync:
         assert conn._himport_prepared["fs"] == fieldset.version
         assert node.parse_response.call_count == 3
 
+    def test_prepare_and_set_drains_all_replies_on_auth_error(self):
+        # An auth error keeps the socket, so ASKING's and SET's replies are drained
+        registry = HImportRegistry()
+        registry.prepare("fs", ["a", "b"])
+        conn = _CapturingConn(registry)
+        fieldset = registry.get("fs")
+        node = mock.Mock()
+        node.parse_response = mock.Mock(
+            side_effect=[
+                AuthenticationError("NOAUTH"),
+                AuthenticationError("NOAUTH"),
+                AuthenticationError("NOAUTH"),
+            ]
+        )
+        with pytest.raises(AuthenticationError):
+            cluster_mod.RedisCluster._himport_prepare_and_set(
+                None, node, conn, "k", "fs", ["v"], fieldset, asking=True
+            )
+        assert node.parse_response.call_count == 3
+        assert "fs" not in conn._himport_prepared
+
     def test_prepare_and_set_without_asking_keeps_bundle(self):
         # Regression guard: without an ASK redirect the batch stays [PREPARE, SET].
         registry = HImportRegistry()
@@ -819,6 +859,23 @@ class TestHImportAskRedirectSync:
             )
         assert node.parse_response.call_count == 2  # SET reply drained
         assert conn.writes == [("packed", [ASKING, SET_K_FS])]  # no retry write
+
+    def test_bare_set_asking_auth_error_drains_set_reply(self):
+        # An auth error keeps the socket, so the SET reply is drained too
+        registry = HImportRegistry()
+        registry.prepare("fs", ["a"])
+        fieldset = registry.get("fs")
+        conn = _CapturingConn(registry, prepared={"fs": fieldset.version})
+        conn._himport_reconciled_revision = registry.revision
+        node = mock.Mock()
+        node.parse_response = mock.Mock(
+            side_effect=[AuthenticationError("NOAUTH"), AuthenticationError("NOAUTH")]
+        )
+        with pytest.raises(AuthenticationError):
+            self._ClusterStub()._himport_execute_set(
+                node, conn, "k", "fs", ["v"], asking=True
+            )
+        assert node.parse_response.call_count == 2
 
 
 @pytest.mark.fixed_client

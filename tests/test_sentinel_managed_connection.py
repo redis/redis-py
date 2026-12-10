@@ -48,6 +48,31 @@ def test_connect_retry_on_timeout_error(master_host):
 
 
 @pytest.mark.fixed_client
+def test_connect_runs_the_handshake_again_on_the_kept_socket():
+    """
+    An auth error keeps the socket, so the next connect runs the handshake on
+    it instead of asking Sentinel for an address and opening a new socket.
+    """
+    connection_pool = mock.Mock()
+    conn = SentinelManagedConnection(connection_pool=connection_pool)
+    sock = mock.Mock()
+    conn._sock = sock
+    conn._needs_auth = True
+    conn._connect = mock.Mock()
+    conn.on_connect_check_health = mock.Mock()
+
+    conn.connect()
+
+    connection_pool.get_master_address.assert_not_called()
+    conn._connect.assert_not_called()
+    conn.on_connect_check_health.assert_called_once_with(
+        check_health=connection_pool.check_connection
+    )
+    assert conn._sock is sock
+    assert not conn._needs_auth
+
+
+@pytest.mark.fixed_client
 class TestSentinelManagedConnectionReadResponseTimeout:
     """
     Tests for timeout parameter propagation in SentinelManagedConnection.read_response().

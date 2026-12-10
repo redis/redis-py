@@ -54,7 +54,14 @@ class SentinelManagedConnection(Connection):
         )
 
     def _connect_retry(self):
-        if self._sock:
+        if self._sock is not None:
+            if self._needs_auth:
+                # An auth error kept this socket: run the handshake on it
+                # again, without asking Sentinel for a new address
+                self.connect_check_health(
+                    check_health=self.connection_pool.check_connection,
+                    retry_socket_connect=False,
+                )
             return  # already connected
         if self.connection_pool.is_master:
             self.connect_to(self.connection_pool.get_master_address())

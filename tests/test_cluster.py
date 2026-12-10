@@ -11298,3 +11298,67 @@ def test_cluster_shards_slots_shape_is_protocol_agnostic():
     assert parse_cluster_shards([]) == []
     assert parse_cluster_shards_unified([]) == []
     assert parse_cluster_shards_with_str_keys([]) == []
+
+
+@pytest.mark.fixed_client
+def test_node_commands_read_drains_the_replies_after_an_auth_error():
+    """
+    An auth error keeps the socket, so the node's remaining replies are read
+    and every command of the node fails with that error.
+    """
+    connection = Mock()
+    auth_error = AuthenticationError("NOAUTH")
+    parse_response = Mock(side_effect=[auth_error, b"OK", b"value"])
+    node_commands = redis.cluster.NodeCommands(parse_response, Mock(), connection)
+    for args in (("GET", "a"), ("SET", "a", "1"), ("GET", "a")):
+        node_commands.append(redis.cluster.PipelineCommand(args))
+
+    node_commands.write()
+    node_commands.read()
+
+    assert parse_response.call_count == 3
+    assert all(c.result is auth_error for c in node_commands.commands)
+    connection.disconnect.assert_not_called()
+
+
+@pytest.mark.fixed_client
+class TestClusterOnConnectAuthError:
+    """
+    Cluster connections always run RedisCluster.on_connect. Without a user
+    redis_connect_func, it runs only redis-py's own handshake, so an auth
+    error from it keeps the socket. With one, any error disconnects, as
+    before.
+    """
+
+    @staticmethod
+    def _connection(**cluster_kwargs):
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, **cluster_kwargs
+        )
+        connect_func = rc.nodes_manager.connection_kwargs["redis_connect_func"]
+        conn = Connection(retry=Retry(NoBackoff(), 0), redis_connect_func=connect_func)
+        sock = Mock()
+        conn._connect = Mock(return_value=sock)
+        conn.on_connect_check_health = Mock(
+            side_effect=AuthenticationError("WRONGPASS")
+        )
+        return conn, sock
+
+    def test_auth_error_keeps_the_socket_without_a_user_connect_func(self):
+        conn, sock = self._connection()
+
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+
+        assert conn._sock is sock
+        assert conn._needs_auth
+
+    def test_auth_error_disconnects_with_a_user_connect_func(self):
+        user_on_connect = Mock()
+        conn, _ = self._connection(redis_connect_func=user_on_connect)
+
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+
+        assert conn._sock is None
+        user_on_connect.assert_not_called()

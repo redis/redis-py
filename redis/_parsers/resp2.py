@@ -1,6 +1,11 @@
 from typing import Any, Union
 
-from ..exceptions import ConnectionError, InvalidResponse, ResponseError
+from ..exceptions import (
+    AuthenticationError,
+    ConnectionError,
+    InvalidResponse,
+    ResponseError,
+)
 from ..typing import EncodableT
 from ..utils import SENTINEL
 from .base import _AsyncRESPBase, _parse_int, _RESPBase
@@ -18,9 +23,17 @@ class _RESP2Parser(_RESPBase):
             result = self._read_response(
                 disable_decoding=disable_decoding, timeout=timeout
             )
-        except BaseException:
+        except BaseException as e:
             if self._buffer:
                 self._buffer.rewind(pos)
+            if self._auth_error is not None:
+                if e is self._auth_error:
+                    self._raise_auth_error_after_its_reply(
+                        pos, disable_decoding=disable_decoding, timeout=timeout
+                    )
+                # Another error won, such as a signal between recording the
+                # auth error and raising it: forget the auth error
+                self._auth_error = None
             raise
         else:
             self._buffer.purge()
@@ -39,6 +52,13 @@ class _RESP2Parser(_RESPBase):
         if byte == b"-":
             response = response.decode("utf-8", errors="replace")
             error = self.parse_error(response)
+            # An auth error keeps the socket: read_response reads the rest of
+            # the reply, then raises it
+            if isinstance(error, AuthenticationError):
+                if self._reading_past_auth_error:
+                    return error
+                self._auth_error = error
+                raise error
             # if the error is a ConnectionError, raise immediately so the user
             # is notified
             if isinstance(error, ConnectionError):

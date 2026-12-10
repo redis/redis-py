@@ -194,6 +194,13 @@ class _RESPBase(BaseParser):
         self.encoder = None
         self._sock = None
         self._buffer = None
+        # The auth error that stopped the reply being read. An auth error
+        # keeps the socket, so read_response reads the rest of that reply
+        # before it raises the error.
+        self._auth_error = None
+        # True while read_response reads the rest of such a reply. Auth errors
+        # are then returned as values, and push frames are skipped.
+        self._reading_past_auth_error = False
 
     def __del__(self):
         try:
@@ -203,6 +210,12 @@ class _RESPBase(BaseParser):
 
     def on_connect(self, connection):
         "Called when the socket connects"
+        if self._buffer is not None and self._sock is connection._sock:
+            # The handshake runs again on the same socket after an auth
+            # error. Keep the buffer: it may hold data already read, such as
+            # push notifications.
+            self.encoder = connection.encoder
+            return
         self._sock = connection._sock
         self._buffer = SocketBuffer(
             self._sock, self.socket_read_size, connection.socket_timeout
@@ -216,6 +229,8 @@ class _RESPBase(BaseParser):
             self._buffer.close()
             self._buffer = None
         self.encoder = None
+        self._auth_error = None
+        self._reading_past_auth_error = False
 
     def can_read(self, timeout: float = 0) -> bool:
         # TODO: Rename this API; it detects pending data or dirty/closed
@@ -223,6 +238,44 @@ class _RESPBase(BaseParser):
         if self._buffer is None:
             return False
         return self._buffer.can_read(timeout)
+
+    def _raise_auth_error_after_its_reply(self, pos, **read_kwargs):
+        """
+        Read the rest of the reply that an auth error stopped, then raise it.
+
+        An auth error keeps the socket, so the buffer must move past the whole
+        reply. The reply may be an aggregate, such as an EXEC reply that holds
+        the error of a queued AUTH.
+
+        The reply is read again from its start, at ``pos``:
+
+        - Auth errors in it are returned as values.
+        - Push frames are skipped: the first read handled them.
+
+        Only this error path pays for the second read. A reply without an auth
+        error is read once, with no extra check. On RESP3, each push frame pays
+        one flag check.
+        """
+        error = self._auth_error
+        self._auth_error = None
+        try:
+            # A disconnect from another thread leaves nothing to read
+            if self._buffer is not None:
+                self._reading_past_auth_error = True
+                try:
+                    self._read_response(**read_kwargs)
+                except BaseException:
+                    # Interrupted again: the next read starts the reply over
+                    if self._buffer is not None:
+                        self._buffer.rewind(pos)
+                    raise
+                finally:
+                    self._reading_past_auth_error = False
+                if self._buffer is not None:
+                    self._buffer.purge()
+            raise error
+        finally:
+            error = None  # avoid creating ref cycles
 
 
 class AsyncBaseParser(BaseParser):
