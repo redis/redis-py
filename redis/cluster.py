@@ -2900,8 +2900,14 @@ class RedisCluster(
                     kwargs.pop("keys", None)
                 else:
                     connection.send_command(*args, **kwargs)
+                    if len(args) > 1 and len(command) == 7:
+                        callback_name = _get_response_callback_name(
+                            args, redis_node.response_callbacks
+                        )
+                    else:
+                        callback_name = command
                     response = redis_node.parse_response(
-                        connection, _get_response_callback_name(args), **kwargs
+                        connection, callback_name, **kwargs
                     )
 
                     # Remove keys entry, it needs only for cache.

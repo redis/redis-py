@@ -9753,6 +9753,15 @@ class TestRedisCommands:
             "get": r.command()["get"]
         }
 
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    def test_command_subcommand_as_separate_argument_custom_callback(
+        self, r: redis.Redis
+    ):
+        r.set_response_callback("COMMAND", lambda response, **options: response)
+        assert r.execute_command("COMMAND", "GETKEYS", "SET", "a", "b") == [b"a"]
+
     @pytest.mark.redismod
     @pytest.mark.onlynoncluster
     @skip_if_server_version_lt("4.0.0")

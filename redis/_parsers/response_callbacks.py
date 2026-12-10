@@ -558,22 +558,25 @@ def _get_response_callback(
     return callback
 
 
-def _get_response_callback_name(args: tuple) -> Any:
+_COMMAND_CALLBACKS = (parse_command, parse_command_resp3, parse_command_unified)
+
+
+def _get_response_callback_name(args: tuple, callbacks: Mapping) -> Any:
     """Return the name to look up the response callback of ``args`` under.
 
     ``COMMAND`` with its subcommand as a separate argument, as in
     ``("COMMAND", "DOCS", "get")``, uses the joined name in the caller's spelling
     (``"COMMAND DOCS"``), so the reply is parsed as for the joined form.
-    ``COMMAND INFO`` keeps the ``COMMAND`` callback, which parses its reply. Other
-    commands only pay for the type and length checks: ``upper()`` runs only for a
-    seven-character name.
+    ``COMMAND INFO`` keeps the ``COMMAND`` callback, which parses its reply. So does
+    any subcommand when ``callbacks`` holds a custom ``COMMAND`` callback, so that
+    callback still gets the reply. Callers check ``len(args) > 1`` and a
+    seven-character ``args[0]`` first, so other commands skip this call.
     """
     command_name = args[0]
     if (
         isinstance(command_name, str)
-        and len(command_name) == 7
-        and len(args) > 1
         and command_name.upper() == "COMMAND"
+        and callbacks.get("COMMAND") in _COMMAND_CALLBACKS
     ):
         subcommand = str_if_bytes(args[1])
         if isinstance(subcommand, str) and subcommand.upper() != "INFO":

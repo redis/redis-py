@@ -2890,9 +2890,13 @@ class ClusterNode:
             await connection.send_packed_command(connection.pack_command(*args))
 
             # Read response
-            return await self.parse_response(
-                connection, _get_response_callback_name(args), **kwargs
-            )
+            if len(args) > 1 and len(args[0]) == 7:
+                callback_name = _get_response_callback_name(
+                    args, self.response_callbacks
+                )
+            else:
+                callback_name = args[0]
+            return await self.parse_response(connection, callback_name, **kwargs)
         except ResponseError as e:
             if _is_unblocked_by_failover(e):
                 # The server closes the connection after this reply

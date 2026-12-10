@@ -976,12 +976,17 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             actual_retry_attempts[0] = failure_count
             self._close_connection(conn, error, failure_count, start_time, command_name)
 
+        if len(args) > 1 and len(command_name) == 7:
+            callback_name = _get_response_callback_name(args, self.response_callbacks)
+        else:
+            callback_name = command_name
+
         if self._single_connection_client:
             self.single_connection_lock.acquire()
         try:
             result = conn.retry.call_with_retry(
                 lambda: self._send_command_parse_response(
-                    conn, _get_response_callback_name(args), *args, **options
+                    conn, callback_name, *args, **options
                 ),
                 failure_callback,
                 with_failure_count=True,
