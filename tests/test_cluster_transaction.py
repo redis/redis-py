@@ -1089,3 +1089,42 @@ class TestClusterTransactionMetricsRecording:
         assert "server.address" in attrs
         assert "server.port" in attrs
         assert "db.namespace" in attrs
+
+
+@pytest.mark.onlycluster
+@pytest.mark.parametrize(
+    "command, watching",
+    [("GET", True), ("EXEC", True), ("EXEC", False)],
+)
+def test_auth_error_drops_the_connection_only_while_watching(r, command, watching):
+    """
+    An auth error keeps the socket, so the handshake runs again on it. While
+    keys are watched it does not: the WATCH is dropped with the socket.
+    """
+    key = "auth-error-transaction"
+    r[key] = 0
+    original_parse = Redis.parse_response
+    failed_on = []
+
+    def fail_after_read(redis_node, conn, name, **options):
+        # The real reply is read first, so a kept socket stays in sync
+        result = original_parse(redis_node, conn, name, **options)
+        if name == command:
+            failed_on.append(conn)
+            raise redis.AuthenticationError("NOAUTH Authentication required.")
+        return result
+
+    with r.pipeline(transaction=True) as pipe:
+        if watching:
+            pipe.watch(key)
+        with patch.object(Redis, "parse_response", fail_after_read):
+            with pytest.raises(redis.AuthenticationError):
+                if command == "GET":
+                    pipe.get(key)
+                else:
+                    pipe.multi()
+                    pipe.set(key, 1)
+                    pipe.execute()
+
+    [connection] = failed_on
+    assert connection.is_connected is not watching

@@ -1,4 +1,5 @@
 from contextlib import closing
+import time
 from unittest import mock
 
 import pytest
@@ -1081,3 +1082,74 @@ class TestPipelineRetryChecker:
 
         assert not pipeline.watching
         assert connection.disconnected
+
+
+@pytest.mark.fixed_client
+class TestPipelineAuthErrorDrain:
+    """
+    An auth error keeps the socket, so every reply of the batch is read
+    before it is raised.
+    """
+
+    COMMANDS = [(("SET", "a", "1"), {}), (("GET", "a"), {})]
+
+    @staticmethod
+    def _pipeline(replies):
+        pipe = redis.Redis().pipeline()
+        pipe.parse_response = mock.Mock(side_effect=replies)
+        connection = mock.Mock()
+        return pipe, connection
+
+    def test_pipeline_reads_every_reply(self):
+        auth_error = redis.AuthenticationError("NOAUTH")
+        pipe, connection = self._pipeline([auth_error, b"OK"])
+
+        with pytest.raises(redis.AuthenticationError) as excinfo:
+            pipe._execute_pipeline(connection, self.COMMANDS, raise_on_error=False)
+
+        assert excinfo.value is auth_error
+        assert pipe.parse_response.call_count == 2
+        connection.disconnect.assert_not_called()
+
+    def test_transaction_reads_every_reply_up_to_the_exec(self):
+        # NOAUTH on the MULTI, on every queued command and on the EXEC
+        auth_error = redis.AuthenticationError("NOAUTH")
+        replies = [auth_error] + [redis.AuthenticationError("NOAUTH")] * 3
+        pipe, connection = self._pipeline(replies)
+
+        with pytest.raises(redis.AuthenticationError) as excinfo:
+            pipe._execute_transaction(connection, self.COMMANDS, raise_on_error=True)
+
+        assert excinfo.value is auth_error
+        assert pipe.parse_response.call_count == 4
+        connection.disconnect.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "callback",
+        ["_on_execute_failure", "_on_immediate_command_failure"],
+    )
+    def test_auth_error_while_watching_disconnects(self, callback):
+        pipe = redis.Redis().pipeline()
+        pipe.watching = True
+        conn = mock.Mock(retry=Retry(NoBackoff(), 1))
+
+        with pytest.raises(redis.WatchError):
+            getattr(pipe, callback)(
+                conn, redis.AuthenticationError("NOAUTH"), 1, time.monotonic(), "GET"
+            )
+
+        conn.disconnect.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "callback",
+        ["_on_execute_failure", "_on_immediate_command_failure"],
+    )
+    def test_auth_error_without_watch_keeps_the_socket(self, callback):
+        pipe = redis.Redis().pipeline()
+        conn = mock.Mock(retry=Retry(NoBackoff(), 1))
+
+        getattr(pipe, callback)(
+            conn, redis.AuthenticationError("NOAUTH"), 1, time.monotonic(), "GET"
+        )
+
+        conn.disconnect.assert_not_called()

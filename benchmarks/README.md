@@ -464,3 +464,33 @@ Stop the example stack when finished:
 ```shell
 docker compose -f docs/examples/opentelemetry/docker-compose.yml down
 ```
+
+## Authentication Error Recovery Benchmark
+
+`auth_error_recovery.py` measures how the sync client recovers from
+authentication errors, and checks that the normal command path costs the
+same. It has three scenarios:
+
+- `handshake`: the credential provider rejects the first handshake. The
+  benchmark reports the time to the first successful command and the sockets
+  opened.
+- `noauth-drain`: a pipeline with `RESET` first and a batch of GETs after it,
+  which get NOAUTH errors. The benchmark reports the time for the failed
+  pipeline plus the next command.
+- `hotpath`: single GETs and pipelines of GETs on an authenticated connection.
+
+The script needs admin credentials that can run ACL commands. The
+`noauth-drain` scenario requires a password for the default user while it
+runs, so run it against a disposable server only.
+
+To compare a change with its baseline, put each checkout first on
+`PYTHONPATH` and run the same command:
+
+```shell
+PYTHONPATH=. python benchmarks/auth_error_recovery.py --scenario all
+PYTHONPATH=../redis-py-baseline python benchmarks/auth_error_recovery.py --scenario all
+```
+
+Add `--ssl` with `--ssl-ca-certs`, `--ssl-certfile` and `--ssl-keyfile` to
+include the TLS handshake in a new connection, and `--delay-ms` to add a delay
+per round trip.

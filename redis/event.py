@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Type, Union
 
 from redis.auth.token import TokenInterface
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
+from redis.exceptions import AuthenticationError
 from redis.observability.recorder import (
     init_connection_count,
     register_pools_connection_count,
@@ -712,7 +713,15 @@ class RegisterReAuthForPubSub(EventListenerInterface):
                 self._connection.send_command(
                     "AUTH", token.try_get("oid"), token.get_value()
                 )
-                self._connection.read_response()
+                try:
+                    self._connection.read_response()
+                except AuthenticationError:
+                    # A pubsub connection is closed after an auth error too:
+                    # the handshake that must run again cannot run on a
+                    # subscribed socket. RESP2 rejects it, and on RESP3 its
+                    # reads would swallow pubsub messages.
+                    self._connection.disconnect()
+                    raise
         del pubsub
 
         self._connection_pool.re_auth_callback(token)

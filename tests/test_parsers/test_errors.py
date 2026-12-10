@@ -1,12 +1,20 @@
 import socket
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+from redis._parsers import Encoder, _HiredisParser, _RESP2Parser, _RESP3Parser
 from redis._parsers.base import BaseParser
 from redis.backoff import NoBackoff
 from redis.client import Redis
-from redis.exceptions import ExternalAuthProviderError, ResponseError
+from redis.exceptions import (
+    AuthenticationError,
+    ExternalAuthProviderError,
+    ResponseError,
+)
+from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis.retry import Retry
+from redis.utils import HIREDIS_AVAILABLE
 
 
 class MockSocket:
@@ -197,3 +205,134 @@ class TestErrorParsing:
 
         with pytest.raises(ExternalAuthProviderError):
             client.get("ldap_error")
+
+
+_PYTHON_PARSERS = [_RESP2Parser, _RESP3Parser]
+_ALL_PARSERS = _PYTHON_PARSERS + [
+    pytest.param(
+        _HiredisParser,
+        marks=pytest.mark.skipif(
+            not HIREDIS_AVAILABLE, reason="hiredis is not installed"
+        ),
+    )
+]
+
+
+@pytest.mark.fixed_client
+class TestConnectionErrorRepliesLeaveTheSocketInSync:
+    """
+    An auth error keeps the socket, so the parser must move past the whole
+    reply that carried it: the next read gets the next reply.
+    """
+
+    @pytest.fixture
+    def parser_and_server(self, request):
+        client_sock, server_sock = socket.socketpair()
+        connection = SimpleNamespace(
+            _sock=client_sock,
+            socket_timeout=1,
+            encoder=Encoder("utf-8", "strict", False),
+        )
+        parser = request.param(socket_read_size=65536)
+        parser.on_connect(connection)
+        yield parser, server_sock
+        parser.on_disconnect()
+        client_sock.close()
+        server_sock.close()
+
+    @pytest.mark.parametrize("parser_and_server", _ALL_PARSERS, indirect=True)
+    def test_top_level_auth_error(self, parser_and_server):
+        parser, server = parser_and_server
+        server.sendall(b"-WRONGPASS invalid username-password pair\r\n+PONG\r\n")
+
+        with pytest.raises(AuthenticationError):
+            parser.read_response()
+        assert parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_server", _ALL_PARSERS, indirect=True)
+    def test_auth_error_first_in_an_array(self, parser_and_server):
+        parser, server = parser_and_server
+        server.sendall(b"*2\r\n-WRONGPASS invalid\r\n+OK\r\n+PONG\r\n")
+
+        with pytest.raises(AuthenticationError):
+            parser.read_response()
+        assert parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_server", _PYTHON_PARSERS, indirect=True)
+    def test_auth_error_later_in_an_array(self, parser_and_server):
+        # As in the EXEC reply of a transaction that queued an AUTH
+        parser, server = parser_and_server
+        server.sendall(b"*3\r\n+OK\r\n-WRONGPASS invalid\r\n:1\r\n+PONG\r\n")
+
+        with pytest.raises(AuthenticationError):
+            parser.read_response()
+        assert parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_server", _PYTHON_PARSERS, indirect=True)
+    def test_interrupted_reply_is_read_again_from_its_start(self, parser_and_server):
+        parser, server = parser_and_server
+        server.sendall(b"*2\r\n-WRONGPASS invalid\r\n")
+
+        with pytest.raises((RedisTimeoutError, socket.timeout)):
+            parser.read_response(timeout=0.05)
+
+        server.sendall(b"+OK\r\n+PONG\r\n")
+        with pytest.raises(AuthenticationError):
+            parser.read_response()
+        assert parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_server", _ALL_PARSERS, indirect=True)
+    def test_on_connect_with_the_same_socket_keeps_the_read_data(
+        self, parser_and_server
+    ):
+        # The handshake runs again on the same socket after an auth error
+        parser, server = parser_and_server
+        server.sendall(b"+FIRST\r\n+SECOND\r\n")
+        assert parser.read_response() == b"FIRST"
+
+        parser.on_connect(
+            SimpleNamespace(
+                _sock=parser._sock,
+                socket_timeout=1,
+                encoder=Encoder("utf-8", "strict", False),
+            )
+        )
+
+        assert parser.read_response() == b"SECOND"
+
+    @pytest.mark.parametrize("parser_and_server", [_RESP3Parser], indirect=True)
+    def test_push_before_the_reply_is_handled_once(self, parser_and_server):
+        # The rest of the reply is read again, but its push frames are not
+        # handled again
+        parser, server = parser_and_server
+        handled = []
+        parser.set_invalidation_push_handler(handled.append)
+        server.sendall(
+            b">2\r\n$10\r\ninvalidate\r\n*1\r\n$3\r\nkey\r\n"
+            b"*2\r\n+OK\r\n-WRONGPASS invalid\r\n+PONG\r\n"
+        )
+
+        with pytest.raises(AuthenticationError):
+            parser.read_response()
+        assert parser.read_response() == b"PONG"
+        assert len(handled) == 1
+
+    @pytest.mark.parametrize("parser_and_server", _PYTHON_PARSERS, indirect=True)
+    def test_another_error_than_the_recorded_auth_error_wins(self, parser_and_server):
+        # A signal between recording the auth error and raising it must
+        # propagate, and must not leave the auth error for a later read
+        parser, server = parser_and_server
+        read_reply = parser._read_response
+
+        def interrupted(*args, **kwargs):
+            parser._auth_error = AuthenticationError("WRONGPASS")
+            raise KeyboardInterrupt
+
+        parser._read_response = interrupted
+        with pytest.raises(KeyboardInterrupt):
+            parser.read_response()
+        assert parser._auth_error is None
+
+        parser._read_response = read_reply
+        server.sendall(b"+PONG\r\n")
+        assert parser.read_response() == b"PONG"
