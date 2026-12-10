@@ -570,12 +570,11 @@ def _get_response_callback_name(args: tuple, callbacks: Mapping) -> Any:
     ``COMMAND INFO`` keeps the ``COMMAND`` callback, which parses its reply. So does
     any subcommand when ``callbacks`` holds a custom ``COMMAND`` callback, so that
     callback still gets the reply. Callers check ``len(args) > 1`` and a
-    seven-character ``args[0]`` first, so other commands skip this call.
+    seven-character string ``args[0]`` first, so other commands skip this call.
     """
     command_name = args[0]
     if (
-        isinstance(command_name, str)
-        and command_name.upper() == "COMMAND"
+        command_name.upper() == "COMMAND"
         and callbacks.get("COMMAND") in _COMMAND_CALLBACKS
     ):
         subcommand = str_if_bytes(args[1])

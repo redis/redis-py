@@ -9762,6 +9762,15 @@ class TestRedisCommands:
         r.set_response_callback("COMMAND", lambda response, **options: response)
         assert r.execute_command("COMMAND", "GETKEYS", "SET", "a", "b") == [b"a"]
 
+    @pytest.mark.onlynoncluster
+    def test_command_name_not_a_string_releases_connection(self, request):
+        r = _get_client(
+            redis.Redis, request, single_connection_client=False, max_connections=1
+        )
+        with pytest.raises(TypeError):
+            r.execute_command(None, "x")
+        assert r.ping()
+
     @pytest.mark.redismod
     @pytest.mark.onlynoncluster
     @skip_if_server_version_lt("4.0.0")

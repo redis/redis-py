@@ -937,6 +937,13 @@ class TestRedisCommands:
         assert await r.execute_command("COMMAND", "GETKEYS", "SET", "a", "b") == [b"a"]
 
     @pytest.mark.onlynoncluster
+    async def test_command_name_not_a_string_releases_connection(self, create_redis):
+        r = await create_redis(max_connections=1)
+        with pytest.raises(TypeError):
+            await r.execute_command(None, "x")
+        assert await r.ping()
+
+    @pytest.mark.onlynoncluster
     async def test_slowlog_get(self, r: redis.Redis, slowlog):
         assert await r.slowlog_reset()
         unicode_string = chr(3456) + "abcd" + chr(3421)

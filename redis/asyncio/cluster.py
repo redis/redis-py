@@ -2890,7 +2890,7 @@ class ClusterNode:
             await connection.send_packed_command(connection.pack_command(*args))
 
             # Read response
-            if len(args) > 1 and len(args[0]) == 7:
+            if len(args) > 1 and isinstance(args[0], str) and len(args[0]) == 7:
                 callback_name = _get_response_callback_name(
                     args, self.response_callbacks
                 )

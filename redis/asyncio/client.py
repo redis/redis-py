@@ -979,6 +979,10 @@ class Redis(
         await self.initialize()
         pool = self.connection_pool
         command_name = args[0]
+        if len(args) > 1 and isinstance(command_name, str) and len(command_name) == 7:
+            callback_name = _get_response_callback_name(args, self.response_callbacks)
+        else:
+            callback_name = command_name
         conn = self.connection or await pool.get_connection()
 
         # Start timing for observability
@@ -994,11 +998,6 @@ class Redis(
             return self._close_connection(
                 conn, error, failure_count, start_time, command_name
             )
-
-        if len(args) > 1 and len(command_name) == 7:
-            callback_name = _get_response_callback_name(args, self.response_callbacks)
-        else:
-            callback_name = command_name
 
         if self.single_connection_client:
             await self._single_conn_lock.acquire()

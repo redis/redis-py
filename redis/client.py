@@ -963,6 +963,10 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         """Execute a command and return a parsed response"""
         pool = self.connection_pool
         command_name = args[0]
+        if len(args) > 1 and isinstance(command_name, str) and len(command_name) == 7:
+            callback_name = _get_response_callback_name(args, self.response_callbacks)
+        else:
+            callback_name = command_name
         conn = self.connection or pool.get_connection()
 
         # Start timing for observability
@@ -975,11 +979,6 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 add_debug_log_for_operation_failure(conn, error, args)
             actual_retry_attempts[0] = failure_count
             self._close_connection(conn, error, failure_count, start_time, command_name)
-
-        if len(args) > 1 and len(command_name) == 7:
-            callback_name = _get_response_callback_name(args, self.response_callbacks)
-        else:
-            callback_name = command_name
 
         if self._single_connection_client:
             self.single_connection_lock.acquire()
