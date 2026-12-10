@@ -55,39 +55,66 @@ class SentinelManagedConnection(Connection):
             s += host_info
         return s + ")>"
 
-    async def connect_to(self, address):
+    async def connect_to(self, address, check_health: bool = True):
         if self._reader is not None and (self.host, self.port) != tuple(address):
             # An auth error kept the socket of another address. Moving on to
             # this one, such as the next replica, needs a socket of its own.
             await self.disconnect()
         self.host, self.port = address
         await self.connect_check_health(
-            check_health=self.connection_pool.check_connection,
+            check_health=check_health and self.connection_pool.check_connection,
             retry_socket_connect=False,
         )
 
-    async def _connect_retry(self):
+    async def _connect_retry(self, check_health: bool = True):
         if self._reader is not None and not self._needs_auth:
             return  # already connected
         # After an auth error the socket is kept. Sentinel still picks the
         # address: connect_to() runs the handshake again on the kept socket
         # only when the address is the same, and opens a new socket otherwise.
         if self.connection_pool.is_master:
-            await self.connect_to(await self.connection_pool.get_master_address())
+            await self.connect_to(
+                await self.connection_pool.get_master_address(), check_health
+            )
         else:
             async with aclosing(self.connection_pool.rotate_slaves()) as slaves:
                 async for slave in slaves:
                     try:
-                        return await self.connect_to(slave)
+                        return await self.connect_to(slave, check_health)
                     except (ConnectionError, TimeoutError):
                         continue
             raise SlaveNotFoundError  # Never be here
 
     async def connect(self):
-        return await self.retry.call_with_retry(
-            self._connect_retry,
-            lambda error: asyncio.sleep(0),
+        await self.retry.call_with_retry(
+            self.connect_check_health,
+            self._on_connect_failure,
+            with_failure_count=True,
         )
+
+    async def _on_connect_failure(self, error, failure_count):
+        if (
+            isinstance(error, SlaveNotFoundError)
+            and self._reader is not None
+            and self._needs_auth
+        ):
+            # Every replica rejected the AUTH: the last one keeps its socket,
+            # as an auth error does.
+            return
+        await super()._on_connect_failure(error, failure_count)
+
+    async def connect_check_health(
+        self, check_health: bool = True, retry_socket_connect: bool = True
+    ):
+        if retry_socket_connect:
+            # One attempt: connect() and the command's retry loop retry it, and a
+            # loop here would nest inside theirs.
+            await self._connect_retry(check_health)
+        else:
+            # connect_to() has already set the address.
+            await super().connect_check_health(
+                check_health=check_health, retry_socket_connect=False
+            )
 
     async def read_response(
         self,
