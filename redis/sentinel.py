@@ -45,7 +45,7 @@ class SentinelManagedConnection(Connection):
             s = s % host_info
         return s
 
-    def connect_to(self, address):
+    def connect_to(self, address, check_health: bool = True):
         if self._sock is not None and (self.host, self.port) != tuple(address):
             # An auth error kept the socket of another address. Moving on to
             # this one, such as the next replica, needs a socket of its own.
@@ -53,28 +53,56 @@ class SentinelManagedConnection(Connection):
         self.host, self.port = address
 
         self.connect_check_health(
-            check_health=self.connection_pool.check_connection,
+            check_health=check_health and self.connection_pool.check_connection,
             retry_socket_connect=False,
         )
 
-    def _connect_retry(self):
+    def _connect_retry(self, check_health: bool = True):
         if self._sock is not None and not self._needs_auth:
             return  # already connected
         # After an auth error the socket is kept. Sentinel still picks the
         # address: connect_to() runs the handshake again on the kept socket
         # only when the address is the same, and opens a new socket otherwise.
         if self.connection_pool.is_master:
-            self.connect_to(self.connection_pool.get_master_address())
+            self.connect_to(self.connection_pool.get_master_address(), check_health)
         else:
             for slave in self.connection_pool.rotate_slaves():
                 try:
-                    return self.connect_to(slave)
+                    return self.connect_to(slave, check_health)
                 except (ConnectionError, TimeoutError):
                     continue
             raise SlaveNotFoundError  # Never be here
 
     def connect(self):
-        return self.retry.call_with_retry(self._connect_retry, lambda error: None)
+        self.retry.call_with_retry(
+            self.connect_check_health,
+            self._on_connect_failure,
+            with_failure_count=True,
+        )
+
+    def _on_connect_failure(self, error, failure_count):
+        if (
+            isinstance(error, SlaveNotFoundError)
+            and self._sock is not None
+            and self._needs_auth
+        ):
+            # Every replica rejected the AUTH: the last one keeps its socket,
+            # as an auth error does.
+            return
+        super()._on_connect_failure(error, failure_count)
+
+    def connect_check_health(
+        self, check_health: bool = True, retry_socket_connect: bool = True
+    ):
+        if retry_socket_connect:
+            # One attempt: connect() and the command's retry loop retry it, and a
+            # loop here would nest inside theirs.
+            self._connect_retry(check_health)
+        else:
+            # connect_to() has already set the address.
+            super().connect_check_health(
+                check_health=check_health, retry_socket_connect=False
+            )
 
     def read_response(
         self,

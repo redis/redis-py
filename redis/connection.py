@@ -1388,13 +1388,14 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
                 check_health=True, retry_socket_connect=False
             ),
             self._on_connect_failure,
+            with_failure_count=True,
         )
 
-    def _on_connect_failure(self, error):
+    def _on_connect_failure(self, error, failure_count):
         # An auth error keeps the socket: the retry runs the handshake again
         # on it.
         if not isinstance(error, _AUTH_ERRORS):
-            self.disconnect(error)
+            self.disconnect(error=error, failure_count=failure_count)
 
     def connect_check_health(
         self, check_health: bool = True, retry_socket_connect: bool = True
