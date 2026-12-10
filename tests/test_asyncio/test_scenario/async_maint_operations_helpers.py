@@ -19,6 +19,7 @@ from tests.test_asyncio.test_scenario.async_fault_injector_client import (
 )
 from tests.test_asyncio.test_scenario.async_scenario_monitor import (
     AsyncClientMonitor,
+    _closed_peers,
     _connected_peers,
     _open_sockets,
     _snapshot,
@@ -660,4 +661,5 @@ class AsyncStandaloneMaintScenarioBase(AsyncMaintScenarioBase):
             self._timeline,
             self._db_config.get("shards_count", 1),
             connected_peers=_connected_peers,
+            closed_peers=_closed_peers,
         )

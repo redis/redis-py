@@ -721,6 +721,14 @@ def validate_connections(
     On Redis Software 8.0.16 (CLOSES_BLOCKED_CONNECTIONS_ON_FAILOVER), a stable
     node may also get one new connection for each blocked connection to it that
     dropped without a timeout.
+
+    A node that left the topology and came back starts again with no connections.
+    The client reconnects to it only when a worker next sends it a command, so the
+    reconnects can come after the steady window started: a consumer of the
+    blocking workload visits its queues one at a time.
+    In the steady window, the new connections to such a node are not counted up to
+    what the client still lacked to it then (see _lacking_to_returned_nodes). They
+    restore what it held after the warm-up.
     """
     after_warmup = timeline.warmed_up
     end = timeline.steady_done
@@ -802,13 +810,24 @@ def validate_connections(
     steady_timeouts = monitor.count(
         "timed_out", start=steady_from, end=timeline.steady_done
     )
-    steady_dials = monitor.count(
+    steady_dials_by_node = monitor.by_address(
         "dial", start=timeline.steady_started, end=timeline.steady_done
+    )
+    lacking = _lacking_to_returned_nodes(monitor, timeline)
+    restoring = sum(
+        min(steady_dials_by_node.get(node, 0), count) for node, count in lacking.items()
+    )
+    steady_dials = sum(steady_dials_by_node.values()) - restoring
+    restored = (
+        f", besides {restoring} that restored the connections the client lacked "
+        f"to the nodes that came back {lacking}"
+        if restoring
+        else ""
     )
     assert steady_dials <= MAX_STEADY_DIALS + steady_timeouts, (
         f"{steady_dials} new connections in the steady window "
-        f"(at most {MAX_STEADY_DIALS}, plus {steady_timeouts} for timeouts); "
-        + timeouts_activity(monitor, steady_from, timeline.steady_done)
+        f"(at most {MAX_STEADY_DIALS}, plus {steady_timeouts} for timeouts)"
+        f"{restored}; " + timeouts_activity(monitor, steady_from, timeline.steady_done)
     )
     # A failed refresh asks for another one.
     steady_refresh_requests = steady_timeouts + monitor.count(
@@ -835,6 +854,35 @@ def validate_connections(
         assert refreshes <= limit, (
             f"{refreshes} topology refreshes during {name} (at most {limit:.0f})"
         )
+
+
+def _lacking_to_returned_nodes(
+    monitor: ClientMonitor, timeline: Timeline
+) -> dict[str, int]:
+    """The connections the client lacked when the steady window started, to each
+    node that left its topology after the warm-up and came back.
+
+    That is what it held to the node at the end of the warm-up, less what it held
+    to it when the steady window started.
+    Nodes it lacked nothing to are left out.
+    """
+    warm = [s for s in monitor.snapshots if s.at <= timeline.warmed_up]
+    started = [s for s in monitor.snapshots if s.at <= timeline.steady_started]
+    if not warm or not started:
+        return {}
+    left = {
+        node
+        for change in monitor.changes_between(
+            timeline.warmed_up, timeline.steady_started
+        )
+        for node in change.removed
+    }
+    returned = left & warm[-1].primaries & started[-1].primaries
+    lacking = {
+        node: warm[-1].sockets.get(node, 0) - started[-1].sockets.get(node, 0)
+        for node in returned
+    }
+    return {node: count for node, count in lacking.items() if count > 0}
 
 
 def _dials_to_dropped_nodes(
@@ -1382,6 +1430,28 @@ def _connected_peers(client: Redis) -> frozenset[str]:
     return frozenset(_snapshot(client).peers)
 
 
+def _closed_peers(client: Redis) -> dict[str, int]:
+    return _snapshot(client).closed_peers
+
+
+def _peers_status(
+    client,
+    peers: frozenset[str],
+    connected_peers: Callable[[Any], frozenset[str]],
+    closed_peers: Callable[[Any], dict[str, int]],
+) -> str:
+    """Where the standalone client is connected, for a status or failure message.
+
+    It also names the sockets the server closed that the client still holds (see
+    ClientSnapshot.closed_peers).
+    """
+    status = f"connected to {sorted(connected_peers(client))}, before {sorted(peers)}"
+    closed = closed_peers(client)
+    if closed:
+        status += f", sockets the server closed, still in the pool: {closed}"
+    return status
+
+
 def _is_unblocked_by_failover(error: CommandError) -> bool:
     """Whether error is the UNBLOCKED reply of a master that was made a replica."""
     return error.error_type == "ResponseError" and error.message.startswith(
@@ -1394,6 +1464,7 @@ def connections_kept_expectation(
     timeline: Timeline,
     shards: int,
     connected_peers: Callable[[Any], frozenset[str]] = _connected_peers,
+    closed_peers: Callable[[Any], dict[str, int]] = _closed_peers,
 ) -> Expectation:
     """The operation moves data behind the standalone endpoint, and the client
     keeps its connections.
@@ -1403,8 +1474,11 @@ def connections_kept_expectation(
     timeline is not used. The parameter is there so that both standalone
     expectations take the same arguments.
     shards is the number of shards behind the endpoint before the operation.
-    connected_peers(client) returns the IPs the client is connected to.
-    The default reads a sync client.
+    connected_peers(client) returns the IPs the client is connected to, through
+    sockets the server still serves.
+    closed_peers(client) returns the sockets the server closed that the client still
+    holds, by IP. The status names them.
+    The defaults read a sync client.
     The async suite passes its own.
 
     A moved shard's old master is made a replica.
@@ -1433,7 +1507,7 @@ def connections_kept_expectation(
         return True
 
     def status(client) -> str:
-        return f"connected to {sorted(connected_peers(client))}, before {sorted(peers)}"
+        return _peers_status(client, peers, connected_peers, closed_peers)
 
     def validate(monitor: ClientMonitor, timeline: Timeline):
         start, end = timeline.transition_windows()[-1]
@@ -1476,6 +1550,7 @@ def connections_moved_expectation(
     timeline: Timeline,
     shards: int,
     connected_peers: Callable[[Any], frozenset[str]] = _connected_peers,
+    closed_peers: Callable[[Any], dict[str, int]] = _closed_peers,
     data_moves: bool = False,
 ) -> Expectation:
     """The operation moves the standalone endpoint to another node, and the client
@@ -1484,11 +1559,17 @@ def connections_moved_expectation(
     peers is the set of IPs the client was connected to before the operation.
     The client reconnects through the endpoint's DNS name, which now points to the
     new node.
+    A socket the server closed does not count as connected to the old node.
+    An idle connection in the pool keeps such a socket until the client next uses
+    it, which can be long after the operation.
     The reconnects are expected dials: validate_connections does not count them,
     and validate checks that the client replaces each lost connection at most once.
     shards is the number of shards behind the endpoint.
-    connected_peers(client) returns the IPs the client is connected to.
-    The default reads a sync client.
+    connected_peers(client) returns the IPs the client is connected to, through
+    sockets the server still serves.
+    closed_peers(client) returns the sockets the server closed that the client still
+    holds, by IP. The status names them.
+    The defaults read a sync client.
     The async suite passes its own.
 
     data_moves is set when the operation also moves data.
@@ -1506,7 +1587,7 @@ def connections_moved_expectation(
         return bool(current) and not current & peers
 
     def status(client) -> str:
-        return f"connected to {sorted(connected_peers(client))}, before {sorted(peers)}"
+        return _peers_status(client, peers, connected_peers, closed_peers)
 
     def expected_dials(event: _Event) -> bool:
         start, end = timeline.transition_windows()[-1]
@@ -1529,10 +1610,12 @@ def connections_moved_expectation(
             f"{MAX_DIALS_PER_SECOND}), {peak_at - start:.1f}s into it: "
             + second_activity(monitor, peak_at)
         )
-        final = frozenset(monitor.snapshots[-1].peers)
+        last = monitor.snapshots[-1]
+        final = frozenset(last.peers)
         assert final and not final & peers, (
             f"The client ends connected to {sorted(final)}, expected only nodes "
-            f"other than {sorted(peers)} after the endpoint moved"
+            f"other than {sorted(peers)} after the endpoint moved; sockets the "
+            f"server closed, still in the pool: {last.closed_peers}"
         )
 
     return Expectation(

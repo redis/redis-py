@@ -27,6 +27,7 @@ from tests.test_scenario.scenario_monitor import (
     _mapped_slots,
     _now,
     _primaries,
+    _socket_of,
     record,
     record_relaxed,
     record_sent,
@@ -35,6 +36,7 @@ from tests.test_scenario.scenario_monitor import (
     refreshing,
     relaxations,
     relaxed_connections,
+    sock_tcp_info,
     unattributed_events,
 )
 
@@ -213,22 +215,40 @@ def _connections_to(client: Redis | RedisCluster, address: str) -> int:
     return sum(1 for conn in node._connections if conn.is_connected)
 
 
-def _peers(connections: list) -> dict[str, int]:
-    """Count the connections by the IP they are connected to."""
-    return dict(
-        Counter(peer for peer in (c.getpeername() for c in connections) if peer)
-    )
+def _peers(connections: list) -> tuple[dict[str, int], dict[str, int]]:
+    """Count the connections by the IP they are connected to.
+
+    Returns the sockets the server still serves, then the ones it closed (see
+    ClientSnapshot.closed_peers).
+    """
+    served: Counter[str] = Counter()
+    closed: Counter[str] = Counter()
+    for conn in connections:
+        peer = conn.getpeername()
+        if not peer:
+            continue
+        tcp = sock_tcp_info(_socket_of(conn))
+        (closed if tcp is not None and tcp.server_closed else served)[peer] += 1
+    return dict(served), dict(closed)
 
 
 def _connected_peers(client: Redis) -> frozenset[str]:
-    """The IPs the standalone client is connected to."""
+    """The IPs the standalone client is connected to, through sockets the server
+    still serves."""
     return frozenset(_snapshot(client).peers)
+
+
+def _closed_peers(client: Redis) -> dict[str, int]:
+    """The sockets the server closed that the standalone client still holds, by
+    IP."""
+    return _snapshot(client).closed_peers
 
 
 def _standalone_snapshot(client: Redis) -> ClientSnapshot:
     connections = _client_connections(client)
     endpoint = _endpoint(client)
     connected = sum(1 for conn in connections if conn.is_connected)
+    served, closed = _peers(connections)
     return ClientSnapshot(
         _now(),
         frozenset({endpoint}),
@@ -236,7 +256,8 @@ def _standalone_snapshot(client: Redis) -> ClientSnapshot:
         {endpoint: connected},
         connected,
         0,
-        _peers(connections),
+        served,
+        closed,
     )
 
 

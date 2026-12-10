@@ -192,10 +192,15 @@ class ClientSnapshot:
     open_sockets: int
     # slots the client's slot map routes to a node; 0 for a standalone client
     mapped_slots: int
-    # peer IP -> connected sockets. Filled only for a standalone client.
+    # peer IP -> connected sockets the server still serves. Filled only for a
+    # standalone client.
     # An endpoint rebind moves the connections to another node's IP.
     # The counts by endpoint name above cannot show that.
     peers: dict[str, int] = field(default_factory=dict)
+    # peer IP -> sockets the server closed, which the client still holds. The
+    # client finds out only when it next uses one, so an idle connection in the
+    # pool can keep the old IP long after the server closed it.
+    closed_peers: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -444,12 +449,29 @@ def blocking_command() -> Iterator[None]:
 # struct tcp_info of Linux (linux/tcp.h), up to tcpi_total_retrans: 8 one-byte
 # fields, then 24 four-byte ones.
 _TCP_INFO = struct.Struct("=8B24I")
+# The TCP states of linux/tcp_states.h, by number.
+_TCP_STATES = {
+    1: "ESTABLISHED",
+    2: "SYN_SENT",
+    3: "SYN_RECV",
+    4: "FIN_WAIT1",
+    5: "FIN_WAIT2",
+    6: "TIME_WAIT",
+    7: "CLOSE",
+    8: "CLOSE_WAIT",
+    9: "LAST_ACK",
+    10: "LISTEN",
+    11: "CLOSING",
+}
+# The states of a socket whose peer closed its side.
+_PEER_CLOSED_STATES = frozenset({"CLOSE", "CLOSE_WAIT", "LAST_ACK", "CLOSING"})
 
 
 @dataclass(frozen=True)
 class TcpInfo:
     """The kernel's TCP state of a connection's socket (Linux TCP_INFO).
 
+    state is the TCP state, such as ESTABLISHED or CLOSE_WAIT.
     unacked is how many sent segments the server has not acknowledged yet.
     retransmits is how many retransmission timeouts in a row the oldest of them
     hit.
@@ -461,6 +483,7 @@ class TcpInfo:
     last_ack_recv_ms is how long ago an acknowledgement last came.
     """
 
+    state: str
     unacked: int
     retransmits: int
     lost: int
@@ -484,9 +507,15 @@ class TcpInfo:
         """
         return self.unacked > 0
 
+    @property
+    def server_closed(self) -> bool:
+        """Whether the server closed its side of the connection."""
+        return self.state in _PEER_CLOSED_STATES
+
     def __str__(self) -> str:
         return (
-            f"TCP: unacked {self.unacked}, retransmits {self.retransmits}, "
+            f"TCP: state {self.state}, unacked {self.unacked}, retransmits "
+            f"{self.retransmits}, "
             f"lost {self.lost}, retransmitted {self.retrans}, total retransmits "
             f"{self.total_retrans}, rtt {self.rtt_ms:.1f}ms, last data received "
             f"{self.last_data_recv_ms}ms ago, last ACK received "
@@ -508,7 +537,11 @@ def tcp_info(connection) -> TcpInfo | None:
     None if the connection has no socket, or the platform has no TCP_INFO (it is
     Linux only).
     """
-    sock = _socket_of(connection)
+    return sock_tcp_info(_socket_of(connection))
+
+
+def sock_tcp_info(sock) -> TcpInfo | None:
+    """The TCP state of sock; see tcp_info."""
     option = getattr(socket, "TCP_INFO", None)
     if sock is None or option is None:
         return None
@@ -520,6 +553,7 @@ def tcp_info(connection) -> TcpInfo | None:
         return None
     fields = _TCP_INFO.unpack_from(raw)
     return TcpInfo(
+        state=_TCP_STATES.get(fields[0], str(fields[0])),
         unacked=fields[12],
         retransmits=fields[2],
         lost=fields[14],
@@ -1064,27 +1098,40 @@ def _connections_to(client: Redis | RedisCluster, address: str) -> int:
     return sum(1 for conn in _pool_connections(node) if conn._sock is not None)
 
 
-def _peer(conn) -> str | None:
-    """The IP the connection is connected to, or None if it is not connected."""
+def _peer(conn) -> tuple[str, bool] | None:
+    """The IP the connection is connected to, and whether the server closed its
+    side, or None if it is not connected."""
     sock = conn._sock
     if sock is None:
         return None
     try:
-        return sock.getpeername()[0]
+        ip = sock.getpeername()[0]
     except OSError:
         # Another thread closed the socket meanwhile.
         return None
+    tcp = sock_tcp_info(sock)
+    return ip, tcp is not None and tcp.server_closed
 
 
-def _peers(connections: list) -> dict[str, int]:
-    """Count the connections by the IP they are connected to."""
-    return dict(Counter(peer for peer in map(_peer, connections) if peer is not None))
+def _peers(connections: list) -> tuple[dict[str, int], dict[str, int]]:
+    """Count the connections by the IP they are connected to.
+
+    Returns the sockets the server still serves, then the ones it closed (see
+    ClientSnapshot.closed_peers).
+    """
+    served: Counter[str] = Counter()
+    closed: Counter[str] = Counter()
+    for peer in map(_peer, connections):
+        if peer is not None:
+            (closed if peer[1] else served)[peer[0]] += 1
+    return dict(served), dict(closed)
 
 
 def _standalone_snapshot(client: Redis) -> ClientSnapshot:
     connections = _client_connections(client)
     endpoint = _endpoint(client)
     connected = sum(1 for conn in connections if conn._sock is not None)
+    served, closed = _peers(connections)
     return ClientSnapshot(
         _now(),
         frozenset({endpoint}),
@@ -1092,7 +1139,8 @@ def _standalone_snapshot(client: Redis) -> ClientSnapshot:
         {endpoint: connected},
         connected,
         0,
-        _peers(connections),
+        served,
+        closed,
     )
 
 
