@@ -2186,7 +2186,7 @@ URL_QUERY_ARGUMENT_PARSERS: Mapping[str, Callable[..., object]] = MappingProxyTy
         "retry_on_timeout": to_bool,
         "retry_on_error": parse_retry_on_error,
         "max_connections": int,
-        "health_check_interval": int,
+        "health_check_interval": float,
         "ssl_check_hostname": to_bool,
         "ssl_include_verify_flags": parse_ssl_verify_flags,
         "ssl_exclude_verify_flags": parse_ssl_verify_flags,
