@@ -58,7 +58,12 @@ def reconcile_discards(node, conn):
         for n in stale:
             try:
                 node.parse_response(conn, HIMPORT_DISCARD)
-            except (ResponseError, AuthenticationError) as e:
+            except AuthenticationError as e:
+                # The session is kept and still holds the fieldset: keep it
+                # tracked, so the next reconcile sends its DISCARD again
+                first_error = first_error or e
+                continue
+            except ResponseError as e:
                 first_error = first_error or e
             conn._himport_prepared.pop(n, None)
         if first_error is not None:

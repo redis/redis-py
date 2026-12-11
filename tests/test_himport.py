@@ -446,6 +446,9 @@ class TestHImportBatchedReadDrain:
             with pytest.raises(AuthenticationError, match="NOAUTH"):
                 client._himport_reconcile_discards(conn)
         assert pr.call_count == 3
+        # The rejected DISCARD stays tracked, so the next reconcile sends it again
+        assert conn._himport_prepared == {"a": 1}
+        assert conn._himport_reconciled_revision != registry.revision
 
     def test_prepare_pipeline_drains_all_replies_on_error(self):
         registry = HImportRegistry()
