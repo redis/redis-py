@@ -1325,6 +1325,7 @@ class PubSub:
 
     def on_connect(self, connection) -> None:
         "Re-subscribe to any channels and patterns previously subscribed to"
+        self.health_check_response_counter = 0
         self.pending_unsubscribe_channels.clear()
         self.pending_unsubscribe_patterns.clear()
         self.pending_unsubscribe_shard_channels.clear()
@@ -1376,9 +1377,20 @@ class PubSub:
         """
         ttl = 10
         conn = self.connection
+        no_response = object()
+
+        def read_health_check_response():
+            if not conn.is_connected:
+                conn.connect()
+            if self.health_check_response_counter > 0 and conn.can_read(
+                timeout=conn.socket_timeout
+            ):
+                return conn.read_response()
+            return no_response
+
         while conn and self.health_check_response_counter > 0 and ttl > 0:
-            if self._execute(conn, conn.can_read, timeout=conn.socket_timeout):
-                response = self._execute(conn, conn.read_response)
+            response = self._execute(conn, read_health_check_response)
+            if response is not no_response:
                 if self.is_health_check_response(response):
                     self.health_check_response_counter -= 1
                 else:
