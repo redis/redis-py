@@ -2273,7 +2273,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             [args for args, options in cmds if EMPTY_RESPONSE not in options],
         )
         await connection.send_packed_command(all_cmds)
-        errors = []
+        response_inserts = []
+        first_error = None
         may_yield = len(commands) >= _PIPELINE_YIELD_MIN_COMMANDS
 
         # parse off the response for MULTI
@@ -2283,27 +2284,29 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         try:
             await self.parse_response(connection, "_")
         except ResponseError as err:
-            errors.append((0, err))
+            first_error = err
 
         # and all the other commands
         for i, command in enumerate(commands):
             if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
                 await _yield_in_read_loop(connection)
             if EMPTY_RESPONSE in command[1]:
-                errors.append((i, command[1][EMPTY_RESPONSE]))
+                response_inserts.append((i, command[1][EMPTY_RESPONSE]))
             else:
                 try:
                     await self.parse_response(connection, "_")
                 except ResponseError as err:
                     self.annotate_exception(err, i + 1, command[0])
-                    errors.append((i, err))
+                    response_inserts.append((i, err))
+                    if first_error is None:
+                        first_error = err
 
         # parse the EXEC.
         try:
             response = await self.parse_response(connection, "_")
         except ExecAbortError as err:
-            if errors:
-                raise errors[0][1] from err
+            if first_error is not None:
+                raise first_error from err
             raise
 
         # EXEC clears any watched keys
@@ -2312,9 +2315,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         if response is None:
             raise WatchError("Watched variable changed.") from None
 
-        # put any parse errors into the response
-        for i, e in errors:
-            response.insert(i, e)
+        for i, value in response_inserts:
+            response.insert(i, value)
 
         if len(response) != len(commands):
             if self.connection:
