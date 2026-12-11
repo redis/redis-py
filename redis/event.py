@@ -716,10 +716,11 @@ class RegisterReAuthForPubSub(EventListenerInterface):
                 try:
                     self._connection.read_response()
                 except AuthenticationError:
-                    # A pubsub connection is closed after an auth error too:
-                    # the handshake that must run again cannot run on a
-                    # subscribed socket. RESP2 rejects it, and on RESP3 its
-                    # reads would swallow pubsub messages.
+                    # Closed, not kept as other connections are after an auth
+                    # error: running the handshake again on this subscribed
+                    # socket would swallow pubsub messages and subscribe the
+                    # channels a second time. The pubsub reconnects on its next
+                    # read and subscribes again with current credentials.
                     self._connection.disconnect()
                     raise
         del pubsub
