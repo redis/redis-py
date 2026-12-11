@@ -1791,6 +1791,24 @@ def parse_cluster_links_resp3_to_resp2_legacy(response, **options):
     ]
 
 
+def parse_cluster_slot_stats(response, **options):
+    """CLUSTER SLOT-STATS → ``{slot: {statistic: value, …}, …}`` in every mode.
+
+    Each slot's statistics arrive as a flat ``[name, value, …]`` list on RESP2
+    and as a map on RESP3. Both become a ``dict`` with ``str`` statistic names,
+    whatever the protocol, ``legacy_responses`` and ``decode_responses``, and
+    the slots keep the order the server sent them in.
+    """
+    return {
+        slot: (
+            {str_if_bytes(name): value for name, value in stats.items()}
+            if isinstance(stats, dict)
+            else pairs_to_dict(stats, decode_keys=True)
+        )
+        for slot, stats in response
+    }
+
+
 def string_keys_to_dict(key_string, callback):
     return dict.fromkeys(key_string.split(), callback)
 

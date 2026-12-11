@@ -1285,6 +1285,16 @@ _NONDETERMINISTIC_KEYLESS_PER_NODE = replace(
     _NONDETERMINISTIC_KEYLESS_PER_SHARD, request_policy=RequestPolicy.ALL_NODES
 )
 
+# ``_WRITE_KEYLESS``, for CLUSTER SLOT-STATS. The server tips it ``nondeterministic_output``
+# and ``request_policy:all_shards`` with no response policy, as each primary reports only
+# the slots it serves; the cluster client merges the replies with the command's result
+# callback. It is flagged ``loading`` and ``stale``, not ``readonly``.
+_NONDETERMINISTIC_KEYLESS_ALL_SHARDS = replace(
+    _WRITE_KEYLESS,
+    request_policy=RequestPolicy.ALL_SHARDS,
+    has_nondeterministic_output=True,
+)
+
 _WRITE_KEYED = CommandMetadata(
     request_policy=RequestPolicy.DEFAULT_KEYED,
     response_policy=ResponsePolicy.DEFAULT_KEYED,
@@ -1316,9 +1326,10 @@ _DONT_CACHE_WRITE_KEYED = replace(_WRITE_KEYED, is_dont_cache=True)
 # stack image), with the core entries also compared against 7.4.2 to ensure the minimum
 # supported version does not disagree on the fields that decide cacheability. The
 # exceptions are the ``bless`` container, which first ships in 8.11 and was validated against
-# that release's ``COMMAND INFO`` reply, and the set member expiration reads (``sexpiretime``,
+# that release's ``COMMAND INFO`` reply, the set member expiration reads (``sexpiretime``,
 # ``spexpiretime``, ``sttl``, ``spttl``) and ``bitrangeintarray``, which first ship in 8.12
-# and were validated against the ``COMMAND INFO`` reply of an 8.11.240 build.
+# and were validated against the ``COMMAND INFO`` reply of an 8.11.240 build, and
+# ``cluster slot-stats``, which was validated against the 8.12.0 ``COMMAND INFO`` reply.
 #
 # The table is not exhaustive: on 8.10.0 the server reports 127 cacheable commands and this
 # covers 80 of them. The count is version-qualified because it moves between releases - a
@@ -1400,6 +1411,7 @@ _STATIC_COMMAND_METADATA: CommandMetadataRecordsCache = MappingProxyType(
                     has_complete_metadata=True,
                 ),
                 "bless set": _WRITE_KEYED,
+                "cluster slot-stats": _NONDETERMINISTIC_KEYLESS_ALL_SHARDS,
                 # From STATIC_POLICIES. COMMAND is flagged loading/stale, not readonly,
                 # and takes no keys. Routing policies are withheld so the cluster client preserves
                 # the 2-word COMMAND COUNT, COMMAND LIST, COMMAND GETKEYS default-node flags.

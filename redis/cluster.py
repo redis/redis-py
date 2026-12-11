@@ -198,6 +198,39 @@ def parse_pubsub_numsub(command, res, **options):
     return ret_numsub
 
 
+def parse_cluster_slot_stats_result(command, res, **options):
+    """
+    Merge the ``{slot: statistics}`` CLUSTER SLOT-STATS replies of several nodes
+    into one.
+
+    Each primary reports only the slots it serves. An ``orderby`` query, as
+    ``cluster_slot_stats`` passes it, is ordered the way the server orders it - by that
+    statistic, descending unless ``asc``, with ties in slot order - and cut to
+    ``limit``, so the result is what a single node serving every slot would return:
+    each node returned its own best ``limit`` slots, so the overall best are among them.
+    Anything else - a slot range, or a command sent without the ``orderby`` option - is
+    put in slot order.
+    """
+    if len(res) == 1:
+        return next(iter(res.values()))
+
+    stats = [entry for reply in res.values() for entry in reply.items()]
+    orderby = options.get("orderby")
+    if orderby is None:
+        stats.sort(key=lambda entry: entry[0])
+        return dict(stats)
+
+    # The server matches ``orderby`` case-insensitively
+    name = str_if_bytes(orderby).lower()
+    if options.get("asc"):
+        stats.sort(key=lambda entry: (entry[1][name], entry[0]))
+    else:
+        stats.sort(key=lambda entry: (-entry[1][name], entry[0]))
+
+    limit = options.get("limit")
+    return dict(stats if limit is None else stats[:limit])
+
+
 def _first_successful_reply(res: Dict[str, Any]) -> Any:
     """
     Any reply will do: the errors were already raised or dropped, so every reply left is
@@ -1121,6 +1154,7 @@ class AbstractRedisCluster:
             ["SCRIPT EXISTS"], lambda command, res: [all(k) for k in zip(*res.values())]
         ),
         list_keys_to_dict(["SCRIPT FLUSH"], lambda command, res: all(res.values())),
+        list_keys_to_dict(["CLUSTER SLOT-STATS"], parse_cluster_slot_stats_result),
     )
 
     ERRORS_ALLOW_RETRY = (
