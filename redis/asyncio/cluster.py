@@ -50,7 +50,11 @@ from redis._defaults import (
 )
 from redis._parsers import AsyncCommandsParser, Encoder
 from redis._parsers.helpers import decode_info, get_response_callbacks
-from redis._parsers.response_callbacks import _get_response_callback
+from redis._parsers.response_callbacks import (
+    _COMMAND_NAMES,
+    _get_response_callback,
+    _get_response_callback_name,
+)
 from redis._parsers.socket import SERVER_CLOSED_CONNECTION_ERROR
 from redis.asyncio import _himport_exec
 from redis.asyncio.client import (
@@ -2899,9 +2903,15 @@ class ClusterNode:
 
             # Read response
             command = args[0]
+            if len(args) > 1 and isinstance(command, str) and command in _COMMAND_NAMES:
+                callback_name = _get_response_callback_name(
+                    args, self.response_callbacks
+                )
+            else:
+                callback_name = command
             return await self.parse_response(
                 connection,
-                command,
+                callback_name,
                 _block_time=(
                     _block_time_seconds(args)
                     if isinstance(command, str) and command in _BLOCK_TIME_ARGUMENTS
