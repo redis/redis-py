@@ -178,6 +178,78 @@ async def test_failed_context_entry_does_not_close_client(
 
 
 @pytest.mark.fixed_client
+@pytest.mark.parametrize("owns_pool", [True, False])
+async def test_failed_last_context_entry_closes_the_idle_connections(
+    monkeypatch, owns_pool
+):
+    """
+    An auth error keeps the socket of the rejected connection. A failed entry
+    that leaves no active context closes the idle connections of a pool the
+    client owns, and leaves the connections in use and the client open.
+    """
+    client = Redis(host="localhost", port=6379)
+    client.auto_close_connection_pool = owns_pool
+    monkeypatch.setattr(
+        client, "initialize", AsyncMock(side_effect=RuntimeError("initialization"))
+    )
+    disconnect = AsyncMock()
+    monkeypatch.setattr(client.connection_pool, "disconnect", disconnect)
+    close = AsyncMock()
+    monkeypatch.setattr(client, "aclose", close)
+
+    with pytest.raises(RuntimeError, match="initialization"):
+        async with client:
+            pass
+
+    if owns_pool:
+        disconnect.assert_awaited_once_with(inuse_connections=False)
+    else:
+        disconnect.assert_not_called()
+    close.assert_not_awaited()
+
+
+@pytest.mark.fixed_client
+async def test_failed_context_entry_keeps_an_active_context_connections(
+    monkeypatch,
+):
+    client = Redis(host="localhost", port=6379)
+    monkeypatch.setattr(client, "initialize", AsyncMock(return_value=client))
+    disconnect = AsyncMock()
+    monkeypatch.setattr(client.connection_pool, "disconnect", disconnect)
+    monkeypatch.setattr(client, "aclose", AsyncMock())
+
+    async with client:
+        monkeypatch.setattr(
+            client, "initialize", AsyncMock(side_effect=RuntimeError("initialization"))
+        )
+        with pytest.raises(RuntimeError, match="initialization"):
+            async with client:
+                pass
+        disconnect.assert_not_called()
+
+
+@pytest.mark.fixed_client
+async def test_failed_context_entry_raises_its_own_error_when_the_close_fails(
+    monkeypatch,
+):
+    client = Redis(host="localhost", port=6379)
+    error = RuntimeError("initialization")
+    monkeypatch.setattr(client, "initialize", AsyncMock(side_effect=error))
+    monkeypatch.setattr(
+        client.connection_pool,
+        "disconnect",
+        AsyncMock(side_effect=TimeoutError("close timed out")),
+    )
+
+    with pytest.raises(RuntimeError) as exc_info:
+        async with client:
+            pass
+
+    assert exc_info.value is error
+    assert client._usage_counter == 0
+
+
+@pytest.mark.fixed_client
 async def test_nested_context_exit_preserves_active_context(client, monkeypatch):
     close = AsyncMock()
     monkeypatch.setattr(client, "aclose", close)

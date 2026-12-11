@@ -39,6 +39,7 @@ from tests.test_scenario.maint_operations_helpers import (
     reconnects_settled,
     recovery_status,
     validate_auth_outage,
+    validate_outage_keeps_sockets,
     validate_failback_topology,
     validate_joining_node,
 )
@@ -130,6 +131,7 @@ class TestAsyncClusterNodeMaintenanceFailbackSchOff(AsyncClusterMaintScenarioBas
                 validate_auth_outage(
                     run.monitor, run.app.stats, outage, timeline.steady_done
                 )
+                validate_outage_keeps_sockets(run.monitor, outage)
 
         if outage is None:
             await self._finish(validate_run=validate_run)
@@ -166,8 +168,9 @@ class TestAsyncClusterNodeMaintenanceFailbackSchOff(AsyncClusterMaintScenarioBas
 
         The commands routed to the returning node fail with AuthenticationError
         while it rejects AUTH. The client must not report the healthy cluster as
-        down, must keep its connections to the other nodes, must not redial the
-        returning node in a loop, and must recover once AUTH works again.
+        down, must keep its connections to the other nodes, must not retry the
+        returning node in a loop, must keep the sockets of the handshakes the node
+        rejects, and must recover once AUTH works again.
         """
         await self._run_failback(
             monkeypatch, db_config, dynamic_startup_nodes, outage=AuthOutage()

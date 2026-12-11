@@ -118,15 +118,18 @@ class DummyConnection(Connection):
     def __init__(self, **kwargs):
         self.kwargs = kwargs
         self._connected = False
+        self._needs_auth = True
 
     def repr_pieces(self):
         return [("id", id(self)), ("kwargs", self.kwargs)]
 
     async def connect(self):
         self._connected = True
+        self._needs_auth = False
 
     async def disconnect(self):
         self._connected = False
+        self._needs_auth = True
 
     @property
     def is_connected(self):
@@ -209,9 +212,13 @@ class TestConnectionPool:
     @pytest.mark.fixed_client
     async def test_failed_re_auth_does_not_stop_the_other_connections(self):
         async with self.get_pool(connection_class=DummyConnection) as pool:
-            failing = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+            failing = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
             failing.send_command.side_effect = redis.ConnectionError("broken")
-            other = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+            other = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
             in_use = mock.Mock(spec=Connection)
             pool._available_connections.extend([failing, other])
             pool._in_use_connections.add(in_use)
@@ -233,9 +240,13 @@ class TestConnectionPool:
         in-use connections get it, and the rejection is raised at the end.
         """
         async with self.get_pool(connection_class=DummyConnection) as pool:
-            failing = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 3))
+            failing = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 3), _needs_auth=False
+            )
             failing.read_response.side_effect = redis.AuthenticationError("expired")
-            other = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+            other = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
             in_use = mock.Mock(spec=Connection)
             pool._available_connections.extend([failing, other])
             pool._in_use_connections.add(in_use)
@@ -259,8 +270,12 @@ class TestConnectionPool:
         """The pool lock is held for about one round trip, not one per connection."""
         async with self.get_pool(connection_class=DummyConnection) as pool:
             calls = mock.Mock()
-            first = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
-            second = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+            first = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
+            second = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
             calls.attach_mock(first, "first")
             calls.attach_mock(second, "second")
             pool._available_connections.extend([first, second])
@@ -291,6 +306,21 @@ class TestConnectionPool:
             disconnected.send_command.assert_not_awaited()
             disconnected.set_re_auth_token.assert_not_called()
 
+    @pytest.mark.fixed_client
+    async def test_re_auth_skips_a_free_connection_that_needs_the_handshake(self):
+        """It authenticates in the handshake; running it here would hold the lock."""
+        async with self.get_pool(connection_class=DummyConnection) as pool:
+            needs_auth = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=True
+            )
+            needs_auth.is_connected = True
+            pool._available_connections.append(needs_auth)
+
+            await pool.re_auth_callback(mock.Mock())
+
+            needs_auth.send_command.assert_not_awaited()
+            needs_auth.set_re_auth_token.assert_not_called()
+
     async def test_cancelled_re_auth_disconnects_the_connections_with_unread_replies(
         self,
     ):
@@ -299,9 +329,13 @@ class TestConnectionPool:
         those connections, as its own reply.
         """
         async with self.get_pool(connection_class=DummyConnection) as pool:
-            first = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+            first = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
             first.read_response.side_effect = asyncio.CancelledError()
-            second = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+            second = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
             pool._available_connections.extend([first, second])
 
             with pytest.raises(asyncio.CancelledError):
@@ -2092,9 +2126,10 @@ class TestDeferredReAuthOnRelease:
     @staticmethod
     def _in_use_connection_with_pending_auth(pool, read_response):
         connection = Connection()
-        # Connected, as far as re_auth() can tell
+        # Connected and through the handshake, as far as re_auth() can tell
         connection._reader = mock.Mock()
         connection._writer = mock.Mock()
+        connection._needs_auth = False
         connection.send_command = AsyncMock()
         connection.read_response = AsyncMock(side_effect=read_response)
         token = mock.Mock()

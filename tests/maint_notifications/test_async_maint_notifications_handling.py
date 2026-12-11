@@ -2397,7 +2397,7 @@ async def test_single_connection_client_reconnects_marked_connection():
     client._send_command_parse_response = mock_send
 
     assert await client.execute_command("PING") == b"PONG"
-    connection.disconnect.assert_awaited_once_with(error=None, failure_count=None)
+    connection.disconnect.assert_awaited_once_with()
     connection.connect.assert_awaited_once()
     pool.release.assert_not_awaited()
 

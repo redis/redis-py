@@ -737,7 +737,16 @@ class RegisterReAuthForPubSub(EventListenerInterface):
                 await self._connection.send_command(
                     "AUTH", token.try_get("oid"), token.get_value()
                 )
-                await self._connection.read_response()
+                try:
+                    await self._connection.read_response()
+                except AuthenticationError:
+                    # Closed, not kept as other connections are after an auth
+                    # error: running the handshake again on this subscribed
+                    # socket would swallow pubsub messages and subscribe the
+                    # channels a second time. The pubsub reconnects on its next
+                    # read and subscribes again with current credentials.
+                    await self._connection.disconnect()
+                    raise
         del pubsub
 
         await self._connection_pool.re_auth_callback(token)

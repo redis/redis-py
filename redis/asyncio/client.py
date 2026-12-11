@@ -81,6 +81,7 @@ from redis.event import (
     EventDispatcher,
 )
 from redis.exceptions import (
+    AuthenticationError,
     ConnectionError,
     ExecAbortError,
     PubSubError,
@@ -808,7 +809,7 @@ class Redis(
             return await self.initialize()
         except (Exception, asyncio.CancelledError):
             # If initialization fails, decrement the counter to keep it in sync
-            await asyncio.shield(self._decrement_usage())
+            await asyncio.shield(self._release_failed_entry())
             raise
 
     async def _increment_usage(self) -> int:
@@ -828,6 +829,26 @@ class Redis(
         async with self._usage_lock:
             self._usage_counter -= 1
             return self._usage_counter
+
+    async def _release_failed_entry(self) -> None:
+        """
+        Decrement the usage counter after a failed entry.
+
+        A failed entry does not close the client.
+        When no context is active, it closes the idle connections of the pool
+        that the client owns:
+
+        - With "async with Redis(...)", the caller gets no client to close.
+        - An auth error keeps the socket of the rejected connection open.
+
+        Connections in use by other tasks are not touched.
+        """
+        if await self._decrement_usage() == 0 and self.auto_close_connection_pool:
+            try:
+                await self.connection_pool.disconnect(inuse_connections=False)
+            except Exception:
+                # The error of the failed entry is the one to raise
+                pass
 
     async def _release_usage(self) -> None:
         """
@@ -936,22 +957,27 @@ class Redis(
         """Delegate to the shared async HIMPORT executor."""
         return await _himport_exec.execute_set(self, conn, key, fieldset_name, values)
 
-    async def _close_connection(
+    async def _on_command_failure(
         self,
         conn: Connection,
-        error: Optional[BaseException] = None,
-        failure_count: Optional[int] = None,
-        start_time: Optional[float] = None,
-        command_name: Optional[str] = None,
+        error: BaseException | None = None,
+        failure_count: int | None = None,
+        start_time: float | None = None,
+        command_name: str | None = None,
     ):
         """
-        Close the connection before retrying.
+        Handle a failed attempt of a command, before the retry policy decides
+        whether to retry it.
 
-        The supported exceptions are already checked in the
-        retry object so we don't need to do it here.
+        Records the failed attempt, then prepares the connection for the next
+        one:
 
-        After we disconnect the connection, it will try to reconnect and
-        do a health check as part of the send_command logic(on connection level).
+        - After an auth error, the socket is kept. The connection runs the
+          whole handshake again on it before the next command.
+        - After any other error, the connection is closed. The next command
+          opens a new socket and runs the handshake on it.
+
+        The retry object has already checked that the error is supported.
         """
         if (
             error
@@ -968,7 +994,8 @@ class Redis(
                 retry_attempts=failure_count,
             )
 
-        await conn.disconnect(error=error, failure_count=failure_count)
+        if not isinstance(error, AuthenticationError):
+            await conn.disconnect(error=error, failure_count=failure_count)
 
     # COMMAND EXECUTION AND PROTOCOL PARSING
     async def execute_command(self, *args, **options):
@@ -988,7 +1015,7 @@ class Redis(
                 add_debug_log_for_operation_failure(conn, error, args)
             nonlocal actual_retry_attempts
             actual_retry_attempts = failure_count
-            return self._close_connection(
+            return self._on_command_failure(
                 conn, error, failure_count, start_time, command_name
             )
 
@@ -1025,7 +1052,7 @@ class Redis(
         finally:
             try:
                 if self.single_connection_client and conn and conn.should_reconnect():
-                    await self._close_connection(conn)
+                    await conn.disconnect()
                     await conn.connect()
             finally:
                 if self.single_connection_client:
@@ -1459,6 +1486,10 @@ class PubSub:
                     error=error,
                     retry_attempts=failure_count,
                 )
+        # A pubsub connection is closed after an auth error too: the
+        # handshake that must run again cannot run on a subscribed socket.
+        # RESP2 rejects it, and on RESP3 its reads would swallow pubsub
+        # messages.
         await conn.disconnect(error=error, failure_count=failure_count)
         await conn.connect()
 
@@ -2120,23 +2151,32 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             return self.immediate_execute_command(*args, **kwargs)
         return self.pipeline_execute_command(*args, **kwargs)
 
-    async def _disconnect_reset_raise_on_watching(
+    async def _on_immediate_command_failure(
         self,
         conn: Connection,
         error: Exception,
-        failure_count: Optional[int] = None,
-        start_time: Optional[float] = None,
-        command_name: Optional[str] = None,
+        failure_count: int | None = None,
+        start_time: float | None = None,
+        command_name: str | None = None,
     ) -> None:
         """
-        Close the connection reset watching state and
-        raise an exception if we were watching.
+        Handle a failed attempt of a command that runs immediately, such as
+        WATCH or a command sent after it, before the retry policy decides
+        whether to retry it.
 
-        The supported exceptions are already checked in the
-        retry object so we don't need to do it here.
+        Records the failed attempt, then prepares the connection for the next
+        one:
 
-        After we disconnect the connection, it will try to reconnect and
-        do a health check as part of the send_command logic(on connection level).
+        - After an auth error while no keys are watched, the socket is kept.
+          The connection runs the whole handshake again on it before the next
+          command.
+        - After any other error, or while keys are watched, the connection is
+          closed. The next command opens a new socket.
+
+        While keys are watched, it also resets the pipeline and raises a
+        WatchError, so the caller runs the transaction again.
+
+        The retry object has already checked that the error is supported.
         """
         if (
             error
@@ -2152,7 +2192,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 error=error,
                 retry_attempts=failure_count,
             )
-        await conn.disconnect(error=error, failure_count=failure_count)
+        if self.watching or not isinstance(error, AuthenticationError):
+            await conn.disconnect(error=error, failure_count=failure_count)
         # if we were already watching a variable, the watch is no longer
         # valid since this connection has died. raise a WatchError, which
         # indicates the user should retry this transaction.
@@ -2186,7 +2227,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 add_debug_log_for_operation_failure(conn, error, args)
             nonlocal actual_retry_attempts
             actual_retry_attempts = failure_count
-            return self._disconnect_reset_raise_on_watching(
+            return self._on_immediate_command_failure(
                 conn, error, failure_count, start_time, command_name
             )
 
@@ -2255,6 +2296,9 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         await connection.send_packed_command(all_cmds)
         errors = []
         may_yield = len(commands) >= _PIPELINE_YIELD_MIN_COMMANDS
+        # An auth error keeps the socket, so every reply up to and including
+        # the EXEC is read before it is raised
+        auth_error = None
 
         # parse off the response for MULTI
         # NOTE: we need to handle ResponseErrors here and continue
@@ -2264,6 +2308,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             await self.parse_response(connection, "_")
         except ResponseError as err:
             errors.append((0, err))
+        except AuthenticationError as err:
+            auth_error = err
 
         # and all the other commands
         for i, command in enumerate(commands):
@@ -2277,14 +2323,23 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 except ResponseError as err:
                     self.annotate_exception(err, i + 1, command[0])
                     errors.append((i, err))
+                except AuthenticationError as err:
+                    if auth_error is None:
+                        auth_error = err
 
         # parse the EXEC.
         try:
             response = await self.parse_response(connection, "_")
         except ExecAbortError as err:
+            if auth_error is not None:
+                raise auth_error from err
             if errors:
                 raise errors[0][1] from err
             raise
+        except AuthenticationError as err:
+            raise auth_error or err
+        if auth_error is not None:
+            raise auth_error
 
         # EXEC clears any watched keys
         self.watching = False
@@ -2360,6 +2415,9 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
 
         response = []
         may_yield = len(commands) >= _PIPELINE_YIELD_MIN_COMMANDS
+        # An auth error keeps the socket, so the rest of the batch is read
+        # before it is raised
+        auth_error = None
         try:
             for i, (args, options) in enumerate(commands):
                 if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
@@ -2370,6 +2428,9 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                     )
                 except ResponseError as e:
                     response.append(e)
+                except AuthenticationError as e:
+                    if auth_error is None:
+                        auth_error = e
         except BaseException:
             # A response callback raised, or the task was cancelled at the yield,
             # so the replies of the rest of the batch are still on the socket.
@@ -2381,6 +2442,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         # A PREPARE failure (rare: an invalid fieldset definition) is a hard error,
         # raised regardless of raise_on_error as it was before folding -- only now
         # every reply has already been drained.
+        if auth_error is not None:
+            raise auth_error
         if prep_error is not None:
             raise prep_error
         if raise_on_error:
@@ -2426,22 +2489,31 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 if not exist:
                     s.sha = await immediate("SCRIPT LOAD", s.script)
 
-    async def _disconnect_raise_on_watching(
+    async def _on_execute_failure(
         self,
         conn: Connection,
         error: Exception,
-        failure_count: Optional[int] = None,
-        start_time: Optional[float] = None,
-        command_name: Optional[str] = None,
+        failure_count: int | None = None,
+        start_time: float | None = None,
+        command_name: str | None = None,
     ):
         """
-        Close the connection, raise an exception if we were watching.
+        Handle a failed attempt of execute(), before the retry policy decides
+        whether to retry it.
 
-        The supported exceptions are already checked in the
-        retry object so we don't need to do it here.
+        Records the failed attempt, then prepares the connection for the next
+        one:
 
-        After we disconnect the connection, it will try to reconnect and
-        do a health check as part of the send_command logic(on connection level).
+        - After an auth error while no keys are watched, the socket is kept.
+          The connection runs the whole handshake again on it before the next
+          attempt.
+        - After any other error, or while keys are watched, the connection is
+          closed. The next attempt opens a new socket.
+
+        While keys are watched, it also raises a WatchError, so the caller
+        runs the transaction again.
+
+        The retry object has already checked that the error is supported.
         """
         if (
             error
@@ -2457,7 +2529,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 error=error,
                 retry_attempts=failure_count,
             )
-        await conn.disconnect(error=error, failure_count=failure_count)
+        if self.watching or not isinstance(error, AuthenticationError):
+            await conn.disconnect(error=error, failure_count=failure_count)
         # if we were watching a variable, the watch is no longer valid
         # since this connection has died. raise a WatchError, which
         # indicates the user should retry this transaction.
@@ -2498,7 +2571,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 add_debug_log_for_operation_failure(conn, error, (operation_name,))
             nonlocal actual_retry_attempts
             actual_retry_attempts = failure_count
-            return self._disconnect_raise_on_watching(
+            return self._on_execute_failure(
                 conn, error, failure_count, start_time, operation_name
             )
 

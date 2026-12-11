@@ -908,11 +908,10 @@ class AuthOutage:
     each client with its first handshake to that node, and lasts
     AUTH_OUTAGE_SECONDS: the node accepts connections again, but not the
     database's credentials yet. The TCP connect succeeds and the handshake raises
-    AuthenticationError, and the client reacts as it would to a real rejection. The
-    sync client keeps the socket and runs the handshake on it again on its next use.
-    The async client still closes it. A client is the monitor current_monitor names.
-    Each client gets the whole outage, as the clients start to route to the
-    returning node at different times.
+    AuthenticationError, and the client reacts as it would to a real rejection: it
+    keeps the socket and runs the handshake on it again on its next use. A client is
+    the monitor current_monitor names. Each client gets the whole outage, as the
+    clients start to route to the returning node at different times.
     """
 
     def __init__(self, duration: float = AUTH_OUTAGE_SECONDS):
@@ -979,11 +978,9 @@ class AuthOutage:
         """Whether the monitor's event is a dial to the node while it rejects AUTH
         for the client that current_monitor names.
 
-        A client that closes the socket of a rejected handshake dials the node for
-        every command the app routes to it, so the app's command rate sets how many
-        of these there are. A client that keeps the socket dials it only for a new
-        connection. validate_auth_outage bounds the handshakes by the failed
-        commands instead of by a rate.
+        The client keeps the socket of a rejected handshake, so it dials the node
+        only for a new connection. validate_auth_outage bounds the handshakes by the
+        failed commands instead of by a rate.
         """
         started = self.started(current_monitor.get())
         return (

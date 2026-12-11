@@ -277,10 +277,16 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         """
         single_connection_client = kwargs.pop("single_connection_client", False)
         connection_pool = ConnectionPool.from_url(url, **kwargs)
-        client = cls(
-            connection_pool=connection_pool,
-            single_connection_client=single_connection_client,
-        )
+        try:
+            client = cls(
+                connection_pool=connection_pool,
+                single_connection_client=single_connection_client,
+            )
+        except BaseException:
+            # The pool was created here, and the caller gets no client to close
+            # it. An auth error keeps the socket of the single connection open.
+            connection_pool.disconnect()
+            raise
         client.auto_close_connection_pool = True
         return client
 
@@ -616,7 +622,15 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         self.connection = None
         self._single_connection_client = single_connection_client
         if self._single_connection_client:
-            self.connection = self.connection_pool.get_connection()
+            try:
+                self.connection = self.connection_pool.get_connection()
+            except BaseException:
+                # The caller gets no client to close the pool this client
+                # created. An auth error keeps the socket of the connection
+                # open.
+                if self.auto_close_connection_pool:
+                    self.connection_pool.disconnect()
+                raise
             self._event_dispatcher.dispatch(
                 AfterSingleConnectionInstantiationEvent(
                     self.connection, ClientType.SYNC, self.single_connection_lock

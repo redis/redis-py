@@ -487,6 +487,28 @@ class TestHImportBatchedReadDrain:
 
         asyncio.run(run())
 
+    def test_async_reconcile_discards_drains_all_replies_on_auth_error(self):
+        # An auth error keeps the socket, so the rest of the DISCARD replies are
+        # drained too
+        async def run():
+            registry = HImportRegistry()
+            registry.prepare("a", ["f"])
+            registry.discard("a")
+            conn = _AsyncRecordingConn(registry, {"a": 1, "b": 1, "c": 1})
+            client = AsyncRedis()
+            client.parse_response = mock.AsyncMock(
+                side_effect=[AuthenticationError("NOAUTH"), True, True]
+            )
+            with pytest.raises(AuthenticationError, match="NOAUTH"):
+                await client._himport_reconcile_discards(conn)
+            assert client.parse_response.call_count == 3
+            # The rejected DISCARD stays tracked, so the next reconcile sends it
+            # again
+            assert conn._himport_prepared == {"a": 1}
+            assert conn._himport_reconciled_revision != registry.revision
+
+        asyncio.run(run())
+
     def test_async_prepare_pipeline_drains_all_replies_on_error(self):
         async def run():
             registry = HImportRegistry()
@@ -908,6 +930,30 @@ class TestHImportAskRedirectAsyncCluster:
 
         asyncio.run(run())
 
+    def test_prepare_and_set_drains_all_replies_on_auth_error(self):
+        # An auth error keeps the socket, so ASKING's and SET's replies are drained
+        async def run():
+            registry = HImportRegistry()
+            registry.prepare("fs", ["a", "b"])
+            conn = _AsyncCapturingConn(registry)
+            fieldset = registry.get("fs")
+            node = mock.Mock()
+            node.parse_response = mock.AsyncMock(
+                side_effect=[
+                    AuthenticationError("NOAUTH"),
+                    AuthenticationError("NOAUTH"),
+                    AuthenticationError("NOAUTH"),
+                ]
+            )
+            with pytest.raises(AuthenticationError):
+                await async_cluster_mod.ClusterNode._himport_prepare_and_set(
+                    node, conn, "k", "fs", ["v"], fieldset, asking=True
+                )
+            assert node.parse_response.call_count == 3
+            assert "fs" not in conn._himport_prepared
+
+        asyncio.run(run())
+
     def test_prepare_and_set_without_asking_keeps_bundle(self):
         # Regression guard: without an ASK redirect the batch stays [PREPARE, SET].
         async def run():
@@ -1026,6 +1072,30 @@ class TestHImportAskRedirectAsyncCluster:
                 )
             assert node.parse_response.call_count == 2  # SET reply drained
             assert conn.writes == [("packed", [ASKING, SET_K_FS])]  # no retry write
+
+        asyncio.run(run())
+
+    def test_bare_set_asking_auth_error_drains_set_reply(self):
+        # An auth error keeps the socket, so the SET reply is drained too
+        async def run():
+            registry = HImportRegistry()
+            registry.prepare("fs", ["a"])
+            fieldset = registry.get("fs")
+            conn = _AsyncCapturingConn(registry, prepared={"fs": fieldset.version})
+            conn._himport_reconciled_revision = registry.revision
+            node = mock.Mock()
+            node._himport_reconcile_discards = mock.AsyncMock()
+            node.parse_response = mock.AsyncMock(
+                side_effect=[
+                    AuthenticationError("NOAUTH"),
+                    AuthenticationError("NOAUTH"),
+                ]
+            )
+            with pytest.raises(AuthenticationError):
+                await async_cluster_mod.ClusterNode._himport_execute_set(
+                    node, conn, "k", "fs", ["v"], asking=True
+                )
+            assert node.parse_response.call_count == 2
 
         asyncio.run(run())
 
