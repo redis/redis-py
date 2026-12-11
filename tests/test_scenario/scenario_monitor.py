@@ -229,6 +229,11 @@ class ClientMonitor:
 
     The hooks of instrument() also record a "timed_out" event for every command
     attempt that timed out (send_packed_command and read_response).
+
+    They also record a "marked" event for every connected connection the client
+    marks for reconnect (mark_for_reconnect), unless it is already marked.
+    Such a connection closes when it is released and connects again on its next
+    use, so each mark is one planned new connection.
     """
 
     def __init__(self, snapshot: Callable[[], ClientSnapshot], name: str = ""):
@@ -718,6 +723,7 @@ def instrument(monkeypatch):
     original_wrap_socket_with_ssl = SSLConnection._wrap_socket_with_ssl
     original_send_packed_command = AbstractConnection.send_packed_command
     original_read_response = AbstractConnection.read_response
+    original_mark_for_reconnect = AbstractConnection.mark_for_reconnect
 
     def _connect(self):
         address = f"{self.host}:{self.port}"
@@ -783,6 +789,13 @@ def instrument(monkeypatch):
             record_timed_out(self)
             raise
 
+    def mark_for_reconnect(self):
+        # A closed connection connects on its next use anyway, and a marked one
+        # reconnects once however often it is marked
+        if self._sock is not None and not self.should_reconnect():
+            record("marked", f"{self.host}:{self.port}")
+        return original_mark_for_reconnect(self)
+
     monkeypatch.setattr(Connection, "_connect", _connect)
     monkeypatch.setattr(SSLConnection, "_wrap_socket_with_ssl", _wrap_socket_with_ssl)
     monkeypatch.setattr(
@@ -793,6 +806,7 @@ def instrument(monkeypatch):
     monkeypatch.setattr(NodesManager, "move_slot", move_slot)
     monkeypatch.setattr(AbstractConnection, "send_packed_command", send_packed_command)
     monkeypatch.setattr(AbstractConnection, "read_response", read_response)
+    monkeypatch.setattr(AbstractConnection, "mark_for_reconnect", mark_for_reconnect)
 
 
 def instrument_notifications(monkeypatch):
