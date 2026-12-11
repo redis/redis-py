@@ -195,7 +195,7 @@ class HiredisRespSerializer:
 
         if isinstance(args[0], str):
             args = tuple(args[0].encode().split()) + args[1:]
-        elif not isinstance(args[0], memoryview) and b" " in args[0]:
+        elif b" " in args[0]:
             args = tuple(args[0].split()) + args[1:]
         args = tuple(
             bytes(arg)
@@ -240,7 +240,7 @@ class PythonRespSerializer:
         # not encoded.
         if isinstance(args[0], str):
             args = tuple(args[0].encode().split()) + args[1:]
-        elif not isinstance(args[0], memoryview) and b" " in args[0]:
+        elif b" " in args[0]:
             args = tuple(args[0].split()) + args[1:]
 
         buff = b"*%d\r\n" % len(args)
@@ -1846,19 +1846,18 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
 
         for cmd in commands:
             for chunk in self._command_packer.pack(*cmd):
-                is_memoryview = isinstance(chunk, memoryview)
-                chunklen = chunk.nbytes if is_memoryview else len(chunk)
+                chunklen = len(chunk)
                 if (
                     buffer_length > buffer_cutoff
                     or chunklen > buffer_cutoff
-                    or is_memoryview
+                    or isinstance(chunk, memoryview)
                 ):
                     if pieces:
                         output.append(SYM_EMPTY.join(pieces))
                     buffer_length = 0
                     pieces = []
 
-                if chunklen > buffer_cutoff or is_memoryview:
+                if chunklen > buffer_cutoff or isinstance(chunk, memoryview):
                     output.append(chunk)
                 else:
                     pieces.append(chunk)
@@ -4677,8 +4676,8 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                         conn.retry.call_with_retry(
                             lambda: conn.read_response(),
                             lambda error: self._mock(error),
-                            is_retryable=lambda error: not isinstance(
-                                error, AuthenticationError
+                            is_retryable=lambda error: (
+                                not isinstance(error, AuthenticationError)
                             ),
                         )
                     except AuthenticationError as e:

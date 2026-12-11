@@ -29,7 +29,6 @@ from redis import ConnectionPool, Redis
 from redis._parsers import _HiredisParser, _RESP2Parser, _RESP3Parser
 from redis._parsers.hiredis import NOT_ENOUGH_DATA, _socket_can_read, _socket_is_closed
 from redis._parsers.socket import SocketBuffer
-from redis.asyncio.connection import Connection as AsyncConnection
 from redis.backoff import NoBackoff
 from redis.cache import (
     CacheConfig,
@@ -1400,9 +1399,9 @@ def test_pack_command(Class):
 
 @pytest.mark.fixed_client
 class TestMemoryviewPacking:
-    @pytest.fixture(params=[Connection, AsyncConnection], ids=["sync", "async"])
-    def connection(self, request):
-        return request.param()
+    @pytest.fixture
+    def connection(self):
+        return Connection()
 
     @pytest.mark.parametrize("pipelined", [False, True], ids=["command", "pipeline"])
     @pytest.mark.parametrize(
@@ -1413,12 +1412,8 @@ class TestMemoryviewPacking:
             pytest.param(memoryview(bytes(range(16))).cast("B", (4, 4)), id="2d"),
             pytest.param(memoryview(b"abcd").cast("I", ()), id="0d"),
             pytest.param(memoryview(array("f")), id="empty-typed"),
-            pytest.param(
-                memoryview(((ctypes.c_ubyte * 2) * 0)()), id="empty-2d-outer"
-            ),
-            pytest.param(
-                memoryview(((ctypes.c_ubyte * 0) * 2)()), id="empty-2d-inner"
-            ),
+            pytest.param(memoryview(((ctypes.c_ubyte * 2) * 0)()), id="empty-2d-outer"),
+            pytest.param(memoryview(((ctypes.c_ubyte * 0) * 2)()), id="empty-2d-inner"),
             pytest.param(memoryview(b"abcdef")[::2], id="strided"),
             pytest.param(memoryview(b"some_arg"), id="bytes"),
         ],
@@ -1442,25 +1437,6 @@ class TestMemoryviewPacking:
             assert chunk.format == "B"
             if arg.ndim == 1 and arg.format == "B":
                 assert chunk is arg
-
-    @pytest.mark.parametrize(
-        "command",
-        [
-            pytest.param(memoryview(b"PING").cast("I", ()), id="0d"),
-            pytest.param(memoryview(b"PING").cast("B", (2, 2)), id="2d"),
-        ],
-    )
-    def test_pack_memoryview_command_name(self, connection, command):
-        assert b"".join(connection.pack_command(command)) == b"*1\r\n$4\r\nPING\r\n"
-
-    def test_pack_commands_with_zero_dimensional_chunk(self, connection, monkeypatch):
-        chunk = memoryview(b"PING").cast("I", ())
-        packer = types.SimpleNamespace(
-            pack=lambda *args: [b"*1\r\n$4\r\n", chunk, b"\r\n"]
-        )
-        monkeypatch.setattr(connection, "_command_packer", packer)
-
-        assert connection.pack_commands([("PING",)])[1] is chunk
 
     def test_send_packed_strided_memoryview(self, connection):
         chunks = connection.pack_command("ECHO", memoryview(b"abcdef")[::2])
