@@ -27,6 +27,7 @@ DatabaseConfig
 desynchronises
 DNS
 EchoHealthCheck
+Entra
 EntraID
 EVAL
 EVALSHA
@@ -49,6 +50,7 @@ JSONPath
 Jaeger
 JWT
 KiB
+LDAP
 Ludovico
 Magnocavallo
 MeterProvider
