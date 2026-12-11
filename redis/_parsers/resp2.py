@@ -1,6 +1,11 @@
 from typing import Any, Union
 
-from ..exceptions import ConnectionError, InvalidResponse, ResponseError
+from ..exceptions import (
+    _AUTH_ERRORS,
+    ConnectionError,
+    InvalidResponse,
+    ResponseError,
+)
 from ..typing import EncodableT
 from ..utils import SENTINEL
 from .base import _AsyncRESPBase, _parse_int, _RESPBase
@@ -18,9 +23,17 @@ class _RESP2Parser(_RESPBase):
             result = self._read_response(
                 disable_decoding=disable_decoding, timeout=timeout
             )
-        except BaseException:
+        except BaseException as e:
             if self._buffer:
                 self._buffer.rewind(pos)
+            if self._auth_error is not None:
+                if e is self._auth_error:
+                    self._raise_auth_error_after_its_reply(
+                        pos, disable_decoding=disable_decoding, timeout=timeout
+                    )
+                # Another error won, such as a signal between recording the
+                # auth error and raising it: forget the auth error
+                self._auth_error = None
             raise
         else:
             self._buffer.purge()
@@ -39,6 +52,13 @@ class _RESP2Parser(_RESPBase):
         if byte == b"-":
             response = response.decode("utf-8", errors="replace")
             error = self.parse_error(response)
+            # An auth error keeps the socket: read_response reads the rest of
+            # the reply, then raises it
+            if isinstance(error, _AUTH_ERRORS):
+                if self._reading_past_auth_error:
+                    return error
+                self._auth_error = error
+                raise error
             # if the error is a ConnectionError, raise immediately so the user
             # is notified
             if isinstance(error, ConnectionError):
@@ -86,7 +106,18 @@ class _AsyncRESP2Parser(_AsyncRESPBase):
             self._buffer += b"".join(self._chunks)
             self._chunks.clear()
         self._pos = 0
-        response = await self._read_response(disable_decoding=disable_decoding)
+        try:
+            response = await self._read_response(disable_decoding=disable_decoding)
+        except BaseException as e:
+            if self._auth_error is not None:
+                if e is self._auth_error:
+                    await self._raise_auth_error_after_its_reply(
+                        disable_decoding=disable_decoding
+                    )
+                # Another error won, such as a cancellation between recording
+                # the auth error and raising it: forget the auth error
+                self._auth_error = None
+            raise
         # Successfully parsing a response allows us to clear our parsing buffer
         self._clear()
         return response
@@ -102,6 +133,13 @@ class _AsyncRESP2Parser(_AsyncRESPBase):
         if byte == b"-":
             response = response.decode("utf-8", errors="replace")
             error = self.parse_error(response)
+            # An auth error keeps the socket: read_response reads the rest of
+            # the reply, then raises it
+            if isinstance(error, _AUTH_ERRORS):
+                if self._reading_past_auth_error:
+                    return error
+                self._auth_error = error
+                raise error
             # if the error is a ConnectionError, raise immediately so the user
             # is notified
             if isinstance(error, ConnectionError):

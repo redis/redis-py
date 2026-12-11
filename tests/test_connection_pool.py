@@ -10,7 +10,12 @@ import pytest
 import redis
 from redis.cache import CacheConfig
 from redis.commands.metadata import StaticMetadataResolver
-from redis.connection import CacheProxyConnection, Connection, to_bool
+from redis.connection import (
+    CacheProxyConnection,
+    Connection,
+    ConnectionInterface,
+    to_bool,
+)
 from redis.event import (
     AfterConnectionReleasedEvent,
     EventDispatcher,
@@ -57,12 +62,15 @@ class DummyConnection:
         self.kwargs = kwargs
         self.pid = os.getpid()
         self._sock = None
+        self._needs_auth = True
 
     def connect(self):
         self._sock = mock.Mock()
+        self._needs_auth = False
 
     def disconnect(self):
         self._sock = None
+        self._needs_auth = True
 
     @property
     def is_connected(self) -> bool:
@@ -191,9 +199,13 @@ class TestConnectionPool:
     @pytest.mark.fixed_client
     def test_failed_re_auth_does_not_stop_the_other_connections(self):
         pool = self.get_pool(connection_class=DummyConnection)
-        failing = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        failing = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+        )
         failing.send_command.side_effect = redis.ConnectionError("broken")
-        other = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        other = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+        )
         in_use = mock.Mock(spec=Connection)
         pool._available_connections.extend([failing, other])
         pool._in_use_connections.add(in_use)
@@ -215,9 +227,13 @@ class TestConnectionPool:
         in-use connections get it, and the rejection is raised at the end.
         """
         pool = self.get_pool(connection_class=DummyConnection)
-        failing = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 3))
+        failing = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 3), _needs_auth=False
+        )
         failing.read_response.side_effect = redis.AuthenticationError("expired")
-        other = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        other = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+        )
         in_use = mock.Mock(spec=Connection)
         pool._available_connections.extend([failing, other])
         pool._in_use_connections.add(in_use)
@@ -242,8 +258,12 @@ class TestConnectionPool:
         """The pool lock is held for about one round trip, not one per connection."""
         pool = self.get_pool(connection_class=DummyConnection)
         calls = mock.Mock()
-        first = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
-        second = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        first = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+        )
+        second = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+        )
         calls.attach_mock(first, "first")
         calls.attach_mock(second, "second")
         pool._available_connections.extend([first, second])
@@ -276,6 +296,45 @@ class TestConnectionPool:
         disconnected.set_re_auth_token.assert_not_called()
 
     @pytest.mark.fixed_client
+    def test_re_auth_skips_a_free_connection_that_needs_the_handshake(self):
+        """It authenticates in the handshake; running it here would hold the lock."""
+        pool = self.get_pool(connection_class=DummyConnection)
+        needs_auth = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=True
+        )
+        needs_auth.is_connected = True
+        pool._available_connections.append(needs_auth)
+
+        pool.re_auth_callback(mock.Mock())
+
+        needs_auth.send_command.assert_not_called()
+        needs_auth.set_re_auth_token.assert_not_called()
+
+    @pytest.mark.fixed_client
+    def test_re_auth_reaches_a_plain_connection_interface_implementation(self):
+        """One that does not track a handshake to run again still gets the AUTH."""
+
+        class PlainConnection(ConnectionInterface):
+            is_connected = True
+
+            def __init__(self):
+                self.retry = Retry(NoBackoff(), 0)
+                self.send_command = mock.Mock()
+                self.read_response = mock.Mock(return_value=b"OK")
+                self.set_re_auth_token = mock.Mock()
+
+        pool = self.get_pool(connection_class=DummyConnection)
+        conn = PlainConnection()
+        pool._available_connections.append(conn)
+        token = mock.Mock()
+        token.try_get.return_value = "user"
+        token.get_value.return_value = "token"
+
+        pool.re_auth_callback(token)
+
+        conn.send_command.assert_called_once_with("AUTH", "user", "token")
+
+    @pytest.mark.fixed_client
     def test_interrupted_re_auth_disconnects_the_connections_with_unread_replies(
         self,
     ):
@@ -288,9 +347,13 @@ class TestConnectionPool:
             pass
 
         pool = self.get_pool(connection_class=DummyConnection)
-        first = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        first = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+        )
         first.read_response.side_effect = Interrupt()
-        second = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        second = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+        )
         pool._available_connections.extend([first, second])
 
         with pytest.raises(Interrupt):
@@ -2128,8 +2191,9 @@ class TestDeferredReAuthOnRelease:
     @staticmethod
     def _in_use_connection_with_pending_auth(pool, read_response):
         connection = Connection()
-        # Connected, as far as re_auth() can tell
+        # Connected and through the handshake, as far as re_auth() can tell
         connection._sock = mock.Mock()
+        connection._needs_auth = False
         connection.send_command = mock.Mock()
         connection.read_response = mock.Mock(side_effect=read_response)
         token = mock.Mock()

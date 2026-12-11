@@ -151,6 +151,60 @@ like this, which is much easier to read:
 Be sure to call pipe.multi() in the callable passed to Redis.transaction
 prior to any write commands.
 
+Authentication in pipelines
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Let the client authenticate for you.
+Pass ``username`` and ``password``, or a ``credential_provider``, when you create the client.
+The client then sends ``AUTH`` or ``HELLO ... AUTH`` in the handshake of every connection.
+
+Do not send ``AUTH`` or ``HELLO ... AUTH`` yourself.
+This matters most inside a pipeline or a transaction.
+
+After an authentication error, the client usually keeps the connection open.
+It reads the replies that are still pending.
+Then it runs the handshake again before it uses the connection for the next command.
+The same applies to a failure of an external authentication provider,
+such as LDAP or Entra ID, which raises ``ExternalAuthProviderError``.
+
+The client closes the connection instead in these cases:
+
+- The connection is used for pub/sub.
+- The pipeline is watching keys.
+- The client was created with a custom ``redis_connect_func``.
+
+An ``AUTH`` that you send yourself breaks this:
+
+- If it fails, the server keeps the earlier authentication and runs the rest of the batch.
+  The client must then read every reply of the batch, and those replies can be large.
+  A retry sends the whole batch again, so a retry repeats this work.
+- Inside a pipeline or a transaction, the server may not send the reply of the failed ``AUTH``.
+  The client then waits until the socket timeout, and drops the connection.
+
+``RESET`` has a similar effect.
+It drops the authentication of the connection, so every later command of the batch fails with ``NOAUTH``.
+The client must read all of those errors before it can use the connection again.
+
+Avoid this pattern:
+
+.. code:: python
+
+   >>> pipe = r.pipeline()
+   >>> pipe.set('foo', 'bar')
+   >>> pipe.execute_command('AUTH', 'app-user', 'new-password')
+   >>> pipe.get('foo')
+   >>> pipe.execute()
+
+To change credentials while the application runs, use a credential provider instead.
+The client asks the provider for credentials on every new handshake.
+A streaming provider, such as the one for token-based authentication, also re-authenticates the open connections:
+
+.. code:: python
+
+   >>> from redis.credentials import UsernamePasswordCredentialProvider
+   >>> creds = UsernamePasswordCredentialProvider('app-user', 'password')
+   >>> r = redis.Redis(credential_provider=creds)
+
 Pipelines in clusters
 ~~~~~~~~~~~~~~~~~~~~~
 

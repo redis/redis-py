@@ -2546,7 +2546,7 @@ class TestPubSubMetricsRecording:
 
         Note: record_operation_duration is NOT called for final errors -
         only record_error_count is called. record_operation_duration is
-        only called during retries (in _close_connection) and on success.
+        only called during retries (in _reconnect) and on success.
         """
 
         recorder.reset_collector()
@@ -2693,7 +2693,7 @@ class TestPubSubMetricsRecording:
         are recorded for each retry attempt, and error count is recorded for
         the final error.
 
-        Note: record_operation_duration is called during retries (in _close_connection),
+        Note: record_operation_duration is called during retries (in _reconnect),
         but record_error_count is called for the final error (not record_operation_duration).
         """
 
@@ -5769,3 +5769,26 @@ class _StatefulNodePubSub:
         self.shard_channels.clear()
         self.pending_unsubscribe_shard_channels.clear()
         self.subscribed_event.clear()
+
+
+@pytest.mark.fixed_client
+def test_reconnect_closes_the_pubsub_socket_after_an_auth_error():
+    """
+    Other connections keep their socket after an auth error. A pubsub one is
+    closed: the handshake that must run again cannot run on a subscribed
+    socket.
+    """
+    p = redis.Redis().pubsub()
+    conn = mock.Mock(retry=Retry(NoBackoff(), 1))
+    p.connection = conn
+
+    p._reconnect(
+        conn,
+        redis.AuthenticationError("WRONGPASS"),
+        1,
+        time.monotonic(),
+        "SUBSCRIBE",
+    )
+
+    conn.disconnect.assert_called_once()
+    conn.connect.assert_called_once()

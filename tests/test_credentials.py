@@ -7,7 +7,7 @@ import time
 import weakref
 from time import sleep
 from typing import Optional, Tuple, Union
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 
 import pytest
 import redis
@@ -16,8 +16,10 @@ from redis.auth.err import RequestTokenErr
 from redis.auth.token import SimpleToken
 from redis.backoff import NoBackoff
 from redis.connection import (
+    Connection,
     ConnectionInterface,
     ConnectionPool,
+    parse_url,
 )
 from redis.credentials import CredentialProvider, UsernamePasswordCredentialProvider
 from redis.event import (
@@ -1092,23 +1094,238 @@ class TestRejectedReAuthToken:
             with pytest.raises(AuthenticationError):
                 pool.re_auth_callback(token)
 
-            # The rejection closed the free connection. It and the in-use one
-            # still have the token pending
-            assert free._sock is None
+            # The rejection kept the free connection's socket and marked it
+            # for a new handshake. It and the in-use one still have the token
+            # pending
+            free_sock = free._sock
+            assert free_sock is not None
+            assert free._needs_auth
             assert free._re_auth_token is token
             assert in_use._re_auth_token is token
             in_use.send_command("PING")
             assert in_use.read_response() == b"PONG"
             # The deferred AUTH is rejected too, which must not fail the release
+            in_use_sock = in_use._sock
             pool.release(in_use)
             assert in_use._re_auth_token is token
+            assert in_use._sock is in_use_sock
+            assert in_use._needs_auth
 
-            # A new socket authenticates in its handshake, which replaces the
-            # pending AUTH
+            # The handshake runs again on the same socket and authenticates
+            # with current credentials, which replaces the pending AUTH
             client = Redis(connection_pool=pool, single_connection_client=True)
             assert str_if_bytes(client.acl_whoami()) == self.USER
+            assert client.connection._sock in (free_sock, in_use_sock)
+            assert not client.connection._needs_auth
             assert client.connection._re_auth_token is None
             client.close()
         finally:
             pool.disconnect()
             r.acl_deluser(self.USER)
+
+
+@pytest.mark.onlynoncluster
+@skip_if_redis_enterprise()
+class TestAuthErrorKeepsTheSocket:
+    """
+    An auth error keeps the connection's socket. The handshake runs again on
+    it before its next use.
+    """
+
+    USER = "auth_error_keeps_the_socket"
+
+    @pytest.fixture
+    def user(self, r):
+        r.acl_setuser(
+            self.USER,
+            enabled=True,
+            passwords=["+secret"],
+            commands=["+@all"],
+            keys=["*"],
+            channels=["*"],
+        )
+        yield self.USER
+        r.acl_deluser(self.USER)
+
+    @pytest.fixture
+    def connects(self):
+        opened = []
+        original = Connection._connect
+
+        def counting_connect(conn):
+            opened.append(conn)
+            return original(conn)
+
+        with patch.object(Connection, "_connect", counting_connect):
+            yield opened
+
+    def _client(self, request, **kwargs):
+        # Honour --protocol, as _get_client does: the RESP2 handshake sends AUTH,
+        # the RESP3 one HELLO AUTH
+        protocol = request.config.getoption("--protocol")
+        if protocol and "protocol" not in kwargs:
+            kwargs["protocol"] = protocol
+        return Redis.from_url(
+            request.config.getoption("--redis-url"),
+            retry=Retry(NoBackoff(), 1),
+            **kwargs,
+        )
+
+    def test_handshake_runs_again_on_the_same_socket(self, request, user, connects):
+        class FlakyProvider(CredentialProvider):
+            def __init__(self):
+                self.calls = 0
+
+            def get_credentials(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return user, "wrong"
+                return user, "secret"
+
+        provider = FlakyProvider()
+        client = self._client(request, credential_provider=provider)
+        try:
+            assert str_if_bytes(client.acl_whoami()) == user
+            assert provider.calls == 2
+            assert len(connects) == 1
+        finally:
+            client.close()
+
+    def test_user_connect_func_drops_the_socket_as_before(
+        self, request, user, connects
+    ):
+        # Any error while a user redis_connect_func runs disconnects, even one
+        # from the built-in handshake it calls
+        class FlakyProvider(CredentialProvider):
+            def __init__(self):
+                self.calls = 0
+
+            def get_credentials(self):
+                self.calls += 1
+                if self.calls == 1:
+                    return user, "wrong"
+                return user, "secret"
+
+        def connect_func(conn):
+            conn.on_connect()
+            conn.send_command("CLIENT", "SETNAME", "custom")
+            assert conn.read_response() == b"OK"
+
+        client = self._client(
+            request,
+            credential_provider=FlakyProvider(),
+            redis_connect_func=connect_func,
+        )
+        try:
+            assert str_if_bytes(client.client_getname()) == "custom"
+            # The rejected handshake dropped its socket; the retry opened one
+            assert len(connects) == 2
+        finally:
+            client.close()
+
+    def test_auth_error_in_a_user_connect_func_drops_the_socket(
+        self, request, user, connects
+    ):
+        def connect_func(conn):
+            conn.on_connect()
+            # Its own AUTH, after the built-in handshake succeeded
+            conn.send_command("AUTH", user, "wrong")
+            conn.read_response()
+
+        client = self._client(
+            request, username=user, password="secret", redis_connect_func=connect_func
+        )
+        try:
+            with pytest.raises(AuthenticationError):
+                client.ping()
+            # Each attempt opened a new socket: one, then one for the retry
+            assert len(connects) == 2
+            assert not any(conn.is_connected for conn in connects)
+        finally:
+            client.close()
+
+    @pytest.mark.parametrize("factory", ["from_url", "constructor"])
+    def test_failed_single_connection_setup_closes_the_socket(
+        self, request, user, connects, factory
+    ):
+        # The caller gets no client to close the pool it created
+        url = request.config.getoption("--redis-url")
+        kwargs = {"username": user, "password": "wrong"}
+        with pytest.raises(AuthenticationError):
+            if factory == "from_url":
+                self._client(request, single_connection_client=True, **kwargs)
+            else:
+                Redis(
+                    **parse_url(url),
+                    retry=Retry(NoBackoff(), 1),
+                    single_connection_client=True,
+                    **kwargs,
+                )
+        assert connects
+        assert not any(conn.is_connected for conn in connects)
+
+    def test_failed_single_connection_setup_keeps_a_given_pool(
+        self, request, user, connects
+    ):
+        # The caller owns the pool, and its next client reuses the socket
+        pool = ConnectionPool.from_url(
+            request.config.getoption("--redis-url"),
+            username=user,
+            password="wrong",
+            retry=Retry(NoBackoff(), 0),
+        )
+        try:
+            with pytest.raises(AuthenticationError):
+                Redis(connection_pool=pool, single_connection_client=True)
+            [conn] = connects
+            assert conn.is_connected
+            assert conn._needs_auth
+        finally:
+            pool.disconnect()
+
+    def test_failed_auth_command_keeps_the_socket(self, request, user, connects):
+        client = self._client(request, username=user, password="secret")
+        try:
+            client_id = client.client_id()
+
+            with pytest.raises(AuthenticationError):
+                client.execute_command("AUTH", user, "wrong")
+
+            assert client.client_id() == client_id
+            assert str_if_bytes(client.acl_whoami()) == user
+            assert len(connects) == 1
+        finally:
+            client.close()
+
+    def test_rejected_pubsub_auth_ends_the_subscriptions(self, request, r, user):
+        client = self._client(request, username=user, password="secret", protocol=3)
+        p = client.pubsub()
+        try:
+            p.subscribe("auth-error-channel")
+            assert p.get_message(timeout=1)["type"] == "subscribe"
+            listener = RegisterReAuthForPubSub()
+            # As listen() sets it up for a streaming credential provider
+            listener._connection = p.connection
+            listener._connection_pool = client.connection_pool
+            listener._client_type = ClientType.SYNC
+            listener._connection_lock = p._lock
+            listener._pubsub = weakref.ref(p)
+            token = SimpleToken("wrong", -1, time.time() * 1000, {"oid": user})
+
+            with pytest.raises(AuthenticationError):
+                listener._re_auth(token)
+
+            # The rejected AUTH closed the socket, so the server ends the
+            # subscription
+            assert not p.connection.is_connected
+            deadline = time.monotonic() + 5
+            while r.pubsub_numsub("auth-error-channel")[0][1] != 0:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+
+            # The next read reconnects and subscribes again
+            assert p.get_message(timeout=1)["type"] == "subscribe"
+            assert r.pubsub_numsub("auth-error-channel")[0][1] == 1
+        finally:
+            p.close()
+            client.close()

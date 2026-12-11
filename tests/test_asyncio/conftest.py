@@ -77,7 +77,13 @@ async def create_redis(request):
             single = False
         if single:
             client = client.client()
-            await client.initialize()
+            try:
+                await client.initialize()
+            except BaseException:
+                # The fixture owns this pool, and no teardown is registered for
+                # it yet. An auth error keeps the socket of the connection open.
+                await pool.disconnect()
+                raise
 
         async def teardown():
             if not cluster_mode:

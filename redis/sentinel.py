@@ -46,6 +46,10 @@ class SentinelManagedConnection(Connection):
         return s
 
     def connect_to(self, address):
+        if self._sock is not None and (self.host, self.port) != tuple(address):
+            # An auth error kept the socket of another address. Moving on to
+            # this one, such as the next replica, needs a socket of its own.
+            self.disconnect()
         self.host, self.port = address
 
         self.connect_check_health(
@@ -54,8 +58,11 @@ class SentinelManagedConnection(Connection):
         )
 
     def _connect_retry(self):
-        if self._sock:
+        if self._sock is not None and not self._needs_auth:
             return  # already connected
+        # After an auth error the socket is kept. Sentinel still picks the
+        # address: connect_to() runs the handshake again on the kept socket
+        # only when the address is the same, and opens a new socket otherwise.
         if self.connection_pool.is_master:
             self.connect_to(self.connection_pool.get_master_address())
         else:

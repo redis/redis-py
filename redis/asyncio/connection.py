@@ -81,10 +81,15 @@ from redis.asyncio.observability.recorder import (
 )
 from redis.asyncio.retry import Retry, _to_async_retry
 from redis.backoff import NoBackoff
-from redis.connection import HiredisRespSerializer
+from redis.connection import (
+    _BUILTIN_CONNECT_FUNC_ATTR,
+    HiredisRespSerializer,
+    _is_not_auth_error,
+)
 from redis.credentials import CredentialProvider, UsernamePasswordCredentialProvider
 from redis.event import MaintenanceCompletedEvent
 from redis.exceptions import (
+    _AUTH_ERRORS,
     AuthenticationError,
     AuthenticationWrongNumberOfArgsError,
     ConnectionError,
@@ -867,6 +872,10 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         self.redis_connect_func = redis_connect_func
         self._reader: Optional[asyncio.StreamReader] = None
         self._writer: Optional[asyncio.StreamWriter] = None
+        # True until the handshake has run on the current socket. An auth
+        # error sets it again and keeps the socket, so the next use runs the
+        # whole handshake on that socket instead of opening a new one.
+        self._needs_auth = True
         self._socket_read_size = socket_read_size
         self._active_read_timeout = None
         self._connect_callbacks: List[weakref.WeakMethod[ConnectCallbackT]] = []
@@ -951,6 +960,8 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         self._complete_maintenance_on_disconnect()
         self._parser.on_disconnect()
         self.reset_should_reconnect()
+        # A new socket needs the whole handshake
+        self._needs_auth = True
         self._close()
 
     def __repr__(self):
@@ -1076,16 +1087,24 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
             lambda: self.connect_check_health(
                 check_health=True, retry_socket_connect=False
             ),
-            lambda error, failure_count: self.disconnect(
-                error=error, failure_count=failure_count
-            ),
+            self._on_connect_failure,
             with_failure_count=True,
         )
+
+    async def _on_connect_failure(self, error, failure_count):
+        # An auth error keeps the socket: the retry runs the handshake again
+        # on it.
+        if not isinstance(error, _AUTH_ERRORS):
+            await self.disconnect(error=error, failure_count=failure_count)
 
     async def connect_check_health(
         self, check_health: bool = True, retry_socket_connect: bool = True
     ):
         if self.is_connected:
+            if not self._needs_auth:
+                return
+            # An auth error kept this socket: run the handshake on it again.
+            await self._handshake(check_health)
             return
         # Track actual retry attempts for error reporting
         actual_retry_attempts = 0
@@ -1140,20 +1159,49 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         except Exception as exc:
             raise ConnectionError(exc) from exc
 
-        # A new socket authenticates in the handshake below with current
-        # credentials, which replaces any AUTH deferred on the old one
+        await self._handshake(check_health)
+
+    async def _handshake(self, check_health: bool) -> None:
+        """
+        Run the handshake on the current socket, then the connect callbacks.
+
+        After an auth error raised by redis-py's own handshake, the socket
+        stays open and ``_needs_auth`` is set again, so the next use runs this
+        again on the same socket. That handshake reads every reply it causes.
+
+        Any other error disconnects. So does any error while a user
+        ``redis_connect_func`` runs, as before: its replies may not all be
+        read.
+        """
+        # The handshake authenticates with current credentials, which
+        # replaces any AUTH deferred on this socket
         self._re_auth_token = None
+        # Cleared before the handshake, not after it: the handshake's own
+        # commands must not start another handshake from send_packed_command
+        self._needs_auth = False
+        connect_func = self.redis_connect_func
         try:
-            if not self.redis_connect_func:
+            if not connect_func:
                 # Use the default on_connect function
                 await self.on_connect_check_health(check_health=check_health)
             else:
                 # Use the passed function redis_connect_func
                 (
-                    await self.redis_connect_func(self)
-                    if asyncio.iscoroutinefunction(self.redis_connect_func)
-                    else self.redis_connect_func(self)
+                    await connect_func(self)
+                    if asyncio.iscoroutinefunction(connect_func)
+                    else connect_func(self)
                 )
+        except _AUTH_ERRORS:
+            # Keep the socket only after redis-py's own handshake, and only if
+            # no read has dropped it already
+            if self.is_connected and (
+                not connect_func
+                or getattr(connect_func, _BUILTIN_CONNECT_FUNC_ATTR, False)
+            ):
+                self._needs_auth = True
+            else:
+                await self.disconnect(nowait=True)
+            raise
         except RedisError:
             # Clean up after any error in on_connect. The socket is discarded,
             # so the close is not waited for: a close that times out must not
@@ -1206,7 +1254,8 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         # himport_set must re-prepare on this connection. ``_himport_prepared`` maps
         # fieldset name -> the version prepared on the server; ``_himport_reconciled
         # _revision`` is the registry revision this connection last reconciled discards
-        # against. Both are reset on connect/disconnect since the session is gone.
+        # against. Both are reset when the connection is created and on disconnect,
+        # since the session is gone.
         self._himport_prepared: dict[str, int] = {}
         self._himport_reconciled_revision: int = 0
 
@@ -1285,8 +1334,9 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
             await self._do_resp2_auth(auth_args)
 
     async def on_connect_check_health(self, check_health: bool = True) -> None:
-        # A fresh socket is a new server session: no prepared HIMPORT fieldsets.
-        self._reset_himport_state()
+        # The HIMPORT tracking is not reset here. A new socket already starts
+        # with none, and after an auth error the kept session still holds its
+        # prepared fieldsets, which a later discard must find.
         self._parser.on_connect(self)
         parser = self._parser
 
@@ -1392,16 +1442,40 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         if self.db:
             await self.send_command("SELECT", self.db, check_health=check_health)
 
-        # read responses from pipeline
+        # Read the pipelined replies in the order the commands were sent. Every
+        # reply is read before the first error is raised, so an auth error
+        # leaves the socket in sync and the socket can be kept.
+        first_error = None
         for _ in range(sum([lib_name_sent, lib_version_sent])):
             try:
                 await self.read_response()
             except ResponseError:
+                # Older servers may not support CLIENT SETINFO
                 pass
+            except Exception as e:
+                if not self.is_connected:
+                    # The read dropped the socket: nothing left to read
+                    raise
+                if first_error is None:
+                    first_error = e
 
         if self.db:
-            if str_if_bytes(await self.read_response()) != "OK":
-                raise ConnectionError("Invalid Database")
+            try:
+                reply = await self.read_response()
+            except Exception:
+                # Raised unless an earlier reply already failed on a socket
+                # that is still in sync: that error is raised below instead
+                if not self.is_connected or first_error is None:
+                    raise
+            else:
+                if first_error is None and str_if_bytes(reply) != "OK":
+                    raise ConnectionError("Invalid Database")
+
+        if first_error is not None:
+            try:
+                raise first_error
+            finally:
+                first_error = None  # avoid creating ref cycles
 
     async def disconnect(
         self,
@@ -1420,6 +1494,8 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         self._parser.on_disconnect()
         # Reset the reconnect flag
         self.reset_should_reconnect()
+        # A new socket needs the whole handshake
+        self._needs_auth = True
         if not self.is_connected:
             return
         try:
@@ -1500,8 +1576,14 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
             self.health_check_interval
             and asyncio.get_running_loop().time() > self.next_health_check
         ):
+            # An auth error is raised at once: it keeps the socket, and a
+            # retry here could start a handshake from inside a handshake.
+            # The caller's retry runs the handshake again.
             await self.retry.call_with_retry(
-                self._send_ping, self._ping_failed, with_failure_count=True
+                self._send_ping,
+                self._ping_failed,
+                is_retryable=_is_not_auth_error,
+                with_failure_count=True,
             )
 
     async def _send_packed_command(self, command: Iterable[bytes]) -> None:
@@ -1524,7 +1606,7 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
     async def send_packed_command(
         self, command: Union[bytes, str, Iterable[bytes]], check_health: bool = True
     ) -> None:
-        if not self.is_connected:
+        if not self.is_connected or self._needs_auth:
             await self.connect_check_health(check_health=False)
         if check_health:
             await self.check_health()
@@ -1690,6 +1772,12 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
             raise ConnectionError(
                 f"Error while reading from {host_error} : {e.args}"
             ) from e
+        except _AUTH_ERRORS:
+            # The whole error reply was read, so the socket is in sync. Keep
+            # it, whatever disconnect_on_error says, and run the handshake
+            # again before its next use.
+            self._needs_auth = True
+            raise
         except UNRECOVERABLE_PARSE_ERRORS as e:
             # See the sync Connection.read_response and #4291. The async parser
             # re-parses from self._pos = 0 rather than rewinding a socket
@@ -1816,11 +1904,18 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         connection opens a new socket, whose handshake authenticates with
         current credentials. A connection that is disconnected, or marked for
         reconnect, is skipped for that reason: the AUTH would go to a socket
-        that is about to be replaced. A token set while the AUTH is in flight
+        that is about to be replaced. A connection whose handshake must run
+        again after an auth error is skipped too: that handshake authenticates
+        with current credentials. A token set while the AUTH is in flight
         stays pending.
         """
         token = self._re_auth_token
-        if token is None or not self.is_connected or self.should_reconnect():
+        if (
+            token is None
+            or not self.is_connected
+            or self._needs_auth
+            or self.should_reconnect()
+        ):
             return
         await self.send_command("AUTH", token.try_get("oid"), token.get_value())
         await self.read_response()
@@ -3547,7 +3642,8 @@ class ConnectionPool(
 
         A free connection whose AUTH fails keeps ``token`` pending, like an
         in-use one. The first error is raised after every connection is
-        handled, an ``AuthenticationError`` first.
+        handled, an ``AuthenticationError`` or ``ExternalAuthProviderError``
+        first.
         """
         auth_error = None
         first_error = None
@@ -3559,10 +3655,11 @@ class ConnectionPool(
             done = 0
             try:
                 for conn in self._available_connections:
-                    if not conn.is_connected:
+                    if not conn.is_connected or conn._needs_auth:
                         # It authenticates with current credentials when it
-                        # connects. Sending AUTH would connect it here, under the
-                        # pool lock.
+                        # connects, or when it runs the handshake again after an
+                        # auth error. Sending AUTH would do either here, under
+                        # the pool lock.
                         continue
                     # Pending until the AUTH below succeeds
                     conn.set_re_auth_token(token)
@@ -3584,10 +3681,10 @@ class ConnectionPool(
                             lambda: conn.read_response(),
                             lambda error: self._mock(error),
                             is_retryable=lambda error: not isinstance(
-                                error, AuthenticationError
+                                error, _AUTH_ERRORS
                             ),
                         )
-                    except AuthenticationError as e:
+                    except _AUTH_ERRORS as e:
                         if auth_error is None:
                             auth_error = e
                     except Exception as e:
