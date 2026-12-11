@@ -38,6 +38,7 @@ from redis.connection import _builtin_connect_func
 from redis.exceptions import (
     AuthenticationError,
     ConnectionError,
+    ExternalAuthProviderError,
     InvalidResponse,
     ResponseError,
     TimeoutError,
@@ -2335,11 +2336,19 @@ class TestAuthErrorKeepsTheSocket:
         conn.on_connect_check_health = mock.AsyncMock()
         return conn, writer
 
-    async def test_handshake_auth_error_keeps_the_socket(self):
+    @pytest.mark.parametrize(
+        "error",
+        [
+            AuthenticationError("WRONGPASS"),
+            ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
+    async def test_handshake_auth_error_keeps_the_socket(self, error):
         conn, writer = self._connection(retry=Retry(NoBackoff(), 0))
-        conn.on_connect_check_health.side_effect = AuthenticationError("WRONGPASS")
+        conn.on_connect_check_health.side_effect = error
 
-        with pytest.raises(AuthenticationError):
+        with pytest.raises(type(error)):
             await conn.connect()
 
         assert conn._writer is writer
@@ -2450,20 +2459,28 @@ class TestAuthErrorKeepsTheSocket:
 
         conn.read_response.assert_awaited_once()
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            AuthenticationError("WRONGPASS"),
+            ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
     @pytest.mark.parametrize("disconnect_on_error", [True, False])
-    async def test_read_response_auth_error_keeps_the_socket(self, disconnect_on_error):
+    async def test_read_response_auth_error_keeps_the_socket(
+        self, disconnect_on_error, error
+    ):
         conn = self._track(Connection())
         writer = self._writer()
         conn._reader = mock.Mock()
         conn._writer = writer
         conn._needs_auth = False
         conn._parser = mock.Mock()
-        conn._parser.read_response = mock.AsyncMock(
-            side_effect=AuthenticationError("NOAUTH")
-        )
+        conn._parser.read_response = mock.AsyncMock(side_effect=error)
         conn.disconnect = mock.AsyncMock()
 
-        with pytest.raises(AuthenticationError):
+        with pytest.raises(type(error)):
             await conn.read_response(disconnect_on_error=disconnect_on_error)
 
         conn.disconnect.assert_not_called()
@@ -2655,6 +2672,16 @@ class TestConnectionErrorRepliesLeaveTheStreamInSync:
         stream.feed_data(b"-WRONGPASS invalid username-password pair\r\n+PONG\r\n")
 
         with pytest.raises(AuthenticationError):
+            await parser.read_response()
+        assert await parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_stream", _ASYNC_PYTHON_PARSERS, indirect=True)
+    async def test_external_auth_provider_error_in_an_array(self, parser_and_stream):
+        # It is treated as an auth error, so it is read past too
+        parser, stream, _ = parser_and_stream
+        stream.feed_data(b"*2\r\n+OK\r\n-ERR problem with ENTRAID service\r\n+PONG\r\n")
+
+        with pytest.raises(ExternalAuthProviderError):
             await parser.read_response()
         assert await parser.read_response() == b"PONG"
 

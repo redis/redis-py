@@ -1304,13 +1304,19 @@ class TestPipelineAuthErrorDrain:
         "callback",
         ["_on_execute_failure", "_on_immediate_command_failure"],
     )
-    async def test_auth_error_without_watch_keeps_the_socket(self, callback):
+    @pytest.mark.parametrize(
+        "error",
+        [
+            redis.AuthenticationError("NOAUTH"),
+            redis.exceptions.ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
+    async def test_auth_error_without_watch_keeps_the_socket(self, callback, error):
         pipe = redis.asyncio.Redis().pipeline()
         conn = mock.Mock(retry=Retry(NoBackoff(), 1))
         conn.disconnect = AsyncMock()
 
-        await getattr(pipe, callback)(
-            conn, redis.AuthenticationError("NOAUTH"), 1, time.monotonic(), "GET"
-        )
+        await getattr(pipe, callback)(conn, error, 1, time.monotonic(), "GET")
 
         conn.disconnect.assert_not_called()

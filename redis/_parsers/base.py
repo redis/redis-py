@@ -101,6 +101,7 @@ NO_AUTH_SET_ERROR = {
 
 EXTERNAL_AUTH_PROVIDER_ERROR = {
     "problem with LDAP service": ExternalAuthProviderError,
+    "problem with ENTRAID service": ExternalAuthProviderError,
 }
 
 # HIMPORT SET referencing a fieldset the connection has not prepared. The server

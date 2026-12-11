@@ -80,6 +80,7 @@ from redis.exceptions import (
     CrossSlotTransactionError,
     DataError,
     ExecAbortError,
+    ExternalAuthProviderError,
     MaxClientsReachedError,
     MaxConnectionsError,
     MovedError,
@@ -7436,8 +7437,14 @@ class TestPipelineNonNodeFailureErrors:
         MaxConnectionsError("pool exhausted"),
         MaxClientsReachedError("max number of clients reached"),
         AuthenticationError("invalid password"),
+        ExternalAuthProviderError("problem with ENTRAID service"),
     ]
-    IDS = ["max_connections", "max_clients_reached", "authentication"]
+    IDS = [
+        "max_connections",
+        "max_clients_reached",
+        "authentication",
+        "external_auth_provider",
+    ]
 
     @pytest.mark.fixed_client
     @pytest.mark.parametrize("transaction", [False, True], ids=["pipeline", "tx"])

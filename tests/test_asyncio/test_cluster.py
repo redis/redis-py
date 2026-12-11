@@ -90,6 +90,7 @@ from redis.exceptions import (
     CrossSlotTransactionError,
     DataError,
     ExecAbortError,
+    ExternalAuthProviderError,
     MaxClientsReachedError,
     MaxConnectionsError,
     MovedError,
@@ -2966,8 +2967,9 @@ class TestTopologyRefreshKeepsConnections:
         [
             MaxClientsReachedError("max number of clients reached"),
             AuthenticationError("invalid password"),
+            ExternalAuthProviderError("problem with ENTRAID service"),
         ],
-        ids=["max_clients_reached", "authentication"],
+        ids=["max_clients_reached", "authentication", "external_auth_provider"],
     )
     async def test_capacity_or_auth_error_is_not_a_node_failure(self, error) -> None:
         """
@@ -3015,8 +3017,14 @@ class TestTopologyRefreshKeepsConnections:
             MaxConnectionsError("pool exhausted"),
             MaxClientsReachedError("max number of clients reached"),
             AuthenticationError("invalid password"),
+            ExternalAuthProviderError("problem with ENTRAID service"),
         ],
-        ids=["max_connections", "max_clients_reached", "authentication"],
+        ids=[
+            "max_connections",
+            "max_clients_reached",
+            "authentication",
+            "external_auth_provider",
+        ],
     )
     async def test_pipeline_does_not_refresh_or_retry_on_non_node_failure(
         self, error, transaction

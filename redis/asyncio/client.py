@@ -82,7 +82,7 @@ from redis.event import (
     EventDispatcher,
 )
 from redis.exceptions import (
-    AuthenticationError,
+    _AUTH_ERRORS,
     ConnectionError,
     ExecAbortError,
     PubSubError,
@@ -1026,7 +1026,7 @@ class Redis(
                 otel_config=self.otel_config,
             )
 
-        if not isinstance(error, AuthenticationError):
+        if not isinstance(error, _AUTH_ERRORS):
             await conn.disconnect(error=error, failure_count=failure_count)
 
     # COMMAND EXECUTION AND PROTOCOL PARSING
@@ -2247,7 +2247,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 retry_attempts=failure_count,
                 otel_config=self.otel_config,
             )
-        if self.watching or not isinstance(error, AuthenticationError):
+        if self.watching or not isinstance(error, _AUTH_ERRORS):
             await conn.disconnect(error=error, failure_count=failure_count)
         # if we were already watching a variable, the watch is no longer
         # valid since this connection has died. raise a WatchError, which
@@ -2365,7 +2365,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             await self.parse_response(connection, "_")
         except ResponseError as err:
             errors.append((0, err))
-        except AuthenticationError as err:
+        except _AUTH_ERRORS as err:
             auth_error = err
 
         # and all the other commands
@@ -2380,7 +2380,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 except ResponseError as err:
                     self.annotate_exception(err, i + 1, command[0])
                     errors.append((i, err))
-                except AuthenticationError as err:
+                except _AUTH_ERRORS as err:
                     if auth_error is None:
                         auth_error = err
 
@@ -2393,7 +2393,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             if errors:
                 raise errors[0][1] from err
             raise
-        except AuthenticationError as err:
+        except _AUTH_ERRORS as err:
             raise auth_error or err
         if auth_error is not None:
             raise auth_error
@@ -2485,7 +2485,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                     )
                 except ResponseError as e:
                     response.append(e)
-                except AuthenticationError as e:
+                except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
         except BaseException:
@@ -2587,7 +2587,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 retry_attempts=failure_count,
                 otel_config=self.otel_config,
             )
-        if self.watching or not isinstance(error, AuthenticationError):
+        if self.watching or not isinstance(error, _AUTH_ERRORS):
             await conn.disconnect(error=error, failure_count=failure_count)
         # if we were watching a variable, the watch is no longer valid
         # since this connection has died. raise a WatchError, which
