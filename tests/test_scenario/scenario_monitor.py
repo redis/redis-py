@@ -1012,6 +1012,9 @@ def inject_auth_outage(monkeypatch, outage: AuthOutage):
 
     def on_connect_check_health(self, *args, **kwargs):
         if outage.rejects(f"{self.host}:{self.port}"):
+            # A real handshake connects the parser before it sends HELLO, so
+            # a rejected one leaves a connected parser on the kept socket.
+            self._parser.on_connect(self)
             raise AuthenticationError(AUTH_REJECTED_MESSAGE)
         return original_handshake(self, *args, **kwargs)
 
