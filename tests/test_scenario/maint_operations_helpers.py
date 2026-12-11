@@ -291,6 +291,7 @@ def log_summary(
         logging.info(
             f"[{workload}] [{name}] {end - start:.1f}s: "
             f"dials {monitor.by_address('dial', start, end)}, "
+            f"marked for reconnect {monitor.by_address('marked', start, end)}, "
             f"dial failures {monitor.count('dial_failure', start=start, end=end)}, "
             f"connect failures {monitor.count('connect_failure', start=start, end=end)}, "
             f"MOVED by node {monitor.by_address('moved', start, end)}, "
@@ -663,11 +664,12 @@ def _peak_dial_second(
     skip: Callable[[_Event], bool] | None,
 ) -> tuple[int, int, float]:
     """The second between start and end with the most new connections beyond the
-    timeouts that explain them.
+    timeouts and reconnects that explain them.
 
-    Each timeout from TIMEOUT_FOLLOW_UP before the second to its end explains one
-    new connection in it.
-    Returns the new connections of that second, its timeouts and when it starts.
+    Each timeout and each connection marked for reconnect from TIMEOUT_FOLLOW_UP
+    before the second to its end explains one new connection in it.
+    Returns the new connections of that second, the timeouts and reconnects that
+    explain them and when it starts.
     The new connections skip accepts are left out.
     """
     dials = sorted(
@@ -675,11 +677,10 @@ def _peak_dial_second(
         for event in monitor.events("dial", start=start, end=end)
         if skip is None or not skip(event)
     )
-    timeouts = sorted(
+    explanations = sorted(
         event.at
-        for event in monitor.events(
-            "timed_out", start=start - TIMEOUT_FOLLOW_UP, end=end
-        )
+        for kind in ("timed_out", "marked")
+        for event in monitor.events(kind, start=start - TIMEOUT_FOLLOW_UP, end=end)
     )
     excess, peak, peak_timeouts, peak_at = 0, 0, 0, start
     first = 0
@@ -688,8 +689,8 @@ def _peak_dial_second(
         while at - dials[first] >= 1:
             first += 1
         count = last - first + 1
-        explained = bisect.bisect_right(timeouts, at) - bisect.bisect_left(
-            timeouts, dials[first] - TIMEOUT_FOLLOW_UP
+        explained = bisect.bisect_right(explanations, at) - bisect.bisect_left(
+            explanations, dials[first] - TIMEOUT_FOLLOW_UP
         )
         if count - explained > excess or not peak:
             excess = count - explained
@@ -717,6 +718,12 @@ def validate_connections(
     The allowance covers the TIMEOUT_FOLLOW_UP after each timeout.
     validate_errors and validate_errors_with_notifications bound the timeouts
     themselves.
+
+    Each connection the client marks for reconnect allows one more new connection
+    to its node.
+    The SMIGRATED handler marks every in-use connection of each source node,
+    also when the node keeps other shards.
+    Each of them closes when it is released and connects again on its next use.
 
     On Redis Software 8.0.16 (CLOSES_BLOCKED_CONNECTIONS_ON_FAILOVER), a stable
     node may also get one new connection for each blocked connection to it that
@@ -750,6 +757,9 @@ def validate_connections(
     timeouts = monitor.by_address(
         "timed_out", start=after_warmup - TIMEOUT_FOLLOW_UP, end=end
     )
+    marked = monitor.by_address(
+        "marked", start=after_warmup - TIMEOUT_FOLLOW_UP, end=end
+    )
     # The blocked connections the server closed, which their workers reopen. A
     # blocked connection that timed out is the client's own drop, which its timeout
     # allows for.
@@ -764,13 +774,16 @@ def validate_connections(
     for address in stable:
         closed = max(closed_blocked.get(address, 0), 0)
         timed_out = timeouts.get(address, 0)
+        reconnects = marked.get(address, 0)
         allowed = f"at most {STABLE_NODE_DIAL_SLACK}"
         if timed_out:
             allowed += f", plus {timed_out} for its timeouts"
+        if reconnects:
+            allowed += f", plus {reconnects} connections marked for reconnect"
         if closed:
             allowed += f", plus {closed} blocked connections the server closed"
         dials = stable_dials.get(address, 0)
-        assert dials <= STABLE_NODE_DIAL_SLACK + timed_out + closed, (
+        assert dials <= STABLE_NODE_DIAL_SLACK + timed_out + reconnects + closed, (
             f"{dials} new connections to node {address}, which kept its shards "
             f"({allowed}); " + timeouts_activity(monitor, after_warmup, end, address)
         )
@@ -793,7 +806,7 @@ def validate_connections(
     )
     assert peak <= MAX_DIALS_PER_SECOND + peak_timeouts, (
         f"{peak} new connections in one second (at most {MAX_DIALS_PER_SECOND}, "
-        f"plus {peak_timeouts} for timeouts), at {clock(peak_at)}, in "
+        f"plus {peak_timeouts} for timeouts and reconnects), at {clock(peak_at)}, in "
         f"{', '.join(phases_at(timeline, peak_at)) or 'no phase'}: "
         + second_activity(monitor, peak_at)
     )
