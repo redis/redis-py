@@ -3001,7 +3001,8 @@ class ClusterNode:
 
         A free connection whose AUTH fails keeps ``token`` pending, like an
         in-use one. The first error is raised after every connection is
-        handled, an ``AuthenticationError`` first.
+        handled, an ``AuthenticationError`` or ``ExternalAuthProviderError``
+        first.
         """
         auth_error = None
         first_error = None

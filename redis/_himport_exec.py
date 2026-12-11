@@ -246,7 +246,8 @@ def drain_pipeline_prepares(node, conn, fieldsets):
     """Drain the ``len(fieldsets)`` leading PREPARE replies of a folded pipeline
     write, marking each fieldset prepared on success.
 
-    Returns the first ``ResponseError`` or ``AuthenticationError`` (or ``None``).
+    Returns the first ``ResponseError``, ``AuthenticationError`` or
+    ``ExternalAuthProviderError`` (or ``None``).
     The caller must still drain the queued command replies and only then surface
     this error: every reply on the wire has to be read before raising, or the
     pooled socket desyncs. An auth error keeps the socket, so it is drained too.

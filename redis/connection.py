@@ -2790,6 +2790,8 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         Raises:
             ResponseError: Re-raised after the paired read's reply has been drained.
             AuthenticationError: Re-raised after the paired read's reply has been drained.
+            ExternalAuthProviderError: Re-raised after the paired read's reply has been
+                drained.
             ConnectionError: If the server answered something other than ``OK``.
         """
         try:
@@ -4742,7 +4744,8 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
 
         A free connection whose AUTH fails keeps ``token`` pending, like an
         in-use one. The first error is raised after every connection is
-        handled, an ``AuthenticationError`` first.
+        handled, an ``AuthenticationError`` or ``ExternalAuthProviderError``
+        first.
         """
         auth_error = None
         first_error = None
