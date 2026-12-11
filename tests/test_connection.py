@@ -2524,6 +2524,30 @@ class TestUnitCacheProxyConnection:
             push_request=True,
         )
 
+    def test_read_response_block_time_passed_through(self, mock_connection):
+        """Test that the block time of a blocking command (#2807) is passed on."""
+        mock_connection.retry = "mock"
+        mock_connection.host = "mock"
+        mock_connection.port = "mock"
+        mock_connection.db = 0
+        mock_connection._event_dispatcher = EventDispatcher()
+        mock_connection.credential_provider = UsernamePasswordCredentialProvider()
+        mock_connection.read_response.return_value = b"OK"
+
+        cache = DefaultCache(CacheConfig(max_size=10))
+        proxy_connection = CacheProxyConnection(
+            mock_connection, cache, threading.RLock()
+        )
+
+        proxy_connection.read_response(_block_time=2.5)
+        mock_connection.read_response.assert_called_with(
+            disable_decoding=False,
+            timeout=SENTINEL,
+            disconnect_on_error=True,
+            push_request=False,
+            _block_time=2.5,
+        )
+
     def test_mutable_list_response_on_cache_miss_does_not_corrupt_cache(
         self, proxy_factory, mock_connection
     ):

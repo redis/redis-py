@@ -8722,11 +8722,11 @@ class StreamCommands(CommandsProtocol):
 
         name: name of the stream.
 
-        start: first stream ID. defaults to '-',
-               meaning the earliest available.
+        min: first stream ID. defaults to '-',
+             meaning the earliest available.
 
-        finish: last stream ID. defaults to '+',
-                meaning the latest available.
+        max: last stream ID. defaults to '+',
+             meaning the latest available.
 
         count: if set, only return this many items, beginning with the
                earliest available.
@@ -9010,11 +9010,11 @@ class StreamCommands(CommandsProtocol):
 
         name: name of the stream
 
-        start: first stream ID. defaults to '+',
-               meaning the latest available.
+        max: first stream ID. defaults to '+',
+             meaning the latest available.
 
-        finish: last stream ID. defaults to '-',
-                meaning the earliest available.
+        min: last stream ID. defaults to '-',
+             meaning the earliest available.
 
         count: if set, only return this many items, beginning with the
                latest available.
