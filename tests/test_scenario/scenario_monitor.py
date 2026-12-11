@@ -1,11 +1,13 @@
 """The timeline, the client monitor and the client-side fault hooks of the cluster
-scenario tests.
+and standalone scenario tests.
 
 The timeline records the operations the main thread runs. The monitor records every
 new connection, failed connect and topology refresh of the client, and samples its
-primaries and connections per node every MONITOR_INTERVAL_SECONDS. The async
-scenario tests reuse all of it, with their own sampler and instrumentation in
-tests/test_asyncio/test_scenario/async_scenario_monitor.py.
+primaries and connections per node every MONITOR_INTERVAL_SECONDS.
+A standalone client has one endpoint. The monitor treats it as the client's only
+primary.
+The async scenario tests reuse all of it, with their own sampler and instrumentation
+in tests/test_asyncio/test_scenario/async_scenario_monitor.py.
 """
 
 from collections import Counter, defaultdict
@@ -13,6 +15,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 import logging
 import os
+import socket
+import struct
 import threading
 import time
 import traceback
@@ -31,11 +35,19 @@ except ImportError:
     # tests/test_scenario/requirements.txt.
     psutil = None
 
-from redis import RedisCluster
+from redis import Redis, RedisCluster
+from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio import RedisCluster as AsyncRedisCluster
 from redis.cluster import NodesManager
-from redis.connection import AbstractConnection, Connection, SSLConnection
-from redis.exceptions import AuthenticationError
+from redis.connection import (
+    AbstractConnection,
+    Connection,
+    MaintNotificationsAbstractConnection,
+    SSLConnection,
+)
+from redis.exceptions import AuthenticationError, MovedError, TimeoutError
+from redis.maint_notifications import MaintNotificationsPoolHandler
+from redis.utils import SENTINEL
 
 if TYPE_CHECKING:
     from tests.test_scenario.scenario_workloads import CommandError
@@ -57,6 +69,21 @@ def _now() -> float:
     return time.monotonic()
 
 
+# What to add to a _now() timestamp to get the wall-clock time
+_MONOTONIC_TO_WALL = time.time() - time.monotonic()
+
+
+def clock(at: float) -> str:
+    """The wall-clock time of the _now() timestamp at, as the log prints it.
+
+    Failure messages use it, so a time in a message can be found in the client log
+    and in the server logs.
+    """
+    wall = at + _MONOTONIC_TO_WALL
+    millis = int(wall % 1 * 1000)
+    return f"{time.strftime('%H:%M:%S', time.localtime(wall))}.{millis:03d}"
+
+
 # The timeline: the scenario's operations, run by the main thread.
 
 
@@ -66,12 +93,15 @@ class Operation:
 
     started and done bracket the fault injector call. settled is when the client
     had caught up with the operation, if the scenario waited for that.
+    output is the output the fault injector returned for an effect, for example
+    the reshard_factor of a reshard.
     """
 
     name: str
     started: float
     done: float | None = None
     settled: float | None = None
+    output: dict = field(default_factory=dict)
 
     @property
     def end(self) -> float:
@@ -146,6 +176,8 @@ class _Event:
     error: str | None = None
     # Whether a topology refresh (NodesManager.initialize) recorded the event
     in_refresh: bool = False
+    # Whether a blocking command, such as a BLPOP, was running when it was recorded
+    in_blocking: bool = False
 
 
 @dataclass(frozen=True)
@@ -158,8 +190,17 @@ class ClientSnapshot:
     sockets: dict[str, int]
     # connected sockets of every node and startup node pool
     open_sockets: int
-    # slots the client's slot map routes to a node
+    # slots the client's slot map routes to a node; 0 for a standalone client
     mapped_slots: int
+    # peer IP -> connected sockets the server still serves. Filled only for a
+    # standalone client.
+    # An endpoint rebind moves the connections to another node's IP.
+    # The counts by endpoint name above cannot show that.
+    peers: dict[str, int] = field(default_factory=dict)
+    # peer IP -> sockets the server closed, which the client still holds. The
+    # client finds out only when it next uses one, so an idle connection in the
+    # pool can keep the old IP long after the server closed it.
+    closed_peers: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -175,8 +216,9 @@ class ClientMonitor:
     Two sources feed it. The hooks installed by instrument() record every TCP dial
     (Connection._connect, with a failed TLS handshake counted as a failed dial),
     every failed connect including the handshake
-    (connect_check_health), every close of a connected socket (disconnect) and
-    every topology refresh (NodesManager.initialize) of the client. A sampler takes
+    (connect_check_health), every close of a connected socket (disconnect), every
+    MOVED reply, by the node that sent it (NodesManager.move_slot), and every
+    topology refresh (NodesManager.initialize) of the client. A sampler takes
     a ClientSnapshot of the client every MONITOR_INTERVAL_SECONDS and records when
     its primaries change.
 
@@ -184,6 +226,14 @@ class ClientMonitor:
     process. They record into the monitor that current_monitor names, which the
     threads or tasks working for this monitor's client set with bound_to(). name
     labels the client in the log.
+
+    The hooks of instrument() also record a "timed_out" event for every command
+    attempt that timed out (send_packed_command and read_response).
+
+    They also record a "marked" event for every connected connection the client
+    marks for reconnect (mark_for_reconnect), unless it is already marked.
+    Such a connection closes when it is released and connects again on its next
+    use, so each mark is one planned new connection.
     """
 
     def __init__(self, snapshot: Callable[[], ClientSnapshot], name: str = ""):
@@ -202,6 +252,7 @@ class ClientMonitor:
         address: str | None = None,
         error=None,
         in_refresh: bool = False,
+        in_blocking: bool = False,
     ):
         event = _Event(
             _now(),
@@ -209,6 +260,7 @@ class ClientMonitor:
             address,
             None if error is None else type(error).__name__,
             in_refresh,
+            in_blocking,
         )
         with self._lock:
             self._events.append(event)
@@ -321,6 +373,33 @@ unattributed_events: dict[str, int] = defaultdict(int)
 # refresh makes are told apart from the ones commands make. A task the refresh
 # creates inherits it.
 in_refresh: ContextVar[bool] = ContextVar("in_refresh", default=False)
+# Whether the current thread or task runs a blocking command. The blocking workload
+# sets it around a BLPOP, and every event recorded meanwhile is marked with it, so
+# the connections a blocked command loses are told apart from the others.
+in_blocking: ContextVar[bool] = ContextVar("in_blocking", default=False)
+# The connections the current thread or task dropped outside a topology refresh,
+# while counting_drops counts them. None outside counting_drops.
+dropped_meanwhile: ContextVar[list[int] | None] = ContextVar(
+    "dropped_meanwhile", default=None
+)
+
+
+@contextmanager
+def counting_drops() -> Iterator[list[int]]:
+    """Count the connections the current thread or task drops meanwhile, outside a
+    topology refresh. The count is in the first item of the list it yields.
+
+    A command whose connection dropped may have been sent again by the client.
+    The server may have applied the first attempt before the reply was lost.
+    So a write may have been applied once for every drop, plus once for the
+    attempt that succeeded.
+    """
+    drops = [0]
+    token = dropped_meanwhile.set(drops)
+    try:
+        yield drops
+    finally:
+        dropped_meanwhile.reset(token)
 
 
 @contextmanager
@@ -335,11 +414,16 @@ def bound_to(monitor: ClientMonitor) -> Iterator[None]:
 
 def record(kind: str, address: str | None = None, error=None):
     """Record a hook event into the monitor of the current thread or task."""
+    refreshing_now = in_refresh.get()
+    if kind == "drop" and not refreshing_now:
+        drops = dropped_meanwhile.get()
+        if drops is not None:
+            drops[0] += 1
     monitor = current_monitor.get()
     if monitor is None:
         unattributed_events[kind] += 1
         return
-    monitor.record(kind, address, error, in_refresh.get())
+    monitor.record(kind, address, error, refreshing_now, in_blocking.get())
 
 
 @contextmanager
@@ -352,14 +436,294 @@ def refreshing() -> Iterator[None]:
         in_refresh.reset(token)
 
 
+@contextmanager
+def blocking_command() -> Iterator[None]:
+    """Mark the hook events of the current thread or task as a blocking command's."""
+    token = in_blocking.set(True)
+    try:
+        yield
+    finally:
+        in_blocking.reset(token)
+
+
+# The attempts of each command that timed out, which instrument() feeds.
+# With maintenance notifications on, also when the client relaxed the timeout of
+# each connection, which instrument_notifications() feeds.
+
+
+# struct tcp_info of Linux (linux/tcp.h), up to tcpi_total_retrans: 8 one-byte
+# fields, then 24 four-byte ones.
+_TCP_INFO = struct.Struct("=8B24I")
+# The TCP states of linux/tcp_states.h, by number.
+_TCP_STATES = {
+    1: "ESTABLISHED",
+    2: "SYN_SENT",
+    3: "SYN_RECV",
+    4: "FIN_WAIT1",
+    5: "FIN_WAIT2",
+    6: "TIME_WAIT",
+    7: "CLOSE",
+    8: "CLOSE_WAIT",
+    9: "LAST_ACK",
+    10: "LISTEN",
+    11: "CLOSING",
+}
+# The states of a socket whose peer closed its side.
+_PEER_CLOSED_STATES = frozenset({"CLOSE", "CLOSE_WAIT", "LAST_ACK", "CLOSING"})
+
+
+@dataclass(frozen=True)
+class TcpInfo:
+    """The kernel's TCP state of a connection's socket (Linux TCP_INFO).
+
+    state is the TCP state, such as ESTABLISHED or CLOSE_WAIT.
+    unacked is how many sent segments the server has not acknowledged yet.
+    retransmits is how many retransmission timeouts in a row the oldest of them
+    hit.
+    lost is how many of them the kernel counts as lost.
+    retrans is how many of them it retransmitted.
+    total_retrans is every retransmit in the connection's life.
+    rtt_ms is the smoothed round-trip time.
+    last_data_recv_ms is how long ago data last came from the server.
+    last_ack_recv_ms is how long ago an acknowledgement last came.
+    """
+
+    state: str
+    unacked: int
+    retransmits: int
+    lost: int
+    retrans: int
+    total_retrans: int
+    rtt_ms: float
+    last_data_recv_ms: int
+    last_ack_recv_ms: int
+
+    @property
+    def network_loss(self) -> bool:
+        """Whether the server had not acknowledged everything the client sent.
+
+        A server whose process stalls still has its kernel acknowledge the
+        command, so the stall leaves nothing unacknowledged.
+        A command still unacknowledged when the socket timeout fires, with round
+        trips of tens of milliseconds, was lost on the network, or its
+        acknowledgement was.
+        A reply lost on the network leaves no trace here: the server
+        retransmits it, not the client.
+        """
+        return self.unacked > 0
+
+    @property
+    def server_closed(self) -> bool:
+        """Whether the server closed its side of the connection."""
+        return self.state in _PEER_CLOSED_STATES
+
+    def __str__(self) -> str:
+        return (
+            f"TCP: state {self.state}, unacked {self.unacked}, retransmits "
+            f"{self.retransmits}, "
+            f"lost {self.lost}, retransmitted {self.retrans}, total retransmits "
+            f"{self.total_retrans}, rtt {self.rtt_ms:.1f}ms, last data received "
+            f"{self.last_data_recv_ms}ms ago, last ACK received "
+            f"{self.last_ack_recv_ms}ms ago"
+        )
+
+
+def _socket_of(connection):
+    """The socket of a sync or async connection, or None if it has none."""
+    writer = getattr(connection, "_writer", None)
+    if writer is not None:
+        return writer.transport.get_extra_info("socket")
+    return getattr(connection, "_sock", None)
+
+
+def tcp_info(connection) -> TcpInfo | None:
+    """The TCP state of the socket of connection.
+
+    None if the connection has no socket, or the platform has no TCP_INFO (it is
+    Linux only).
+    """
+    return sock_tcp_info(_socket_of(connection))
+
+
+def sock_tcp_info(sock) -> TcpInfo | None:
+    """The TCP state of sock; see tcp_info."""
+    option = getattr(socket, "TCP_INFO", None)
+    if sock is None or option is None:
+        return None
+    try:
+        raw = sock.getsockopt(socket.IPPROTO_TCP, option, _TCP_INFO.size)
+    except OSError:
+        return None
+    if len(raw) < _TCP_INFO.size:
+        return None
+    fields = _TCP_INFO.unpack_from(raw)
+    return TcpInfo(
+        state=_TCP_STATES.get(fields[0], str(fields[0])),
+        unacked=fields[12],
+        retransmits=fields[2],
+        lost=fields[14],
+        retrans=fields[15],
+        total_retrans=fields[31],
+        rtt_ms=fields[23] / 1000,
+        last_data_recv_ms=fields[19],
+        last_ack_recv_ms=fields[20],
+    )
+
+
+# The TCP state of the socket the current thread or task dropped last, with the id
+# of its connection. A timeout drops the connection before the hooks of instrument()
+# see the TimeoutError, so the disconnect hooks keep the state for
+# record_timed_out.
+dropped_socket_state: ContextVar[tuple[int, TcpInfo | None] | None] = ContextVar(
+    "dropped_socket_state", default=None
+)
+
+
+def record_socket_state(connection):
+    """Keep the TCP state of the socket of connection, which is dropped next."""
+    dropped_socket_state.set((id(connection), tcp_info(connection)))
+
+
+def _timed_out_socket_state(connection) -> TcpInfo | None:
+    """The TCP state of the socket the current command timed out on.
+
+    The socket of connection if it is still connected, else the state the
+    disconnect hook kept.
+    """
+    if _socket_of(connection) is not None:
+        return tcp_info(connection)
+    dropped = dropped_socket_state.get()
+    if dropped is None or dropped[0] != id(connection):
+        return None
+    dropped_socket_state.set(None)
+    return dropped[1]
+
+
+@dataclass(frozen=True)
+class TimedOutAttempt:
+    """One attempt of a command that timed out on connection.
+
+    sent is when the attempt was sent on the connection, or None if it was not
+    sent there.
+    at is when it timed out.
+    in_refresh is whether a topology refresh the command ran timed out, and not
+    the command itself.
+    tcp is the TCP state of the socket when the attempt timed out, or None if it
+    could not be read.
+    The attempt holds the connection.
+    So the id that relaxations records the connection by stays unique while the
+    attempt is kept.
+    """
+
+    connection: object
+    sent: float | None
+    at: float
+    in_refresh: bool = False
+    tcp: TcpInfo | None = None
+
+    @property
+    def network_loss(self) -> bool:
+        """Whether the socket shows that the attempt was lost on the network; see
+        TcpInfo.network_loss."""
+        return self.tcp is not None and self.tcp.network_loss
+
+
+@dataclass
+class CommandAttempts:
+    """The attempts of one command, while tracking_attempts tracks them."""
+
+    # id of a connection -> when the command was last sent on it
+    sent: dict[int, float] = field(default_factory=dict)
+    timed_out: list[TimedOutAttempt] = field(default_factory=list)
+    # How many handshakes AuthOutage rejected for the command, outside topology
+    # refreshes
+    auth_rejections: int = 0
+
+
+@dataclass(frozen=True)
+class Relaxation:
+    """One relax of the timeout of a connection.
+
+    at is when the client relaxed the connection.
+    timeout is the relaxed timeout, or None if the connection blocks without one.
+    """
+
+    at: float
+    timeout: float | None
+
+
+# The attempts of the command the current thread or task runs. None outside
+# tracking_attempts.
+command_attempts: ContextVar[CommandAttempts | None] = ContextVar(
+    "command_attempts", default=None
+)
+# id of a connection -> every relax of the connection's timeout, for every client of
+# the process.
+# A maintenance start notification relaxes the connection that got it.
+# A MOVING relaxes every connection of the pool.
+# relaxed_connections keeps the connections, so their ids stay unique.
+# instrument_notifications() resets both.
+relaxations: dict[int, list[Relaxation]] = defaultdict(list)
+relaxed_connections: dict[int, object] = {}
+
+
+@contextmanager
+def tracking_attempts() -> Iterator[CommandAttempts]:
+    """Track the attempts of the command the current thread or task runs."""
+    attempts = CommandAttempts()
+    token = command_attempts.set(attempts)
+    try:
+        yield attempts
+    finally:
+        command_attempts.reset(token)
+
+
+def record_sent(connection):
+    """Record that the current command is sent on connection."""
+    attempts = command_attempts.get()
+    if attempts is not None:
+        attempts.sent[id(connection)] = _now()
+
+
+def record_timed_out(connection):
+    """Record that the current command timed out on connection, with the TCP
+    state of its socket."""
+    at = _now()
+    address = f"{connection.host}:{connection.port}"
+    tcp = _timed_out_socket_state(connection)
+    record("timed_out", address)
+    logging.info(f"Timeout on {address}: {tcp or 'TCP: unknown'}")
+    attempts = command_attempts.get()
+    if attempts is not None:
+        attempts.timed_out.append(
+            TimedOutAttempt(
+                connection,
+                attempts.sent.get(id(connection)),
+                at,
+                in_refresh.get(),
+                tcp,
+            )
+        )
+
+
+def record_relaxed(connection, timeout: float | None):
+    """Record that the client relaxed the timeout of connection to timeout."""
+    relaxed_connections[id(connection)] = connection
+    relaxations[id(connection)].append(Relaxation(_now(), timeout))
+
+
 def instrument(monkeypatch):
     """Install the hooks that feed the monitors; see ClientMonitor."""
     unattributed_events.clear()
     original_connect = Connection._connect
     original_connect_check_health = AbstractConnection.connect_check_health
     original_initialize = NodesManager.initialize
+    original_move_slot = NodesManager.move_slot
     original_disconnect = AbstractConnection.disconnect
     original_wrap_socket_with_ssl = SSLConnection._wrap_socket_with_ssl
+    original_send_packed_command = AbstractConnection.send_packed_command
+    original_read_response = AbstractConnection.read_response
+    original_mark_for_reconnect = AbstractConnection.mark_for_reconnect
 
     def _connect(self):
         address = f"{self.host}:{self.port}"
@@ -379,6 +743,7 @@ def instrument(monkeypatch):
 
     def disconnect(self, *args, **kwargs):
         if self._sock is not None:
+            record_socket_state(self)
             record("drop", f"{self.host}:{self.port}")
         return original_disconnect(self, *args, **kwargs)
 
@@ -401,6 +766,36 @@ def instrument(monkeypatch):
             record("refresh_failure", error=e)
             raise
 
+    def move_slot(self, e):
+        # The command went to the slot's owner in the slot map, so that node sent
+        # the MOVED. move_slot also patches the slot after an ASK.
+        if isinstance(e, MovedError):
+            owners = self.slots_cache.get(e.slot_id)
+            record("moved", owners[0].name if owners else None)
+        return original_move_slot(self, e)
+
+    def send_packed_command(self, command, check_health=True):
+        record_sent(self)
+        try:
+            return original_send_packed_command(self, command, check_health)
+        except TimeoutError:
+            record_timed_out(self)
+            raise
+
+    def read_response(self, *args, **kwargs):
+        try:
+            return original_read_response(self, *args, **kwargs)
+        except TimeoutError:
+            record_timed_out(self)
+            raise
+
+    def mark_for_reconnect(self):
+        # A closed connection connects on its next use anyway, and a marked one
+        # reconnects once however often it is marked
+        if self._sock is not None and not self.should_reconnect():
+            record("marked", f"{self.host}:{self.port}")
+        return original_mark_for_reconnect(self)
+
     monkeypatch.setattr(Connection, "_connect", _connect)
     monkeypatch.setattr(SSLConnection, "_wrap_socket_with_ssl", _wrap_socket_with_ssl)
     monkeypatch.setattr(
@@ -408,6 +803,49 @@ def instrument(monkeypatch):
     )
     monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
     monkeypatch.setattr(NodesManager, "initialize", initialize)
+    monkeypatch.setattr(NodesManager, "move_slot", move_slot)
+    monkeypatch.setattr(AbstractConnection, "send_packed_command", send_packed_command)
+    monkeypatch.setattr(AbstractConnection, "read_response", read_response)
+    monkeypatch.setattr(AbstractConnection, "mark_for_reconnect", mark_for_reconnect)
+
+
+def instrument_notifications(monkeypatch):
+    """Install the hooks of the scenarios with maintenance notifications on.
+
+    Call instrument() too: these hooks only add to it.
+    It records the sends and the timeouts of every command.
+    These hooks record when the client relaxes the timeout of a connection
+    (set_tmp_settings with a relaxed timeout), into relaxations.
+
+    A timer the client schedules (MaintNotificationsPoolHandler._schedule) runs
+    bound to the monitor of the thread that scheduled it.
+    So the reconnects that a MOVING schedules are counted for its client.
+    """
+    relaxations.clear()
+    relaxed_connections.clear()
+    original_set_tmp_settings = MaintNotificationsAbstractConnection.set_tmp_settings
+    original_schedule = MaintNotificationsPoolHandler._schedule
+
+    def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
+        if tmp_relaxed_timeout != -1:
+            record_relaxed(self, tmp_relaxed_timeout)
+        return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
+
+    def _schedule(self, delay, callback, *args):
+        monitor = current_monitor.get()
+        if monitor is None:
+            return original_schedule(self, delay, callback, *args)
+
+        def bound_callback(*callback_args):
+            with bound_to(monitor):
+                return callback(*callback_args)
+
+        return original_schedule(self, delay, bound_callback, *args)
+
+    monkeypatch.setattr(
+        MaintNotificationsAbstractConnection, "set_tmp_settings", set_tmp_settings
+    )
+    monkeypatch.setattr(MaintNotificationsPoolHandler, "_schedule", _schedule)
 
 
 def process_sockets_to(port: int) -> int | None:
@@ -528,6 +966,12 @@ class AuthOutage:
         with self._lock:
             self._rejections[monitor] += 1
             self._callers[monitor][caller] += 1
+        # The app command whose handshake this is, so validate_auth_outage can tell
+        # the handshakes the app's commands made from the ones the client makes
+        # on its own
+        attempts = command_attempts.get()
+        if attempts is not None and not in_refresh.get():
+            attempts.auth_rejections += 1
         return True
 
     def expected_dial(self, event: _Event) -> bool:
@@ -577,9 +1021,30 @@ def inject_auth_outage(monkeypatch, outage: AuthOutage):
 
 
 # What the client holds: its topology and its connections.
+# A standalone client has one endpoint, which serves every key.
+# The helpers below treat it as the client's only primary.
 
 
-def _primaries(client: RedisCluster | AsyncRedisCluster) -> set[str]:
+def _endpoint(client: Redis | AsyncRedis) -> str:
+    """The "host:port" of a standalone client's endpoint.
+
+    It is the same address that the client's connections and the instrument()
+    hooks record.
+    With maintenance notifications on, a MOVING points the pool to the new node for
+    a while.
+    The endpoint stays the configured one, which the pool keeps as
+    orig_host_address.
+    """
+    kwargs = client.connection_pool.connection_kwargs
+    host = kwargs.get("orig_host_address") or kwargs["host"]
+    return f"{host}:{kwargs['port']}"
+
+
+def _primaries(
+    client: Redis | AsyncRedis | RedisCluster | AsyncRedisCluster,
+) -> set[str]:
+    if isinstance(client, (Redis, AsyncRedis)):
+        return {_endpoint(client)}
     return {node.name for node in client.get_primaries()}
 
 
@@ -589,20 +1054,38 @@ def _slot_owners(client: RedisCluster | AsyncRedisCluster) -> set[str]:
     }
 
 
+def _slot_map(client: RedisCluster | AsyncRedisCluster) -> dict[int, str]:
+    """slot -> the name of the node that owns it, in the client's slot map."""
+    return {
+        slot: nodes[0].name
+        for slot, nodes in list(client.nodes_manager.slots_cache.items())
+        if nodes
+    }
+
+
 def _mapped_slots(client: RedisCluster | AsyncRedisCluster) -> int:
     return sum(1 for nodes in client.nodes_manager.slots_cache.values() if nodes)
+
+
+def _connections_of(pool) -> list:
+    with pool._lock:
+        return [*pool._get_free_connections(), *pool._get_in_use_connections()]
 
 
 def _pool_connections(node) -> list:
     if node.redis_connection is None:
         return []
-    pool = node.redis_connection.connection_pool
-    with pool._lock:
-        return [*pool._get_free_connections(), *pool._get_in_use_connections()]
+    return _connections_of(node.redis_connection.connection_pool)
 
 
-def _client_connections(client: RedisCluster) -> list:
-    """Every connection the client's node and startup node pools hold."""
+def _client_connections(client: Redis | RedisCluster) -> list:
+    """Every connection the client's pools hold.
+
+    A standalone client has one pool.
+    A cluster client has a pool per node and per startup node.
+    """
+    if isinstance(client, Redis):
+        return _connections_of(client.connection_pool)
     # A startup node is often the same object as a node of the topology.
     nodes = {
         id(node): node
@@ -614,20 +1097,70 @@ def _client_connections(client: RedisCluster) -> list:
     return [conn for node in nodes.values() for conn in _pool_connections(node)]
 
 
-def _open_sockets(client: RedisCluster) -> int:
+def _open_sockets(client: Redis | RedisCluster) -> int:
     return sum(1 for conn in _client_connections(client) if conn._sock is not None)
 
 
-def _connections_to(client: RedisCluster, address: str) -> int:
+def _connections_to(client: Redis | RedisCluster, address: str) -> int:
     """The connected sockets the client holds to address. A connection whose
     connect failed stays in the pool, disconnected, so it is not counted."""
+    if isinstance(client, Redis):
+        return _open_sockets(client) if address == _endpoint(client) else 0
     node = client.get_node(node_name=address)
     if node is None:
         return 0
     return sum(1 for conn in _pool_connections(node) if conn._sock is not None)
 
 
-def _snapshot(client: RedisCluster) -> ClientSnapshot:
+def _peer(conn) -> tuple[str, bool] | None:
+    """The IP the connection is connected to, and whether the server closed its
+    side, or None if it is not connected."""
+    sock = conn._sock
+    if sock is None:
+        return None
+    try:
+        ip = sock.getpeername()[0]
+    except OSError:
+        # Another thread closed the socket meanwhile.
+        return None
+    tcp = sock_tcp_info(sock)
+    return ip, tcp is not None and tcp.server_closed
+
+
+def _peers(connections: list) -> tuple[dict[str, int], dict[str, int]]:
+    """Count the connections by the IP they are connected to.
+
+    Returns the sockets the server still serves, then the ones it closed (see
+    ClientSnapshot.closed_peers).
+    """
+    served: Counter[str] = Counter()
+    closed: Counter[str] = Counter()
+    for peer in map(_peer, connections):
+        if peer is not None:
+            (closed if peer[1] else served)[peer[0]] += 1
+    return dict(served), dict(closed)
+
+
+def _standalone_snapshot(client: Redis) -> ClientSnapshot:
+    connections = _client_connections(client)
+    endpoint = _endpoint(client)
+    connected = sum(1 for conn in connections if conn._sock is not None)
+    served, closed = _peers(connections)
+    return ClientSnapshot(
+        _now(),
+        frozenset({endpoint}),
+        {endpoint: len(connections)},
+        {endpoint: connected},
+        connected,
+        0,
+        served,
+        closed,
+    )
+
+
+def _snapshot(client: Redis | RedisCluster) -> ClientSnapshot:
+    if isinstance(client, Redis):
+        return _standalone_snapshot(client)
     pools = {
         name: _pool_connections(node)
         for name, node in list(client.nodes_manager.nodes_cache.items())

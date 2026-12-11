@@ -382,6 +382,31 @@ class TestSentinelManagedConnectionReadResponseTimeout:
                 push_request=True,
             )
 
+    def test_read_response_block_time_passed_through(self, master_host):
+        """
+        Test that the block time of a blocking command (#2807) reaches the parent.
+        """
+        connection_pool = mock.Mock()
+        connection_pool.get_master_address = mock.Mock(
+            return_value=(master_host[0], master_host[1])
+        )
+        connection_pool.is_master = True
+        conn = SentinelManagedConnection(connection_pool=connection_pool)
+
+        with mock.patch.object(
+            SentinelManagedConnection.__bases__[0],
+            "read_response",
+            return_value=b"OK",
+        ) as mock_read_response:
+            conn.read_response(_block_time=2.5)
+            mock_read_response.assert_called_once_with(
+                disable_decoding=False,
+                timeout=SENTINEL,
+                disconnect_on_error=True,
+                push_request=False,
+                _block_time=2.5,
+            )
+
 
 @pytest.mark.fixed_client
 class TestSentinelManagedConnectionDisconnectOnError:

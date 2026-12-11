@@ -1,4 +1,4 @@
-"""The workloads and the app of the cluster scenario tests.
+"""The workloads and the app of the cluster and standalone scenario tests.
 
 The app runs one workload on background workers that share one client instance.
 The workloads are independent of any scenario, so every scenario test can run
@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from threading import Thread
 from typing import Any, Callable
 
-from redis import RedisCluster
+from redis import Redis, RedisCluster
 from redis.asyncio import RedisCluster as AsyncRedisCluster
 from redis.exceptions import (
     AuthenticationError,
@@ -24,7 +24,16 @@ from redis.exceptions import (
     TimeoutError,
 )
 from tests.test_scenario.maint_notifications_helpers import KeyGenerationHelpers
-from tests.test_scenario.scenario_monitor import ClientMonitor, _now, bound_to
+from tests.test_scenario.scenario_monitor import (
+    ClientMonitor,
+    TimedOutAttempt,
+    _now,
+    blocking_command,
+    bound_to,
+    clock,
+    counting_drops,
+    tracking_attempts,
+)
 
 
 CLOSE_TIMEOUT_MESSAGE = "Timed out closing connection"
@@ -37,9 +46,19 @@ BLOCKING_PRODUCER_PAUSE_SECONDS = 0.2
 
 
 def keys_on_every_primary(
-    client: RedisCluster | AsyncRedisCluster, prefix: str
+    client: RedisCluster | AsyncRedisCluster,
+    prefix: str,
+    index: int = 0,
+    workers: int = 1,
 ) -> list[str]:
-    """One key in the middle of the slots of each primary.
+    """One key on each primary, for worker index of workers.
+
+    Each worker gets a slot of its own on every primary, spread evenly over the
+    primary's slots, so a client with several workers sends every primary the
+    commands of several slots. A redirect then moves one worker's slot, not all
+    the client's traffic to the primary, and a node that redirects every slot
+    sends the client one MOVED per worker. With one worker the key is in the
+    middle of the primary's slots.
 
     The slots come from the client's own slot map, not from an even split of the
     slot space, so every primary gets load whatever slot boundaries the database
@@ -50,7 +69,9 @@ def keys_on_every_primary(
         if nodes:
             slots_by_owner[nodes[0].name].append(slot)
     return [
-        KeyGenerationHelpers.generate_key(sorted(slots)[len(slots) // 2], prefix)
+        KeyGenerationHelpers.generate_key(
+            sorted(slots)[(2 * index + 1) * len(slots) // (2 * workers)], prefix
+        )
         for _, slots in sorted(slots_by_owner.items())
     ]
 
@@ -66,6 +87,12 @@ class CommandError:
     command: str
     is_redis_error: bool
     is_transient: bool
+    # The attempts of the command that timed out
+    timeouts: tuple[TimedOutAttempt, ...] = ()
+    # The handshakes AuthOutage rejected for the command, and how many commands
+    # the call sends: a pipeline may dial a node once for each of them
+    auth_rejections: int = 0
+    commands: int = 1
 
 
 @dataclass
@@ -74,18 +101,34 @@ class WorkloadStats:
 
     lock: threading.Lock = field(default_factory=threading.Lock)
     errors: list[CommandError] = field(default_factory=list)
+    # The commands that succeeded after an attempt of theirs timed out. The
+    # client's retry ran them again. Each is a TimeoutError at the time of its
+    # last timeout.
+    recovered: list[CommandError] = field(default_factory=list)
     ok_per_second: dict[int, int] = field(default_factory=lambda: defaultdict(int))
     started_at: float = field(default_factory=_now)
     # counter key -> acknowledged increments, and increments that raised (and so
-    # may or may not have been applied)
+    # may or may not have been applied). A raised increment counts once for
+    # every attempt that may have been applied; see counting_drops.
     acked: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     ambiguous: dict[str, int] = field(default_factory=lambda: defaultdict(int))
+    # counter key -> extra times acknowledged increments may have been applied:
+    # one for every connection dropped during the call, after which the client
+    # sent the increment again
+    retried: dict[str, int] = field(default_factory=lambda: defaultdict(int))
 
     def ok(self, count: int = 1):
         with self.lock:
             self.ok_per_second[int(_now() - self.started_at)] += count
 
-    def failed(self, command: str, error: BaseException):
+    def failed(
+        self,
+        command: str,
+        error: BaseException,
+        timeouts: list[TimedOutAttempt] | None = None,
+        auth_rejections: int = 0,
+        commands: int = 1,
+    ):
         is_transient = isinstance(error, (ConnectionError, TimeoutError)) and not (
             isinstance(error, AuthenticationError)
             or CLOSE_TIMEOUT_MESSAGE in str(error)
@@ -97,10 +140,36 @@ class WorkloadStats:
             command,
             isinstance(error, RedisError),
             is_transient,
+            tuple(timeouts or ()),
+            auth_rejections,
+            commands,
         )
         with self.lock:
             self.errors.append(entry)
         logging.warning(f"{command} failed: {entry.error_type}: {entry.message}")
+
+    def recovered_after_timeouts(self, command: str, timeouts: list[TimedOutAttempt]):
+        """Record a command that succeeded after the attempts in timeouts timed out.
+
+        Timeouts of a topology refresh the command ran are left out: the client
+        tries another node then, without a retry. A command with no other timeout is
+        not recorded.
+        """
+        timeouts = [attempt for attempt in timeouts if not attempt.in_refresh]
+        if not timeouts:
+            return
+        entry = CommandError(
+            timeouts[-1].at,
+            "TimeoutError",
+            f"{len(timeouts)} attempt(s) timed out before the retry succeeded",
+            command,
+            True,
+            True,
+            tuple(timeouts),
+        )
+        with self.lock:
+            self.recovered.append(entry)
+        logging.warning(f"{command} recovered: {entry.message}")
 
     def commands_between(self, start: float, end: float) -> int:
         first = int(start - self.started_at)
@@ -224,17 +293,19 @@ class MixedWorkload(Workload):
                 continue
         if iteration % 5 == 4:
             try:
-                run("EXISTS", lambda c: c.exists(*keys))
+                # A cluster client sends one EXISTS for each key's slot
+                run("EXISTS", lambda c: c.exists(*keys), commands=len(keys))
                 run("PING", lambda c: c.ping())
+                pipe_keys = keys[:3]
 
                 def pipeline(c):
                     pipe = c.pipeline(transaction=False)
-                    for key in keys[:3]:
+                    for key in pipe_keys:
                         pipe.set(f"{key}:pipe", "value")
                         pipe.get(f"{key}:pipe")
                     return pipe.execute()
 
-                run("PIPELINE", pipeline)
+                run("PIPELINE", pipeline, commands=2 * len(pipe_keys))
             except Exception:
                 pass
 
@@ -250,8 +321,15 @@ class QueueStats:
     push_ambiguous: dict[str, set[str]] = field(
         default_factory=lambda: defaultdict(set)
     )
-    # queue -> values BLPOP returned, and BLPOPs that raised (and so may have
-    # taken a value whose reply was lost)
+    # queue -> value -> how many times its RPUSH may have been applied, when that
+    # is more than once: the client sends it again after a dropped connection
+    # (see counting_drops)
+    push_copies: dict[str, dict[str, int]] = field(
+        default_factory=lambda: defaultdict(dict)
+    )
+    # queue -> values BLPOP returned, and the BLPOP attempts that may have taken
+    # a value whose reply was lost: a BLPOP that raised, or one sent again after
+    # a dropped connection
     popped: dict[str, list[str]] = field(default_factory=lambda: defaultdict(list))
     pop_ambiguous: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     # queue -> value -> when its RPUSH started and ended, and the (value, start,
@@ -264,6 +342,17 @@ class QueueStats:
     )
 
 
+def max_applied(acked: bool, drops: int) -> int:
+    """How many times a write may have been applied.
+
+    acked tells whether the call was acknowledged.
+    drops is the number of connections it dropped; see counting_drops.
+    Each dropped attempt may have been applied.
+    An acknowledged call adds the attempt that answered.
+    """
+    return drops + 1 if acked else max(1, drops)
+
+
 def _activity(monitor: ClientMonitor, start: float, end: float) -> str:
     """What the client did to its connections between start and end."""
     return (
@@ -273,25 +362,33 @@ def _activity(monitor: ClientMonitor, start: float, end: float) -> str:
     )
 
 
+def duplicates(queue: str, remaining: list[str], queues: QueueStats) -> set[str]:
+    """The values of queue found, popped or still queued, more times than their
+    RPUSH may have been applied (once, unless push_copies says more)."""
+    found = Counter(queues.popped[queue])
+    found.update(remaining)
+    copies = queues.push_copies[queue]
+    return {value for value, n in found.items() if n > copies.get(value, 1)}
+
+
 def describe_duplicates(
     queue: str,
     remaining: list[str],
     queues: QueueStats,
     monitor: ClientMonitor | None = None,
-    since: float = 0.0,
 ) -> str:
-    """For each value found twice in queue: where it was found, and its RPUSH and
-    BLPOPs, with what the client did to its connections meanwhile. Times are in
-    seconds after since.
+    """For each duplicate of queue (see duplicates): where it was found, and its
+    RPUSH and BLPOPs, with what the client did to its connections meanwhile.
+    Times are wall-clock times (see clock).
 
-    A value popped twice, or popped and still queued, after a push that saw a
-    connection drop points at a push the client sent again; one whose push saw
-    nothing, popped across a failover, points at a pop the server lost.
+    A push the client sent again after a dropped connection is allowed for.
+    A value popped twice, or popped and still queued, then points at a pop the
+    server lost, or at a push sent again with no drop on the producer's thread.
     """
     popped = Counter(queues.popped[queue])
     queued = Counter(remaining)
     reports = []
-    for value in sorted(v for v in popped | queued if popped[v] + queued[v] > 1):
+    for value in sorted(duplicates(queue, remaining, queues)):
         push = queues.push_spans[queue].get(value)
         acked = value in queues.pushed[queue]
         report = (
@@ -299,12 +396,12 @@ def describe_duplicates(
             f"RPUSH {'acknowledged' if acked else 'raised'}"
         )
         if push is not None:
-            report += f" at {push[0] - since:.2f}-{push[1] - since:.2f}s"
+            report += f" at {clock(push[0])}-{clock(push[1])}"
             if monitor is not None:
                 report += f" ({_activity(monitor, *push)})"
         for popped_value, start, end in queues.pop_spans[queue]:
             if popped_value == value:
-                report += f"; BLPOP at {start - since:.2f}-{end - since:.2f}s"
+                report += f"; BLPOP at {clock(start)}-{clock(end)}"
                 if monitor is not None:
                     report += f" ({_activity(monitor, start, end)})"
         reports.append(report)
@@ -316,21 +413,21 @@ def validate_queue(
     remaining: list[str],
     queues: QueueStats,
     monitor: ClientMonitor | None = None,
-    since: float = 0.0,
 ) -> str | None:
     """Check one queue of the blocking workload. Returns the problem, if any.
 
-    monitor and since only add detail to the report of a duplicate; see
+    monitor only adds detail to the report of a duplicate; see
     describe_duplicates.
     """
     pushed = queues.pushed[queue]
     maybe_pushed = pushed | queues.push_ambiguous[queue]
     popped = queues.popped[queue]
-    if len(popped) + len(remaining) != len(set(popped) | set(remaining)):
+    if duplicates(queue, remaining, queues):
         return (
-            f"{queue}: a value was popped or queued twice, so a push ran twice or "
-            f"the server lost a pop: "
-            + describe_duplicates(queue, remaining, queues, monitor, since)
+            f"{queue}: a value was popped or queued more times than its push may "
+            f"have run, so the server lost a pop or a push ran twice without a "
+            f"dropped connection that explains it: "
+            + describe_duplicates(queue, remaining, queues, monitor)
         )
     seen = set(popped) | set(remaining)
     unknown = seen - maybe_pushed
@@ -340,7 +437,8 @@ def validate_queue(
     if len(missing) > queues.pop_ambiguous[queue]:
         return (
             f"{queue}: {len(missing)} acknowledged values are gone, but only "
-            f"{queues.pop_ambiguous[queue]} BLPOPs raised: values were lost"
+            f"{queues.pop_ambiguous[queue]} BLPOP attempts raised or were sent "
+            f"again after a dropped connection: values were lost"
         )
     return None
 
@@ -354,6 +452,9 @@ class BlockingWorkload(Workload):
     timeout, so most of their time is spent blocked on a connection. At the end,
     every acknowledged value must have been popped exactly once or still be in its
     queue, apart from the values a BLPOP that raised may have taken.
+    A push or pop the client sent again after a dropped connection may have been
+    applied more than once; see counting_drops. Those extra copies and lost values
+    are allowed for.
     """
 
     name = "blocking"
@@ -377,14 +478,20 @@ class BlockingWorkload(Workload):
             queue = self.queue(key)
             value = f"{worker}-{iteration}"
             started = _now()
-            try:
-                app.run("RPUSH", lambda c: c.rpush(queue, value))
-                with queues.lock:
-                    queues.pushed[queue].add(value)
-            except Exception:
-                with queues.lock:
-                    queues.push_ambiguous[queue].add(value)
+            with counting_drops() as drops:
+                try:
+                    app.run("RPUSH", lambda c: c.rpush(queue, value))
+                    acked = True
+                except Exception:
+                    acked = False
+            copies = max_applied(acked, drops[0])
             with queues.lock:
+                if acked:
+                    queues.pushed[queue].add(value)
+                else:
+                    queues.push_ambiguous[queue].add(value)
+                if copies > 1:
+                    queues.push_copies[queue][value] = copies
                 queues.push_spans[queue][value] = (started, _now())
         time.sleep(BLOCKING_PRODUCER_PAUSE_SECONDS)
 
@@ -393,14 +500,19 @@ class BlockingWorkload(Workload):
         for key in keys:
             queue = self.queue(key)
             started = _now()
-            try:
-                reply = app.run(
-                    "BLPOP", lambda c: c.blpop([queue], timeout=BLOCKING_TIMEOUT)
-                )
-            except Exception:
+            with counting_drops() as drops, blocking_command():
+                try:
+                    reply = app.run(
+                        "BLPOP", lambda c: c.blpop([queue], timeout=BLOCKING_TIMEOUT)
+                    )
+                except Exception:
+                    with queues.lock:
+                        queues.pop_ambiguous[queue] += max(1, drops[0])
+                    continue
+            if drops[0]:
+                # An attempt before the one that answered may have taken a value
                 with queues.lock:
-                    queues.pop_ambiguous[queue] += 1
-                continue
+                    queues.pop_ambiguous[queue] += drops[0]
             if reply is not None:
                 value = reply[1].decode() if isinstance(reply[1], bytes) else reply[1]
                 with queues.lock:
@@ -415,9 +527,7 @@ class BlockingWorkload(Workload):
                 v.decode() if isinstance(v, bytes) else v
                 for v in app.client.lrange(queue, 0, -1)
             ]
-            problem = validate_queue(
-                queue, remaining, queues, app.monitor, app.stats.started_at
-            )
+            problem = validate_queue(queue, remaining, queues, app.monitor)
             if problem:
                 problems.append(problem)
         assert not problems, "; ".join(problems[:5])
@@ -438,7 +548,7 @@ class ScenarioApp:
 
     def __init__(
         self,
-        client: RedisCluster,
+        client: Redis | RedisCluster,
         workload: Workload,
         keys: list[list[str]],
         monitor: ClientMonitor,
@@ -469,26 +579,50 @@ class ScenarioApp:
             thread.join()
         self._threads = []
 
-    def run(self, command: str, call: Callable[[RedisCluster], Any]):
-        try:
-            result = call(self.client)
-            self.stats.ok()
-            return result
-        except Exception as e:
-            self.stats.failed(command, e)
-            raise
+    def run(
+        self,
+        command: str,
+        call: Callable[[Redis | RedisCluster], Any],
+        commands: int = 1,
+    ):
+        """Run call as the app's command named command.
 
-    def counted(self, command: str, counter: str, call: Callable[[RedisCluster], Any]):
-        """Run an increment of counter and record whether it was acknowledged."""
+        commands is how many commands call sends: more than one for a pipeline,
+        which a cluster client may send one at a time.
+        """
+        with tracking_attempts() as attempts:
+            try:
+                result = call(self.client)
+                if attempts.timed_out:
+                    self.stats.recovered_after_timeouts(command, attempts.timed_out)
+                self.stats.ok()
+                return result
+            except Exception as e:
+                self.stats.failed(
+                    command, e, attempts.timed_out, attempts.auth_rejections, commands
+                )
+                raise
+
+    def counted(
+        self, command: str, counter: str, call: Callable[[Redis | RedisCluster], Any]
+    ):
+        """Run an increment of counter and record whether it was acknowledged.
+
+        Also record how many times it may have been applied: the client sends it
+        again after a dropped connection; see counting_drops.
+        """
         stats = self.stats
-        try:
-            self.run(command, call)
-            with stats.lock:
-                stats.acked[counter] += 1
-        except Exception:
-            with stats.lock:
-                stats.ambiguous[counter] += 1
-            raise
+        with counting_drops() as drops:
+            try:
+                self.run(command, call)
+            except Exception:
+                with stats.lock:
+                    stats.ambiguous[counter] += max(1, drops[0])
+                raise
+        with stats.lock:
+            stats.acked[counter] += 1
+            if drops[0]:
+                stats.retried[counter] += drops[0]
 
     def _worker(self, index: int):
         iteration = 0
@@ -510,7 +644,9 @@ def validate_counters(stats: WorkloadStats, get: Callable[[str], Any]):
 def validate_counter(key: str, value: int, stats: WorkloadStats):
     acked = stats.acked[key]
     ambiguous = stats.ambiguous[key]
-    assert acked <= value <= acked + ambiguous, (
+    retried = stats.retried[key]
+    assert acked <= value <= acked + ambiguous + retried, (
         f"{key} is {value}, expected {acked} acknowledged increments plus "
-        f"at most {ambiguous} that raised: a write was lost or ran twice"
+        f"at most {ambiguous} that raised and {retried} sent again after a "
+        f"dropped connection: a write was lost or ran twice"
     )

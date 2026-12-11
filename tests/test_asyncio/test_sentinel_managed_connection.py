@@ -392,3 +392,28 @@ async def test_client_unblock_error_is_not_a_demotion(connect_args):
     finally:
         await admin.aclose()
         await conn.disconnect()
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("block_time", [None, 2.5])
+async def test_read_response_block_time_passed_through(block_time):
+    """The block time of a blocking command (#2807) reaches the parent, and only
+    when there is one."""
+    connection_pool = mock.AsyncMock()
+    conn = SentinelManagedConnection(connection_pool=connection_pool)
+    extra = {} if block_time is None else {"_block_time": block_time}
+
+    with mock.patch.object(
+        SentinelManagedConnection.__bases__[0],
+        "read_response",
+        new_callable=mock.AsyncMock,
+        return_value=b"OK",
+    ) as mock_read_response:
+        assert await conn.read_response(_block_time=block_time) == b"OK"
+        mock_read_response.assert_awaited_once_with(
+            disable_decoding=False,
+            timeout=None,
+            disconnect_on_error=True,
+            push_request=False,
+            **extra,
+        )

@@ -95,13 +95,22 @@ class SentinelManagedConnection(Connection):
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error: Optional[bool] = True,
         push_request: Optional[bool] = False,
+        _block_time: Optional[float] = None,
     ):
         try:
+            if _block_time is None:
+                return super().read_response(
+                    disable_decoding=disable_decoding,
+                    timeout=timeout,
+                    disconnect_on_error=disconnect_on_error,
+                    push_request=push_request,
+                )
             return super().read_response(
                 disable_decoding=disable_decoding,
                 timeout=timeout,
                 disconnect_on_error=disconnect_on_error,
                 push_request=push_request,
+                _block_time=_block_time,
             )
         except ReadOnlyError:
             if self.connection_pool.is_master:

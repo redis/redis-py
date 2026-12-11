@@ -15,7 +15,10 @@ from redis.cluster import RedisCluster
 from redis.commands.metadata import (
     _DEFAULT_KEYED_METADATA,
     _DEFAULT_KEYLESS_METADATA,
+    _BLOCK_TIME_ARGUMENTS,
+    _BLOCK_TIME_SPECS,
     _MEMO_MAX_ENTRIES,
+    _block_time_seconds,
     _is_replica_safe,
     _is_trackable_read,
     _METADATA_BY_REQUEST_POLICY,
@@ -2283,3 +2286,71 @@ class TestStaticMetadataAgainstServer:
 
         # Unknown to the table and to the server.
         assert resolver.resolve("nosuchmodule.nosuchcommand") is None
+
+
+class TestBlockTime:
+    @pytest.mark.parametrize(
+        "args, expected",
+        [
+            (("BLPOP", "a", "b", 5), 5),
+            (("blpop", "a", 0), 0),
+            (("BRPOP", b"a", b"1.5"), 1.5),
+            (("brpop", b"a", 1), 1),
+            (("BRPOPLPUSH", "a", "b", 2), 2),
+            (("BLMOVE", "a", "b", "LEFT", "RIGHT", 2), 2),
+            (("BLMOVEM", "a", "b", "LEFT", "RIGHT", 3, "COUNT", 2, "OBO"), 3),
+            (("BZPOPMIN", "z", 0.5), 0.5),
+            (("BZPOPMAX", "z", 4), 4),
+            (("BLMPOP", 2, 2, "a", "b", "LEFT", "COUNT", 7), 2),
+            (("BZMPOP", 0.5, 1, "z", "MIN"), 0.5),
+            (("XREAD", "COUNT", 1, b"BLOCK", "2000", "STREAMS", "s", "$"), 2),
+            (("xread", b"block", b"500", b"STREAMS", b"s", b"$"), 0.5),
+            (("XREAD", "block", 0, "STREAMS", "s", "$"), 0),
+            (("XREADGROUP", "GROUP", "g", "c", "BLOCK", 1500, "STREAMS", "s"), 1.5),
+            (("WAIT", 1, 1500), 1.5),
+            (("WAITAOF", 0, 1, 250), 0.25),
+        ],
+    )
+    def test_block_time_seconds(self, args, expected):
+        assert _block_time_seconds(args) == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ("GET", "k"),
+            ("LPOP", "a"),
+            ("BLPOP",),
+            ("BLMOVEM", "a", "b"),
+            ("BLPOP", "a", "soon"),
+            ("BLPOP", "a", -1),
+            ("BLPOP", "a", "inf"),
+            ("BLPOP", "a", None),
+            # float() raises OverflowError for this one.
+            ("BLPOP", "a", 10**400),
+            # Only the upper and lower case spellings are looked up.
+            ("BLpop", "a", 1),
+            # XREAD carries a block time only with BLOCK, and only before STREAMS.
+            ("XREAD", "COUNT", 1, "STREAMS", "s", "$"),
+            ("XREAD", "STREAMS", "BLOCK", "0"),
+            ("XREAD", "BLOCK"),
+            # Group and consumer names are not options, even when they read BLOCK.
+            ("XREADGROUP", "GROUP", "BLOCK", "5", "STREAMS", "s", ">"),
+        ],
+    )
+    def test_no_block_time(self, args):
+        assert _block_time_seconds(args) is None
+
+    def test_group_name_block_does_not_hide_the_option(self):
+        args = ("XREADGROUP", "GROUP", "BLOCK", "5", "BLOCK", 100, "STREAMS", "s")
+        assert _block_time_seconds(args) == pytest.approx(0.1)
+
+    @pytest.mark.parametrize("name", sorted(_BLOCK_TIME_SPECS))
+    def test_every_spelling_is_a_key(self, name):
+        spec = _BLOCK_TIME_SPECS[name]
+        for spelling in (name, name.lower()):
+            assert _BLOCK_TIME_ARGUMENTS[spelling] == spec
+
+    def test_only_str_keys(self):
+        # An ASCII str and its bytes hash alike, so mixing them would make every
+        # lookup of a bytes name a BytesWarning under ``python -b``.
+        assert all(isinstance(key, str) for key in _BLOCK_TIME_ARGUMENTS)

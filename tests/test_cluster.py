@@ -39,6 +39,7 @@ from redis.cluster import (
     NodesManager,
     RedisCluster,
     _can_be_resent_after_failover,
+    _should_request_refresh,
     _shows_failover,
     _resolve_localhost,
     get_node_name,
@@ -7157,6 +7158,86 @@ class TestTopologyRefreshPacing:
             assert nm._refresh_requested is True
 
     @pytest.mark.fixed_client
+    def test_pipeline_moved_patches_the_slot_and_counts_on_the_client(self):
+        """
+        A MOVED in a pipeline patches the slot before the command is resent, so
+        the resend goes to the new owner.
+        Each moved slot counts once on the client's counter, which creating a
+        pipeline does not reset. Reaching the threshold asks for a refresh and
+        resets the counter.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, reinitialize_steps=5
+        )
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        owner = rc.get_node_from_key("foo")
+        other = next(
+            key
+            for key in (f"key{i}" for i in range(1000))
+            if rc.keyslot(key) != rc.keyslot("foo")
+            and rc.get_node_from_key(key).name == owner.name
+        )
+        slots = [rc.keyslot("foo"), rc.keyslot(other)]
+        new_owner = next(n for n in rc.get_primaries() if n.name != owner.name)
+        moved = [
+            MovedError(f"{slot} {new_owner.host}:{new_owner.port}") for slot in slots
+        ]
+        rc.reinitialize_counter = 3
+        pipe = rc.pipeline()
+        assert pipe.reinitialize_counter == 3
+        with (
+            patch("redis.cluster.get_connection"),
+            patch.object(Redis, "parse_response", side_effect=moved),
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+            patch.object(
+                pipe, "parent_execute_command", return_value=b"value"
+            ) as resend,
+        ):
+            assert pipe.get("foo").get(other).execute() == [b"value", b"value"]
+
+        assert resend.call_count == 2
+        for slot in slots:
+            assert nm.slots_cache[slot][0].name == new_owner.name
+        init.assert_called_once()
+        assert rc.reinitialize_counter == 0
+
+    @pytest.mark.fixed_client
+    def test_pipeline_built_directly_counts_on_the_shared_counter(self):
+        """
+        A pipeline built without RedisCluster.pipeline, as the JSON and
+        TimeSeries pipelines are, counts on the counter of the NodesManager it
+        shares with the client.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        rc.reinitialize_counter = 3
+        pipe = ClusterPipeline(
+            nodes_manager=rc.nodes_manager, commands_parser=rc.commands_parser
+        )
+        assert pipe.reinitialize_counter == 3
+        pipe.reinitialize_counter += 1
+        assert rc.reinitialize_counter == 4
+
+    @pytest.mark.parametrize(
+        "steps, counter, expected",
+        [
+            (5, 4, False),
+            (5, 5, True),
+            # Another thread added to the counter before this one checked it
+            (5, 6, True),
+            (-5, 6, True),
+            (1, 1, True),
+            (0, 7, False),
+        ],
+    )
+    def test_should_request_refresh(self, steps, counter, expected):
+        """
+        The threshold is reached at reinitialize_steps errors and stays reached
+        past it, so a crossing another thread raced past is not skipped.
+        """
+        assert _should_request_refresh(steps, counter) is expected
+
+    @pytest.mark.fixed_client
     def test_pipeline_connection_error_tries_the_failed_node_last(self):
         """
         A node the pipeline cannot connect to moves to the end of the cached
@@ -8061,6 +8142,12 @@ class TestNodesManager:
             assert "127.0.0.1:7003" not in nm.nodes_cache
             assert nm.nodes_cache["127.0.0.1:7000"].redis_connection is kept_client
             assert nm.nodes_cache["127.0.0.1:7004"].redis_connection is not None
+            # Only the removed node's pool is retired, so it closes the
+            # connections a command checks out from it after the refresh
+            assert removed_pool._retired is True
+            assert kept_client.connection_pool._retired is False
+            joined_client = nm.nodes_cache["127.0.0.1:7004"].redis_connection
+            assert joined_client.connection_pool._retired is False
         finally:
             patcher.stop()
 
@@ -8098,6 +8185,9 @@ class TestNodesManager:
 
             expected = {id(seed_pool)} if disconnect_startup_nodes_pools else set()
             assert self._freed_pools(update_mock, disconnect_mock) == expected
+            # The seed is queried again by every refresh, so freeing its pool
+            # must not retire it
+            assert seed_pool._retired is False
         finally:
             patcher.stop()
 
@@ -9494,6 +9584,55 @@ class TestClusterPubSubWithMocks:
         pubsub.disconnect()
 
         active_pubsub.connection.disconnect.assert_called_once()
+
+    def test_reset_takes_the_pubsub_lock_before_the_shard_state_lock(self):
+        """
+        reset() must take _lock first. The re-auth listener takes the two in
+        that order: it holds _lock, and a reconnect while sending AUTH replays
+        the shard channels through on_connect -> ssubscribe, which waits for
+        _shard_state_lock. Taking them the other way round in reset() deadlocks
+        a close() against a token rotation.
+        """
+        cluster = Mock()
+        pubsub = self._make_pubsub(cluster)
+        real_lock = pubsub._lock
+        blocked = threading.Event()
+
+        class _ReportingLock:
+            """Delegates to the real RLock, reporting a blocking acquire."""
+
+            def acquire(self, *args, **kwargs):
+                if real_lock.acquire(False):
+                    return True
+                blocked.set()
+                return real_lock.acquire(*args, **kwargs)
+
+            def release(self):
+                real_lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return True
+
+            def __exit__(self, *exc_info):
+                self.release()
+
+        pubsub._lock = _ReportingLock()
+
+        # Stand in for the re-auth, which holds _lock first
+        with pubsub._lock:
+            resetter = threading.Thread(target=pubsub.reset)
+            resetter.start()
+            # reset() cannot get past _lock while it is held here
+            assert blocked.wait(timeout=5.0)
+            # The re-auth's second lock: free, unless reset() took it first
+            acquired = pubsub._shard_state_lock.acquire(timeout=5.0)
+            if acquired:
+                pubsub._shard_state_lock.release()
+
+        resetter.join(timeout=5.0)
+        assert acquired, "reset() waits for _lock while holding _shard_state_lock"
+        assert not resetter.is_alive()
 
 
 @pytest.mark.onlycluster

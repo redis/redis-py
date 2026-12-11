@@ -2,7 +2,7 @@ import asyncio
 import logging
 import os
 from time import monotonic
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator
 from urllib.parse import urlparse
 
 import pytest
@@ -19,13 +19,15 @@ from redis.asyncio.retry import Retry
 from redis.backoff import ExponentialBackoff, ExponentialWithJitterBackoff, NoBackoff
 from redis.asyncio.multidb.healthcheck import DEFAULT_HEALTH_CHECK_TIMEOUT
 from redis.event import AsyncEventListenerInterface, EventDispatcher
-from redis.exceptions import ResponseError
+from redis.exceptions import RedisClusterUnreachableError, ResponseError
 from redis.maint_notifications import EndpointType, MaintNotificationsConfig
 from redis.multidb.failure_detector import DEFAULT_MIN_NUM_FAILURES
 from tests.test_scenario.conftest import (
     CLIENT_TIMEOUT,
+    FIRST_DISCOVERY_ATTEMPTS,
     MULTI_DB_READY_INTERVAL,
     MULTI_DB_READY_TIMEOUT,
+    MULTI_DB_STABLE_SECONDS,
     RELAXED_TIMEOUT,
     _prepare_ssl_certificates,
     extract_cluster_fqdn,
@@ -40,12 +42,14 @@ from tests.test_asyncio.test_scenario.async_fault_injector_client import (
 
 
 async def wait_for_databases_reachable(client_class, urls, client_kwargs):
-    """Block until every Active-Active database answers PING.
+    """Block until every Active-Active database has answered PING for
+    MULTI_DB_STABLE_SECONDS.
 
     Async mirror of ``tests.test_scenario.conftest.wait_for_databases_reachable``; see
     that docstring for why the wait exists and why a plain ``PING`` is the gate.
     """
     deadline = monotonic() + MULTI_DB_READY_TIMEOUT
+    reachable_since = None
 
     while True:
         unreachable = {}
@@ -56,16 +60,23 @@ async def wait_for_databases_reachable(client_class, urls, client_kwargs):
             if error is not None:
                 unreachable[url] = error
 
-        if not unreachable:
+        now = monotonic()
+
+        if unreachable:
+            reachable_since = None
+            logging.info("Waiting for Active-Active databases: %s", unreachable)
+        elif reachable_since is None:
+            reachable_since = now
+        elif now - reachable_since >= MULTI_DB_STABLE_SECONDS:
             return
 
-        if monotonic() >= deadline:
+        if now >= deadline:
             pytest.fail(
-                f"Active-Active databases still unreachable after "
-                f"{MULTI_DB_READY_TIMEOUT}s: {unreachable}"
+                f"Active-Active databases not reachable for "
+                f"{MULTI_DB_STABLE_SECONDS}s in a row after {MULTI_DB_READY_TIMEOUT}s: "
+                f"{unreachable or 'they answered, but not for long enough'}"
             )
 
-        logging.info("Waiting for Active-Active databases: %s", unreachable)
         await asyncio.sleep(MULTI_DB_READY_INTERVAL)
 
 
@@ -165,15 +176,24 @@ def _get_async_client_maint_notifications(
     endpoints_config,
     protocol: int = 3,
     enable_maintenance_notifications: bool = True,
-    endpoint_type: Optional[EndpointType] = None,
+    endpoint_type: EndpointType | None = None,
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
-    socket_timeout: Optional[float] = None,
-    host_config: Optional[str] = None,
+    socket_timeout: float | None = None,
+    socket_connect_timeout: float | None = None,
+    host_config: str | None = None,
 ) -> Redis:
-    """Create async Redis client with maintenance notifications enabled."""
+    """Create an async Redis client for the database.
+
+    enable_maintenance_notifications turns maintenance notifications on or off.
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
+    host_config replaces the host of the endpoint URL, for example with the
+    database's DNS name.
+    """
     username = endpoints_config.get("username")
     password = endpoints_config.get("password")
 
@@ -202,7 +222,7 @@ def _get_async_client_maint_notifications(
         retry = Retry(NoBackoff(), 0)
     else:
         retry = Retry(
-            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=10
+            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=retries
         )
 
     tls_enabled = parsed.scheme == "rediss"
@@ -215,6 +235,7 @@ def _get_async_client_maint_notifications(
         host=host,
         port=port,
         socket_timeout=CLIENT_TIMEOUT if socket_timeout is None else socket_timeout,
+        socket_connect_timeout=socket_connect_timeout,
         username=username,
         password=password,
         protocol=protocol,
@@ -228,14 +249,24 @@ def get_async_standalone_client_maint_notifications(
     endpoints_config,
     protocol: int = 3,
     enable_maintenance_notifications: bool = True,
-    endpoint_type: Optional[EndpointType] = None,
+    endpoint_type: EndpointType | None = None,
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
-    socket_timeout: Optional[float] = None,
+    socket_timeout: float | None = None,
+    socket_connect_timeout: float | None = None,
+    host_config: str | None = None,
 ) -> Redis:
-    """Create async Redis standalone client with maintenance notifications enabled."""
+    """Create an async Redis standalone client for the database.
+
+    enable_maintenance_notifications turns maintenance notifications on or off.
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
+    host_config replaces the host of the endpoint URL, for example with the
+    database's DNS name.
+    """
     return _get_async_client_maint_notifications(
         endpoints_config=endpoints_config,
         protocol=protocol,
@@ -244,8 +275,11 @@ def get_async_standalone_client_maint_notifications(
         enable_relaxed_timeout=enable_relaxed_timeout,
         enable_proactive_reconnect=enable_proactive_reconnect,
         disable_retries=disable_retries,
+        retries=retries,
         auth_ssl_client_certs=auth_ssl_client_certs,
         socket_timeout=socket_timeout,
+        socket_connect_timeout=socket_connect_timeout,
+        host_config=host_config,
     )
 
 
@@ -257,12 +291,17 @@ def get_async_cluster_client_maint_notifications(
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
     socket_timeout: float | None = None,
     socket_connect_timeout: float | None = None,
     dynamic_startup_nodes: bool = True,
 ) -> RedisCluster:
-    """Create async RedisCluster client with maintenance notifications enabled."""
+    """Create async RedisCluster client with maintenance notifications enabled.
+
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
+    """
     username = endpoints_config.get("username")
     password = endpoints_config.get("password")
 
@@ -290,7 +329,7 @@ def get_async_cluster_client_maint_notifications(
         retry = Retry(NoBackoff(), 0)
     else:
         retry = Retry(
-            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=10
+            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=retries
         )
 
     tls_enabled = parsed.scheme == "rediss"
@@ -314,6 +353,25 @@ def get_async_cluster_client_maint_notifications(
         dynamic_startup_nodes=dynamic_startup_nodes,
         **tls_kwargs,
     )
+
+
+async def initialize_cluster_client(client: RedisCluster) -> RedisCluster:
+    """Run the first topology discovery of client.
+
+    A discovery that reached no node runs again (see FIRST_DISCOVERY_ATTEMPTS).
+    A client whose first discovery failed has closed its connections and has
+    no topology yet, so it runs its first discovery again.
+    """
+    for attempt in range(1, FIRST_DISCOVERY_ATTEMPTS + 1):
+        try:
+            return await client.initialize()
+        except RedisClusterUnreachableError as e:
+            if attempt == FIRST_DISCOVERY_ATTEMPTS:
+                raise
+            logging.warning(
+                f"The first topology discovery reached no node, running it again: {e}"
+            )
+    return client
 
 
 @pytest_asyncio.fixture()
@@ -388,7 +446,12 @@ async def r_multi_db(
     await wait_for_databases_reachable(
         client_class,
         endpoint_config["endpoints"][:2],
-        {"username": username, "password": password},
+        {
+            "username": username,
+            "password": password,
+            "socket_timeout": health_check_timeout,
+            "socket_connect_timeout": health_check_timeout,
+        },
     )
 
     if maint_notifications_config is not None and (
