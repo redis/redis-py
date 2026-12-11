@@ -11330,13 +11330,23 @@ class TestClusterOnConnectAuthError:
     before.
     """
 
-    @staticmethod
-    def _connection(**cluster_kwargs):
+    @pytest.fixture(autouse=True)
+    def _disconnect_after_the_test(self):
+        # A kept socket outlives the test otherwise. A connection freed later by
+        # the garbage collector disconnects then, inside another test that may
+        # count the closes it records.
+        self._connections = []
+        yield
+        for conn in self._connections:
+            conn.disconnect()
+
+    def _connection(self, **cluster_kwargs):
         rc = get_mocked_redis_client(
             host=default_host, port=default_port, **cluster_kwargs
         )
         connect_func = rc.nodes_manager.connection_kwargs["redis_connect_func"]
         conn = Connection(retry=Retry(NoBackoff(), 0), redis_connect_func=connect_func)
+        self._connections.append(conn)
         sock = Mock()
         conn._connect = Mock(return_value=sock)
         conn.on_connect_check_health = Mock(
