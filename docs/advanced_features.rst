@@ -164,6 +164,8 @@ This matters most inside a pipeline or a transaction.
 After an authentication error, the client usually keeps the connection open.
 It reads the replies that are still pending.
 Then it runs the handshake again before it uses the connection for the next command.
+The same applies to a failure of an external authentication provider,
+such as LDAP or Entra ID, which raises ``ExternalAuthProviderError``.
 
 The client closes the connection instead in these cases:
 

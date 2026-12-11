@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Type, Union
 
 from redis.auth.token import TokenInterface
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
-from redis.exceptions import AuthenticationError
+from redis.exceptions import _AUTH_ERRORS
 from redis.observability.recorder import (
     init_connection_count,
     register_pools_connection_count,
@@ -715,7 +715,7 @@ class RegisterReAuthForPubSub(EventListenerInterface):
                 )
                 try:
                     self._connection.read_response()
-                except AuthenticationError:
+                except _AUTH_ERRORS:
                     # Closed, not kept as other connections are after an auth
                     # error: running the handshake again on this subscribed
                     # socket would swallow pubsub messages and subscribe the
@@ -739,7 +739,7 @@ class RegisterReAuthForPubSub(EventListenerInterface):
                 )
                 try:
                     await self._connection.read_response()
-                except AuthenticationError:
+                except _AUTH_ERRORS:
                     # Closed, not kept as other connections are after an auth
                     # error: running the handshake again on this subscribed
                     # socket would swallow pubsub messages and subscribe the

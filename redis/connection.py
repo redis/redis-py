@@ -65,6 +65,7 @@ from .event import (
     _log_re_auth_failure,
 )
 from .exceptions import (
+    _AUTH_ERRORS,
     AuthenticationError,
     AuthenticationWrongNumberOfArgsError,
     ChildDeadlockedError,
@@ -158,7 +159,7 @@ logger = logging.getLogger(__name__)
 
 def _is_not_auth_error(error: Exception) -> bool:
     """``is_retryable`` checker that raises an auth error at once."""
-    return not isinstance(error, AuthenticationError)
+    return not isinstance(error, _AUTH_ERRORS)
 
 
 _BUILTIN_CONNECT_FUNC_ATTR = "_redis_py_builtin_connect_func"
@@ -1323,7 +1324,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
     def _on_connect_failure(self, error):
         # An auth error keeps the socket: the retry runs the handshake again
         # on it.
-        if not isinstance(error, AuthenticationError):
+        if not isinstance(error, _AUTH_ERRORS):
             self.disconnect(error)
 
     def connect_check_health(
@@ -1410,7 +1411,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             else:
                 # Use the passed function redis_connect_func
                 connect_func(self)
-        except AuthenticationError:
+        except _AUTH_ERRORS:
             # Keep the socket only after redis-py's own handshake, and only if
             # no read has dropped it already
             if self._sock is not None and (
@@ -1882,7 +1883,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             raise ConnectionError(
                 f"Error while reading from {host_error} : {e.args}"
             ) from e
-        except AuthenticationError:
+        except _AUTH_ERRORS:
             # The whole error reply was read, so the socket is in sync. Keep
             # it, whatever disconnect_on_error says, and run the handshake
             # again before its next use.
@@ -2795,7 +2796,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
             reply = self._conn.read_response(
                 timeout=timeout, disconnect_on_error=disconnect_on_error
             )
-        except (ResponseError, AuthenticationError):
+        except (ResponseError, *_AUTH_ERRORS):
             # The paired read executed on the server regardless. Leaving its reply on the
             # socket would return this connection to the pool one reply out of sync, and the
             # next borrower would read our answer. The placeholder is dropped by the caller's
@@ -4779,10 +4780,10 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                             lambda: conn.read_response(),
                             lambda error: self._mock(error),
                             is_retryable=lambda error: not isinstance(
-                                error, AuthenticationError
+                                error, _AUTH_ERRORS
                             ),
                         )
-                    except AuthenticationError as e:
+                    except _AUTH_ERRORS as e:
                         if auth_error is None:
                             auth_error = e
                     except Exception as e:

@@ -62,7 +62,7 @@ from redis.event import (
     EventDispatcher,
 )
 from redis.exceptions import (
-    AuthenticationError,
+    _AUTH_ERRORS,
     ConnectionError,
     ExecAbortError,
     PubSubError,
@@ -970,7 +970,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 retry_attempts=failure_count,
             )
 
-        if not isinstance(error, AuthenticationError):
+        if not isinstance(error, _AUTH_ERRORS):
             conn.disconnect()
 
     # COMMAND EXECUTION AND PROTOCOL PARSING
@@ -2158,7 +2158,7 @@ class Pipeline(Redis):
                 error=error,
                 retry_attempts=failure_count,
             )
-        if self.watching or not isinstance(error, AuthenticationError):
+        if self.watching or not isinstance(error, _AUTH_ERRORS):
             conn.disconnect()
 
         # if we were already watching a variable, the watch is no longer
@@ -2270,7 +2270,7 @@ class Pipeline(Redis):
             self.parse_response(connection, "_")
         except ResponseError as e:
             errors.append((0, e))
-        except AuthenticationError as e:
+        except _AUTH_ERRORS as e:
             auth_error = e
 
         # and all the other commands
@@ -2283,7 +2283,7 @@ class Pipeline(Redis):
                 except ResponseError as e:
                     self.annotate_exception(e, i + 1, command[0])
                     errors.append((i, e))
-                except AuthenticationError as e:
+                except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
 
@@ -2296,7 +2296,7 @@ class Pipeline(Redis):
             if errors:
                 raise errors[0][1]
             raise
-        except AuthenticationError as e:
+        except _AUTH_ERRORS as e:
             raise auth_error or e
         if auth_error is not None:
             raise auth_error
@@ -2373,7 +2373,7 @@ class Pipeline(Redis):
                     )
                 except ResponseError as e:
                     responses.append(e)
-                except AuthenticationError as e:
+                except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
         except BaseException:
@@ -2466,7 +2466,7 @@ class Pipeline(Redis):
                 error=error,
                 retry_attempts=failure_count,
             )
-        if self.watching or not isinstance(error, AuthenticationError):
+        if self.watching or not isinstance(error, _AUTH_ERRORS):
             conn.disconnect()
         # if we were watching a variable, the watch is no longer valid
         # since this connection has died. raise a WatchError, which

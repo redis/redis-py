@@ -49,6 +49,8 @@ class MockSocket:
             # Handle specific keys used in tests
             elif b"ldap_error" in data:
                 self.pending_responses.append(b"-ERR problem with LDAP service\r\n")
+            elif b"entraid_error" in data:
+                self.pending_responses.append(b"-ERR problem with ENTRAID service\r\n")
             else:
                 self.pending_responses.append(b"$-1\r\n")  # NULL response
         else:
@@ -194,8 +196,9 @@ class TestErrorParsing:
         self.socket_patcher.stop()
         self.select_patcher.stop()
 
+    @pytest.mark.parametrize("key", ["ldap_error", "entraid_error"])
     @pytest.mark.parametrize("protocol_version", [2, 3])
-    def test_external_auth_provider_error(self, protocol_version):
+    def test_external_auth_provider_error(self, protocol_version, key):
         # ExternalAuthProviderError subclasses ConnectionError, so skip the retries
         client = Redis(
             protocol=protocol_version,
@@ -204,7 +207,11 @@ class TestErrorParsing:
         client.set("hello", "world")
 
         with pytest.raises(ExternalAuthProviderError):
-            client.get("ldap_error")
+            client.get(key)
+        # Treated as an auth error: the connection keeps its socket
+        [conn] = client.connection_pool._available_connections
+        assert conn._sock is not None
+        assert conn._needs_auth
 
 
 _PYTHON_PARSERS = [_RESP2Parser, _RESP3Parser]
@@ -246,6 +253,16 @@ class TestConnectionErrorRepliesLeaveTheSocketInSync:
         server.sendall(b"-WRONGPASS invalid username-password pair\r\n+PONG\r\n")
 
         with pytest.raises(AuthenticationError):
+            parser.read_response()
+        assert parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_server", _PYTHON_PARSERS, indirect=True)
+    def test_external_auth_provider_error_in_an_array(self, parser_and_server):
+        # It is treated as an auth error, so it is read past too
+        parser, server = parser_and_server
+        server.sendall(b"*2\r\n+OK\r\n-ERR problem with ENTRAID service\r\n+PONG\r\n")
+
+        with pytest.raises(ExternalAuthProviderError):
             parser.read_response()
         assert parser.read_response() == b"PONG"
 

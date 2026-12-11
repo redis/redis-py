@@ -89,6 +89,7 @@ from redis.connection import (
 from redis.credentials import CredentialProvider, UsernamePasswordCredentialProvider
 from redis.event import MaintenanceCompletedEvent
 from redis.exceptions import (
+    _AUTH_ERRORS,
     AuthenticationError,
     AuthenticationWrongNumberOfArgsError,
     ConnectionError,
@@ -1093,7 +1094,7 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
     async def _on_connect_failure(self, error, failure_count):
         # An auth error keeps the socket: the retry runs the handshake again
         # on it.
-        if not isinstance(error, AuthenticationError):
+        if not isinstance(error, _AUTH_ERRORS):
             await self.disconnect(error=error, failure_count=failure_count)
 
     async def connect_check_health(
@@ -1190,7 +1191,7 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
                     if asyncio.iscoroutinefunction(connect_func)
                     else connect_func(self)
                 )
-        except AuthenticationError:
+        except _AUTH_ERRORS:
             # Keep the socket only after redis-py's own handshake, and only if
             # no read has dropped it already
             if self.is_connected and (
@@ -1771,7 +1772,7 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
             raise ConnectionError(
                 f"Error while reading from {host_error} : {e.args}"
             ) from e
-        except AuthenticationError:
+        except _AUTH_ERRORS:
             # The whole error reply was read, so the socket is in sync. Keep
             # it, whatever disconnect_on_error says, and run the handshake
             # again before its next use.
@@ -3679,10 +3680,10 @@ class ConnectionPool(
                             lambda: conn.read_response(),
                             lambda error: self._mock(error),
                             is_retryable=lambda error: not isinstance(
-                                error, AuthenticationError
+                                error, _AUTH_ERRORS
                             ),
                         )
-                    except AuthenticationError as e:
+                    except _AUTH_ERRORS as e:
                         if auth_error is None:
                             auth_error = e
                     except Exception as e:

@@ -73,8 +73,8 @@ from redis.event import (
     EventListenerInterface,
 )
 from redis.exceptions import (
+    _AUTH_ERRORS,
     AskError,
-    AuthenticationError,
     AuthorizationError,
     ClusterDownError,
     ClusterError,
@@ -1137,7 +1137,7 @@ class AbstractRedisCluster:
     # repair them, so the cluster clients and their pipelines re-raise them
     # without either, and without a retry.
     NOT_NODE_FAILURE_ERRORS = (
-        AuthenticationError,
+        *_AUTH_ERRORS,
         MaxConnectionsError,
         MaxClientsReachedError,
     )
@@ -2923,7 +2923,7 @@ class RedisCluster(
                     connection=connection,
                 )
                 return response
-            except AuthenticationError as e:
+            except _AUTH_ERRORS as e:
                 e.connection = connection if connection is not None else target_node
                 self._record_command_metric(
                     command_name=command,
@@ -4534,15 +4534,15 @@ class NodesManager:
                 # The unreachable subtype is reserved for connectivity failures:
                 # MultiDB registers it as retryable, so a deterministic
                 # server/configuration error (e.g. cluster mode disabled or
-                # invalid credentials - AuthenticationError and
-                # AuthorizationError subclass ConnectionError but cannot be
-                # repaired by a failover) must keep surfacing as a plain
-                # RedisClusterException.
+                # invalid credentials - AuthenticationError,
+                # ExternalAuthProviderError and AuthorizationError subclass
+                # ConnectionError but are treated as credential errors) must
+                # keep surfacing as a plain RedisClusterException.
                 try:
                     if isinstance(
                         exception, (ConnectionError, TimeoutError, OSError)
                     ) and not isinstance(
-                        exception, (AuthenticationError, AuthorizationError)
+                        exception, (*_AUTH_ERRORS, AuthorizationError)
                     ):
                         raise RedisClusterUnreachableError(
                             f"Redis Cluster cannot be connected. Please provide at least "
@@ -6467,7 +6467,7 @@ class NodeCommands:
             if c.result is _UNANSWERED:
                 try:
                     c.result = self.parse_response(connection, c.args[0], **c.options)
-                except AuthenticationError as e:
+                except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
                 except (ConnectionError, TimeoutError) as e:
@@ -7709,7 +7709,7 @@ class TransactionStrategy(AbstractStrategy):
                 is_retryable=RedisCluster._is_retryable_cluster_error,
                 with_failure_count=True,
             )
-        except AuthenticationError:
+        except _AUTH_ERRORS:
             self._disconnect_after_auth_error_while_watching()
             raise
         except (ConnectionError, TimeoutError) as e:
@@ -7914,7 +7914,7 @@ class TransactionStrategy(AbstractStrategy):
                 is_retryable=RedisCluster._is_retryable_cluster_error,
                 with_failure_count=True,
             )
-        except AuthenticationError:
+        except _AUTH_ERRORS:
             self._disconnect_after_auth_error_while_watching()
             raise
         except (ConnectionError, TimeoutError) as e:
@@ -7983,7 +7983,7 @@ class TransactionStrategy(AbstractStrategy):
         except ResponseError as e:
             self.annotate_exception(e, 0, "MULTI")
             errors.append(e)
-        except AuthenticationError as e:
+        except _AUTH_ERRORS as e:
             self.annotate_exception(e, 0, "MULTI")
             auth_error = e
         except self.CONNECTION_ERRORS as cluster_error:
@@ -8000,7 +8000,7 @@ class TransactionStrategy(AbstractStrategy):
                 except self.SLOT_REDIRECT_ERRORS as slot_error:
                     self.annotate_exception(slot_error, i + 1, command.args)
                     errors.append(slot_error)
-                except AuthenticationError as e:
+                except _AUTH_ERRORS as e:
                     if auth_error is None:
                         self.annotate_exception(e, i + 1, command.args)
                         auth_error = e
@@ -8021,7 +8021,7 @@ class TransactionStrategy(AbstractStrategy):
             if errors:
                 raise errors[0]
             raise
-        except AuthenticationError as e:
+        except _AUTH_ERRORS as e:
             raise auth_error or e
         if auth_error is not None:
             raise auth_error

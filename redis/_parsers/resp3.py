@@ -2,7 +2,7 @@ from logging import getLogger
 from typing import Any, Union
 
 from ..exceptions import (
-    AuthenticationError,
+    _AUTH_ERRORS,
     ConnectionError,
     InvalidResponse,
     ResponseError,
@@ -97,7 +97,7 @@ class _RESP3Parser(_RESPBase, PushNotificationsParser):
                 error = self.parse_error(response)
                 # An auth error keeps the socket: read_response reads the rest
                 # of the reply, then raises it
-                if isinstance(error, AuthenticationError):
+                if isinstance(error, _AUTH_ERRORS):
                     if self._reading_past_auth_error:
                         return error
                     self._auth_error = error
@@ -264,7 +264,7 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
                 error = self.parse_error(response)
                 # An auth error keeps the socket: read_response reads the rest
                 # of the reply, then raises it
-                if isinstance(error, AuthenticationError):
+                if isinstance(error, _AUTH_ERRORS):
                     if self._reading_past_auth_error:
                         return error
                     self._auth_error = error

@@ -60,6 +60,7 @@ from redis.event import (
 from redis.exceptions import (
     AskError,
     AuthenticationError,
+    ExternalAuthProviderError,
     ConnectionError,
     InvalidResponse,
     MovedError,
@@ -5330,11 +5331,19 @@ class TestAuthErrorKeepsTheSocket:
         conn.on_connect_check_health = mock.Mock()
         return conn, sock
 
-    def test_handshake_auth_error_keeps_the_socket(self):
+    @pytest.mark.parametrize(
+        "error",
+        [
+            AuthenticationError("WRONGPASS"),
+            ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
+    def test_handshake_auth_error_keeps_the_socket(self, error):
         conn, sock = self._connection(retry=Retry(NoBackoff(), 0))
-        conn.on_connect_check_health.side_effect = AuthenticationError("WRONGPASS")
+        conn.on_connect_check_health.side_effect = error
 
-        with pytest.raises(AuthenticationError):
+        with pytest.raises(type(error)):
             conn.connect()
 
         assert conn._sock is sock
@@ -5443,17 +5452,27 @@ class TestAuthErrorKeepsTheSocket:
 
         conn.read_response.assert_called_once()
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            AuthenticationError("WRONGPASS"),
+            ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
     @pytest.mark.parametrize("disconnect_on_error", [True, False])
-    def test_read_response_auth_error_keeps_the_socket(self, disconnect_on_error):
+    def test_read_response_auth_error_keeps_the_socket(
+        self, disconnect_on_error, error
+    ):
         conn = Connection()
         sock = mock.Mock()
         conn._sock = sock
         conn._needs_auth = False
         conn._parser = mock.Mock()
-        conn._parser.read_response.side_effect = AuthenticationError("NOAUTH")
+        conn._parser.read_response.side_effect = error
         conn.disconnect = mock.Mock()
 
-        with pytest.raises(AuthenticationError):
+        with pytest.raises(type(error)):
             conn.read_response(disconnect_on_error=disconnect_on_error)
 
         conn.disconnect.assert_not_called()

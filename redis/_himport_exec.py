@@ -13,7 +13,7 @@ The async mirror lives in :mod:`redis.asyncio._himport_exec`; the two are kept
 separate on purpose (the project maintains parallel sync/async stacks by hand).
 """
 
-from redis.exceptions import AuthenticationError, NoSuchFieldsetError, ResponseError
+from redis.exceptions import _AUTH_ERRORS, NoSuchFieldsetError, ResponseError
 from redis.himport import (
     HIMPORT_DISCARD,
     HIMPORT_PREPARE,
@@ -58,7 +58,7 @@ def reconcile_discards(node, conn):
         for n in stale:
             try:
                 node.parse_response(conn, HIMPORT_DISCARD)
-            except AuthenticationError as e:
+            except _AUTH_ERRORS as e:
                 # The session is kept and still holds the fieldset: keep it
                 # tracked, so the next reconcile sends its DISCARD again
                 first_error = first_error or e
@@ -91,16 +91,16 @@ def prepare_and_set(node, conn, key, fieldset_name, values, fieldset, asking=Fal
     # An auth error keeps the socket, so it is drained like a ResponseError
     try:
         node.parse_response(conn, HIMPORT_PREPARE)
-    except (ResponseError, AuthenticationError) as e:
+    except (ResponseError, *_AUTH_ERRORS) as e:
         prep_error = e
     if asking:
         try:
             node.parse_response(conn, "ASKING")
-        except (ResponseError, AuthenticationError) as e:
+        except (ResponseError, *_AUTH_ERRORS) as e:
             ask_error = e
     try:
         set_resp = node.parse_response(conn, HIMPORT_SET)
-    except (ResponseError, AuthenticationError) as e:
+    except (ResponseError, *_AUTH_ERRORS) as e:
         set_error = e
 
     if prep_error:
@@ -148,14 +148,14 @@ def execute_set(node, conn, key, fieldset_name, values, asking=False):
         )
         try:
             node.parse_response(conn, "ASKING")
-        except (ResponseError, AuthenticationError) as ask_error:
+        except (ResponseError, *_AUTH_ERRORS) as ask_error:
             # ASKING and SET were one packed write, so the SET reply is still
             # queued. Drain it before surfacing the ASKING error, otherwise the
             # connection returns to the pool with an unread reply and desyncs the
             # next borrower. An auth error keeps the socket, so it is drained too.
             try:
                 node.parse_response(conn, HIMPORT_SET)
-            except (ResponseError, AuthenticationError):
+            except (ResponseError, *_AUTH_ERRORS):
                 pass
             raise ask_error
     else:
@@ -255,7 +255,7 @@ def drain_pipeline_prepares(node, conn, fieldsets):
     for fs in fieldsets:
         try:
             node.parse_response(conn, HIMPORT_PREPARE)
-        except (ResponseError, AuthenticationError) as e:
+        except (ResponseError, *_AUTH_ERRORS) as e:
             first_error = first_error or e
             continue
         conn._himport_prepared[fs.name] = fs.version
