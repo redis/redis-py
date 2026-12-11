@@ -1208,8 +1208,8 @@ def validate_auth_outage(
 
     Each command the app routes to the node while it rejects AUTH runs a handshake
     and fails.
-    A client that closes the socket of a rejected handshake also dials the node for
-    each of them, so the app's command rate sets its dials to the node per second.
+    The client keeps the socket of a rejected handshake, so it dials the node only for
+    new connections (validate_outage_keeps_sockets).
     validate_connections leaves the dials of the outage out (AuthOutage.expected_dial).
     A command sent once runs one handshake.
     A pipeline runs one for each command it sends: a cluster pipeline sends its

@@ -4911,3 +4911,28 @@ class _StatefulNodePubSub:
         self.shard_channels.clear()
         self.pending_unsubscribe_shard_channels.clear()
         self.subscribed_event.clear()
+
+
+@pytest.mark.fixed_client
+async def test_reconnect_closes_the_pubsub_socket_after_an_auth_error():
+    """
+    Other connections keep their socket after an auth error. A pubsub one is
+    closed: the handshake that must run again cannot run on a subscribed
+    socket.
+    """
+    p = redis.Redis().pubsub()
+    conn = mock.Mock(retry=Retry(NoBackoff(), 1))
+    conn.disconnect = AsyncMock()
+    conn.connect = AsyncMock()
+    p.connection = conn
+
+    await p._reconnect(
+        conn,
+        redis.AuthenticationError("WRONGPASS"),
+        1,
+        time.monotonic(),
+        "SUBSCRIBE",
+    )
+
+    conn.disconnect.assert_awaited_once()
+    conn.connect.assert_awaited_once()

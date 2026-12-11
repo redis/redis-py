@@ -326,6 +326,15 @@ class _AsyncHiredisParser(AsyncBaseParser, AsyncPushNotificationsParser):
     def on_connect(self, connection):
         import hiredis
 
+        if (
+            self._reader is not None
+            and self._connected
+            and self._stream is connection._reader
+        ):
+            # The handshake runs again on the same stream after an auth
+            # error. Keep the reader: it may hold data already read, such as
+            # push notifications.
+            return
         self._stream = connection._reader
         kwargs: _HiredisReaderArgs = {
             "protocolError": InvalidResponse,

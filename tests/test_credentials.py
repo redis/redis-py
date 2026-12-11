@@ -19,6 +19,7 @@ from redis.connection import (
     Connection,
     ConnectionInterface,
     ConnectionPool,
+    parse_url,
 )
 from redis.credentials import CredentialProvider, UsernamePasswordCredentialProvider
 from redis.event import (
@@ -1242,6 +1243,45 @@ class TestAuthErrorKeepsTheSocket:
             assert not any(conn.is_connected for conn in connects)
         finally:
             client.close()
+
+    @pytest.mark.parametrize("factory", ["from_url", "constructor"])
+    def test_failed_single_connection_setup_closes_the_socket(
+        self, request, user, connects, factory
+    ):
+        # The caller gets no client to close the pool it created
+        url = request.config.getoption("--redis-url")
+        kwargs = {"username": user, "password": "wrong"}
+        with pytest.raises(AuthenticationError):
+            if factory == "from_url":
+                self._client(request, single_connection_client=True, **kwargs)
+            else:
+                Redis(
+                    **parse_url(url),
+                    retry=Retry(NoBackoff(), 1),
+                    single_connection_client=True,
+                    **kwargs,
+                )
+        assert connects
+        assert not any(conn.is_connected for conn in connects)
+
+    def test_failed_single_connection_setup_keeps_a_given_pool(
+        self, request, user, connects
+    ):
+        # The caller owns the pool, and its next client reuses the socket
+        pool = ConnectionPool.from_url(
+            request.config.getoption("--redis-url"),
+            username=user,
+            password="wrong",
+            retry=Retry(NoBackoff(), 0),
+        )
+        try:
+            with pytest.raises(AuthenticationError):
+                Redis(connection_pool=pool, single_connection_client=True)
+            [conn] = connects
+            assert conn.is_connected
+            assert conn._needs_auth
+        finally:
+            pool.disconnect()
 
     def test_failed_auth_command_keeps_the_socket(self, request, user, connects):
         client = self._client(request, username=user, password="secret")

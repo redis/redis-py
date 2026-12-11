@@ -5,9 +5,9 @@ from unittest import mock
 import pytest
 import redis.asyncio
 from redis.asyncio.retry import Retry
-from redis.asyncio.sentinel import SentinelManagedConnection
+from redis.asyncio.sentinel import SentinelManagedConnection, SlaveNotFoundError
 from redis.backoff import NoBackoff
-from redis.exceptions import ConnectionError, ResponseError
+from redis.exceptions import AuthenticationError, ConnectionError, ResponseError
 from redis.observability.metrics import CloseReason
 
 from tests.conftest import skip_if_redis_enterprise
@@ -67,6 +67,158 @@ async def test_read_response_disconnects_on_base_exception(connect_args):
             with pytest.raises(KeyboardInterrupt):
                 await conn.read_response()
         assert conn._reader is None
+    finally:
+        await conn.disconnect()
+
+
+def _fake_writer():
+    writer = mock.Mock()
+    writer.transport.is_closing.return_value = False
+    writer.drain = mock.AsyncMock()
+    writer.wait_closed = mock.AsyncMock()
+    return writer
+
+
+def _connect_with(conn, writers):
+    """Make ``conn._connect`` open the next of ``writers`` as its socket."""
+    writers = iter(writers)
+
+    async def connect():
+        conn._reader = mock.Mock()
+        conn._writer = next(writers)
+
+    conn._connect = mock.AsyncMock(side_effect=connect)
+
+
+def _replicas(*addresses):
+    async def rotate_slaves():
+        for address in addresses:
+            yield address
+
+    return rotate_slaves
+
+
+@pytest.mark.fixed_client
+async def test_connect_runs_the_handshake_again_on_the_kept_socket():
+    """
+    An auth error keeps the socket. The next connect still asks Sentinel for
+    the master, and runs the handshake on the kept socket when the master is
+    the same.
+    """
+    connection_pool = mock.Mock()
+    connection_pool.is_master = True
+    connection_pool.get_master_address = mock.AsyncMock(
+        return_value=("localhost", 6379)
+    )
+    conn = SentinelManagedConnection(connection_pool=connection_pool)
+    writer = _fake_writer()
+    conn._reader = mock.Mock()
+    conn._writer = writer
+    conn._needs_auth = True
+    conn._connect = mock.AsyncMock()
+    conn.on_connect_check_health = mock.AsyncMock()
+
+    try:
+        await conn.connect()
+
+        connection_pool.get_master_address.assert_awaited_once()
+        conn._connect.assert_not_called()
+        conn.on_connect_check_health.assert_awaited_once_with(
+            check_health=connection_pool.check_connection
+        )
+        assert conn._writer is writer
+        assert not conn._needs_auth
+    finally:
+        await conn.disconnect()
+
+
+@pytest.mark.fixed_client
+async def test_connect_opens_a_socket_for_a_moved_master():
+    """A socket kept after an auth error is dropped once the master moves."""
+    connection_pool = mock.Mock()
+    connection_pool.is_master = True
+    connection_pool.get_master_address = mock.AsyncMock(
+        return_value=("new-master", 6380)
+    )
+    conn = SentinelManagedConnection(connection_pool=connection_pool)
+    old_writer, new_writer = _fake_writer(), _fake_writer()
+    conn._reader = mock.Mock()
+    conn._writer = old_writer
+    conn._needs_auth = True
+    _connect_with(conn, [new_writer])
+    conn.on_connect_check_health = mock.AsyncMock()
+
+    try:
+        await conn.connect()
+
+        old_writer.close.assert_called_once()
+        conn._connect.assert_awaited_once()
+        assert conn._writer is new_writer
+        assert (conn.host, conn.port) == ("new-master", 6380)
+    finally:
+        await conn.disconnect()
+
+
+@pytest.mark.fixed_client
+async def test_replica_rotation_continues_after_every_replica_rejected():
+    """
+    When every replica rejects the AUTH, the last one keeps its socket. The
+    next connect still rotates through the replicas, so a replica that
+    accepts the credentials again is found.
+    """
+    connection_pool = mock.Mock()
+    connection_pool.is_master = False
+    connection_pool.rotate_slaves = _replicas(("replica-1", 6379), ("replica-2", 6379))
+    conn = SentinelManagedConnection(
+        connection_pool=connection_pool, retry=Retry(NoBackoff(), 0)
+    )
+    writers = [_fake_writer(), _fake_writer(), _fake_writer()]
+    _connect_with(conn, writers)
+    rejected = AuthenticationError("WRONGPASS")
+    conn.on_connect_check_health = mock.AsyncMock(
+        side_effect=[rejected, rejected, None]
+    )
+
+    try:
+        with pytest.raises(SlaveNotFoundError):
+            await conn.connect()
+        assert conn._writer is writers[1]
+
+        await conn.connect()
+
+        assert conn._connect.await_count == 3
+        writers[1].close.assert_called_once()
+        assert conn._writer is writers[2]
+        assert (conn.host, conn.port) == ("replica-1", 6379)
+    finally:
+        await conn.disconnect()
+
+
+@pytest.mark.fixed_client
+async def test_replica_rotation_opens_a_socket_for_the_next_replica():
+    """
+    A replica that rejects the AUTH keeps its socket. Rotating on to the next
+    replica must not run the handshake on that socket, but open its own.
+    """
+    connection_pool = mock.Mock()
+    connection_pool.is_master = False
+    connection_pool.rotate_slaves = _replicas(("replica-1", 6379), ("replica-2", 6379))
+    conn = SentinelManagedConnection(
+        connection_pool=connection_pool, retry=Retry(NoBackoff(), 0)
+    )
+    first_writer, second_writer = _fake_writer(), _fake_writer()
+    _connect_with(conn, [first_writer, second_writer])
+    conn.on_connect_check_health = mock.AsyncMock(
+        side_effect=[AuthenticationError("WRONGPASS"), None]
+    )
+
+    try:
+        await conn.connect()
+
+        assert conn._connect.await_count == 2
+        first_writer.close.assert_called_once()
+        assert conn._writer is second_writer
+        assert (conn.host, conn.port) == ("replica-2", 6379)
     finally:
         await conn.disconnect()
 

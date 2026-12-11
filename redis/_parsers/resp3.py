@@ -225,9 +225,20 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
             self._buffer += b"".join(self._chunks)
             self._chunks.clear()
         self._pos = 0
-        response = await self._read_response(
-            disable_decoding=disable_decoding, push_request=push_request
-        )
+        try:
+            response = await self._read_response(
+                disable_decoding=disable_decoding, push_request=push_request
+            )
+        except BaseException as e:
+            if self._auth_error is not None:
+                if e is self._auth_error:
+                    await self._raise_auth_error_after_its_reply(
+                        disable_decoding=disable_decoding, push_request=push_request
+                    )
+                # Another error won, such as a cancellation between recording
+                # the auth error and raising it: forget the auth error
+                self._auth_error = None
+            raise
         # Successfully parsing a response allows us to clear our parsing buffer
         self._clear()
         return response
@@ -251,6 +262,13 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
                     response = await self._read(_parse_int(response, raw))
                 response = response.decode("utf-8", errors="replace")
                 error = self.parse_error(response)
+                # An auth error keeps the socket: read_response reads the rest
+                # of the reply, then raises it
+                if isinstance(error, AuthenticationError):
+                    if self._reading_past_auth_error:
+                        return error
+                    self._auth_error = error
+                    raise error
                 # if the error is a ConnectionError, raise immediately so the user
                 # is notified
                 if isinstance(error, ConnectionError):
@@ -318,6 +336,9 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
                     )
                     for _ in range(_parse_int(response, raw))
                 ]
+                if self._reading_past_auth_error:
+                    # The read this one repeats handled it already
+                    continue
                 response = await self.handle_push_response(response)
                 if push_request:
                     return response
