@@ -39,7 +39,10 @@ from redis._defaults import DEFAULT_RETRY_BASE, DEFAULT_RETRY_CAP, DEFAULT_RETRY
 from redis._parsers import CommandsParser, Encoder
 from redis._parsers.base import DEMOTED_MASTER_UNBLOCKED_ERROR
 from redis._parsers.helpers import parse_scan
-from redis._parsers.response_callbacks import _get_response_callback_name
+from redis._parsers.response_callbacks import (
+    _COMMAND_NAMES,
+    _get_response_callback_name,
+)
 from redis.backoff import ExponentialWithJitterBackoff, NoBackoff
 from redis.cache import CacheConfig, CacheFactory, CacheFactoryInterface, CacheInterface
 from redis.client import EMPTY_RESPONSE, CaseInsensitiveDict, PubSub, Redis
@@ -2900,7 +2903,11 @@ class RedisCluster(
                     kwargs.pop("keys", None)
                 else:
                     connection.send_command(*args, **kwargs)
-                    if len(args) > 1 and isinstance(command, str) and len(command) == 7:
+                    if (
+                        len(args) > 1
+                        and isinstance(command, str)
+                        and command in _COMMAND_NAMES
+                    ):
                         callback_name = _get_response_callback_name(
                             args, redis_node.response_callbacks
                         )

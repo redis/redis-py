@@ -51,6 +51,7 @@ from redis._defaults import (
 from redis._parsers import AsyncCommandsParser, Encoder
 from redis._parsers.helpers import decode_info, get_response_callbacks
 from redis._parsers.response_callbacks import (
+    _COMMAND_NAMES,
     _get_response_callback,
     _get_response_callback_name,
 )
@@ -2890,7 +2891,7 @@ class ClusterNode:
             await connection.send_packed_command(connection.pack_command(*args))
 
             # Read response
-            if len(args) > 1 and isinstance(args[0], str) and len(args[0]) == 7:
+            if len(args) > 1 and isinstance(args[0], str) and args[0] in _COMMAND_NAMES:
                 callback_name = _get_response_callback_name(
                     args, self.response_callbacks
                 )

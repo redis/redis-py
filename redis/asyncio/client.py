@@ -42,6 +42,7 @@ from redis._defaults import (
 )
 from redis._parsers.helpers import bool_ok, decode_info
 from redis._parsers.response_callbacks import (
+    _COMMAND_NAMES,
     _get_response_callback,
     _get_response_callback_name,
 )
@@ -979,7 +980,11 @@ class Redis(
         await self.initialize()
         pool = self.connection_pool
         command_name = args[0]
-        if len(args) > 1 and isinstance(command_name, str) and len(command_name) == 7:
+        if (
+            len(args) > 1
+            and isinstance(command_name, str)
+            and command_name in _COMMAND_NAMES
+        ):
             callback_name = _get_response_callback_name(args, self.response_callbacks)
         else:
             callback_name = command_name

@@ -559,6 +559,7 @@ def _get_response_callback(
 
 
 _COMMAND_CALLBACKS = (parse_command, parse_command_resp3, parse_command_unified)
+_COMMAND_NAMES = frozenset({"COMMAND", "command"})
 
 
 def _get_response_callback_name(args: tuple, callbacks: Mapping) -> Any:
@@ -569,14 +570,11 @@ def _get_response_callback_name(args: tuple, callbacks: Mapping) -> Any:
     (``"COMMAND DOCS"``), so the reply is parsed as for the joined form.
     ``COMMAND INFO`` keeps the ``COMMAND`` callback, which parses its reply. So does
     any subcommand when the callback set for ``args[0]`` is a custom one, so that
-    callback still gets the reply. Callers check ``len(args) > 1`` and a
-    seven-character string ``args[0]`` first, so other commands skip this call.
+    callback still gets the reply. Callers call it only when ``len(args) > 1`` and
+    ``args[0]`` is a ``str`` in ``_COMMAND_NAMES``, so other commands skip this call.
     """
     command_name = args[0]
-    if (
-        command_name.upper() == "COMMAND"
-        and callbacks.get(command_name) in _COMMAND_CALLBACKS
-    ):
+    if callbacks.get(command_name) in _COMMAND_CALLBACKS:
         subcommand = str_if_bytes(args[1])
         if isinstance(subcommand, str) and subcommand.upper() != "INFO":
             return f"{command_name} {subcommand}"
