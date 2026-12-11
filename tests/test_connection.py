@@ -1,4 +1,5 @@
 import copy
+import ctypes
 import gc
 import os
 import platform
@@ -14,6 +15,7 @@ import time
 import types
 import warnings
 import weakref
+from array import array
 from errno import EBADF, ECONNREFUSED, ENOENT, ETIMEDOUT, EWOULDBLOCK
 from importlib import metadata
 from typing import Any
@@ -1393,6 +1395,58 @@ def test_pack_command(Class):
 
     actual = Class().pack_command(*cmd)[0]
     assert actual == expected, f"actual = {actual}, expected = {expected}"
+
+
+@pytest.mark.fixed_client
+class TestMemoryviewPacking:
+    @pytest.fixture
+    def connection(self):
+        return Connection()
+
+    @pytest.mark.parametrize("pipelined", [False, True], ids=["command", "pipeline"])
+    @pytest.mark.parametrize(
+        "arg",
+        [
+            pytest.param(memoryview(array("f", [1.0, 2.0, 3.0])), id="float32"),
+            pytest.param(memoryview(bytes(range(16))).cast("q"), id="int64"),
+            pytest.param(memoryview(bytes(range(16))).cast("B", (4, 4)), id="2d"),
+            pytest.param(memoryview(b"abcd").cast("I", ()), id="0d"),
+            pytest.param(memoryview(array("f")), id="empty-typed"),
+            pytest.param(memoryview(((ctypes.c_ubyte * 2) * 0)()), id="empty-2d-outer"),
+            pytest.param(memoryview(((ctypes.c_ubyte * 0) * 2)()), id="empty-2d-inner"),
+            pytest.param(memoryview(b"abcdef")[::2], id="strided"),
+            pytest.param(memoryview(b"some_arg"), id="bytes"),
+        ],
+    )
+    def test_pack_memoryview(self, connection, arg, pipelined):
+        args = ("ECHO", arg)
+        payload = arg.tobytes()
+        expected = b"*2\r\n$4\r\nECHO\r\n$%d\r\n%s\r\n" % (len(payload), payload)
+
+        if pipelined:
+            chunks = connection.pack_commands([args, ("PING",)])
+            expected += b"*1\r\n$4\r\nPING\r\n"
+        else:
+            chunks = connection.pack_command(*args)
+
+        assert b"".join(chunks) == expected
+        if arg.c_contiguous and arg.nbytes > 0:
+            (chunk,) = [chunk for chunk in chunks if isinstance(chunk, memoryview)]
+            assert chunk.obj is arg.obj
+            assert chunk.ndim == 1
+            assert chunk.format == "B"
+            if arg.ndim == 1 and arg.format == "B":
+                assert chunk is arg
+
+    def test_send_packed_strided_memoryview(self, connection):
+        chunks = connection.pack_command("ECHO", memoryview(b"abcdef")[::2])
+        sender, receiver = socket.socketpair()
+        with sender, receiver, receiver.makefile("rb") as stream:
+            receiver.settimeout(1)
+            for chunk in chunks:
+                sender.sendall(chunk)
+            sender.shutdown(socket.SHUT_WR)
+            assert stream.read() == b"*2\r\n$4\r\nECHO\r\n$3\r\nace\r\n"
 
 
 @pytest.mark.fixed_client

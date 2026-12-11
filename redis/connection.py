@@ -220,6 +220,17 @@ class HiredisRespSerializer:
         return output
 
 
+def _normalize_memoryview(arg: memoryview) -> bytes | memoryview:
+    """Return a contiguous byte buffer whose length equals its byte count."""
+    if arg.nbytes == 0:
+        return b""
+    if not arg.c_contiguous:
+        return arg.tobytes()
+    if arg.ndim != 1 or arg.format != "B":
+        return arg.cast("B")
+    return arg
+
+
 class PythonRespSerializer:
     def __init__(self, buffer_cutoff, encode) -> None:
         self._buffer_cutoff = buffer_cutoff
@@ -244,12 +255,11 @@ class PythonRespSerializer:
         for arg in map(self.encode, args):
             # to avoid large string mallocs, chunk the command into the
             # output list if we're sending large values or memoryviews
+            is_memoryview = isinstance(arg, memoryview)
+            if is_memoryview:
+                arg = _normalize_memoryview(arg)
             arg_length = len(arg)
-            if (
-                len(buff) > buffer_cutoff
-                or arg_length > buffer_cutoff
-                or isinstance(arg, memoryview)
-            ):
+            if len(buff) > buffer_cutoff or arg_length > buffer_cutoff or is_memoryview:
                 output.append(b"%s$%d\r\n" % (buff, arg_length))
                 output.append(arg)
                 buff = SYM_CRLF
@@ -4740,8 +4750,8 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                         conn.retry.call_with_retry(
                             lambda: conn.read_response(),
                             lambda error: self._mock(error),
-                            is_retryable=lambda error: not isinstance(
-                                error, AuthenticationError
+                            is_retryable=lambda error: (
+                                not isinstance(error, AuthenticationError)
                             ),
                         )
                     except AuthenticationError as e:

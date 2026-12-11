@@ -81,7 +81,7 @@ from redis.asyncio.observability.recorder import (
 )
 from redis.asyncio.retry import Retry, _to_async_retry
 from redis.backoff import NoBackoff
-from redis.connection import HiredisRespSerializer
+from redis.connection import HiredisRespSerializer, _normalize_memoryview
 from redis.credentials import CredentialProvider, UsernamePasswordCredentialProvider
 from redis.event import MaintenanceCompletedEvent
 from redis.exceptions import (
@@ -1780,12 +1780,11 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         for arg in map(self.encoder.encode, args):
             # to avoid large string mallocs, chunk the command into the
             # output list if we're sending large values or memoryviews
+            is_memoryview = isinstance(arg, memoryview)
+            if is_memoryview:
+                arg = _normalize_memoryview(arg)
             arg_length = len(arg)
-            if (
-                len(buff) > buffer_cutoff
-                or arg_length > buffer_cutoff
-                or isinstance(arg, memoryview)
-            ):
+            if len(buff) > buffer_cutoff or arg_length > buffer_cutoff or is_memoryview:
                 output.append(b"%s$%d\r\n" % (buff, arg_length))
                 output.append(arg)
                 buff = SYM_CRLF
@@ -3610,8 +3609,8 @@ class ConnectionPool(
                         await conn.retry.call_with_retry(
                             lambda: conn.read_response(),
                             lambda error: self._mock(error),
-                            is_retryable=lambda error: not isinstance(
-                                error, AuthenticationError
+                            is_retryable=lambda error: (
+                                not isinstance(error, AuthenticationError)
                             ),
                         )
                     except AuthenticationError as e:
