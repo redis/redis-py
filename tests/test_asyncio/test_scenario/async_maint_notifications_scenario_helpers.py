@@ -24,9 +24,12 @@ from tests.test_asyncio.test_scenario.async_scenario_monitor import (
 from tests.test_asyncio.test_scenario.conftest import (
     get_async_cluster_client_maint_notifications,
     get_async_standalone_client_maint_notifications,
+    initialize_cluster_client,
 )
 from tests.test_scenario.maint_notifications_scenario_helpers import (
+    NOTIFICATIONS_CONNECT_TIMEOUT,
     NOTIFICATIONS_OPERATE_SECONDS,
+    NOTIFICATIONS_RETRIES,
     NOTIFICATIONS_SOCKET_TIMEOUT,
     NOTIFICATIONS_WORKLOADS,
     uses_client_certs,
@@ -55,7 +58,7 @@ class AsyncNotificationsScenarioMixin:
     ):
         """Check the app's errors; see validate_errors_with_notifications."""
         validate_errors_with_notifications(
-            run.app.stats, self._timeline, expected_errors
+            run.app.stats, run.monitor, self._timeline, expected_errors
         )
 
 
@@ -68,8 +71,9 @@ class AsyncStandaloneNotificationsScenarioBase(
     async def _new_client(self, endpoint_type: EndpointType | None = None) -> Redis:
         client = get_async_standalone_client_maint_notifications(
             endpoints_config=self._endpoint_config,
-            disable_retries=True,
+            retries=NOTIFICATIONS_RETRIES,
             socket_timeout=NOTIFICATIONS_SOCKET_TIMEOUT,
+            socket_connect_timeout=NOTIFICATIONS_CONNECT_TIMEOUT,
             enable_maintenance_notifications=True,
             endpoint_type=endpoint_type,
             auth_ssl_client_certs=uses_client_certs(self._db_config),
@@ -97,15 +101,15 @@ class AsyncClusterNotificationsScenarioBase(
     async def _new_client(self, dynamic_startup_nodes: bool = True) -> RedisCluster:
         client = get_async_cluster_client_maint_notifications(
             endpoints_config=self._endpoint_config,
-            disable_retries=True,
+            retries=NOTIFICATIONS_RETRIES,
             socket_timeout=NOTIFICATIONS_SOCKET_TIMEOUT,
-            socket_connect_timeout=NOTIFICATIONS_SOCKET_TIMEOUT,
+            socket_connect_timeout=NOTIFICATIONS_CONNECT_TIMEOUT,
             enable_maintenance_notifications=True,
             auth_ssl_client_certs=uses_client_certs(self._db_config),
             dynamic_startup_nodes=dynamic_startup_nodes,
         )
         # The async cluster discovers its topology lazily.
-        await client.initialize()
+        await initialize_cluster_client(client)
         assert client._oss_cluster_maint_notifications_handler is not None, (
             "The client has no maintenance notifications handler"
         )
