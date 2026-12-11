@@ -1114,3 +1114,15 @@ class TestOCSPCertificateBinding:
         assert "//" in request and "+" in request
         loaded = ocsp.load_der_ocsp_request(base64.b64decode(request))
         assert loaded.serial_number == cert.serial_number
+
+    @pytest.mark.parametrize("bad_timeout", [0, 0.0, -1])
+    def test_ocsp_non_positive_timeout_raises_connection_error(self, bad_timeout):
+        import redis.ocsp
+        from redis.exceptions import ConnectionError
+
+        cert, _ = self._make_certificate("node", 111, aia=True)
+        with pytest.raises(ConnectionError):
+            verifier = redis.ocsp.OCSPVerifier(
+                None, "localhost", 6666, timeout=bad_timeout
+            )
+            verifier.check_certificate("http://ocsp.test", cert, "http://ca.test")

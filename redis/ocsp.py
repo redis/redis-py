@@ -223,6 +223,8 @@ class OCSPVerifier:
     """
 
     def __init__(self, sock, host, port, ca_certs=None, timeout=None):
+        if timeout is not None and timeout <= 0:
+            raise ConnectionError("ocsp timeout must be greater than 0")
         self.SOCK = sock
         self.HOST = host
         self.PORT = port
