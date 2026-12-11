@@ -2221,7 +2221,7 @@ class Pipeline(Redis):
         )
         connection.send_packed_command(all_cmds)
         response_inserts = []
-        multi_error = first_error = None
+        first_error = None
 
         # parse off the response for MULTI
         # NOTE: we need to handle ResponseErrors here and continue
@@ -2230,7 +2230,7 @@ class Pipeline(Redis):
         try:
             self.parse_response(connection, "_")
         except ResponseError as e:
-            multi_error = first_error = e
+            first_error = e
 
         # and all the other commands
         for i, command in enumerate(commands):
@@ -2258,10 +2258,6 @@ class Pipeline(Redis):
 
         if response is None:
             raise WatchError("Watched variable changed.")
-
-        # MULTI has no command index in the EXEC response.
-        if multi_error is not None:
-            raise multi_error
 
         for i, value in response_inserts:
             response.insert(i, value)

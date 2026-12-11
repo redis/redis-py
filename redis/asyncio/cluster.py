@@ -5480,8 +5480,7 @@ class TransactionStrategy(AbstractStrategy):
         start_time = time.monotonic()
 
         await connection.send_packed_command(packed_commands)
-        response_inserts = []
-        multi_error = first_error = None
+        errors = []
         may_yield = len(self._command_queue) >= _PIPELINE_YIELD_MIN_COMMANDS
 
         # parse off the response for MULTI
@@ -5492,7 +5491,7 @@ class TransactionStrategy(AbstractStrategy):
             await redis_node.parse_response(connection, "MULTI")
         except ResponseError as e:
             self._annotate_exception(e, 0, "MULTI")
-            multi_error = first_error = e
+            errors.append(e)
         except self.CONNECTION_ERRORS as cluster_error:
             self._annotate_exception(cluster_error, 0, "MULTI")
             cluster_error.connection = connection
@@ -5503,27 +5502,28 @@ class TransactionStrategy(AbstractStrategy):
             if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
                 await _yield_in_read_loop(connection)
             if EMPTY_RESPONSE in command.kwargs:
-                response_inserts.append((i, command.kwargs[EMPTY_RESPONSE]))
+                errors.append((i, command.kwargs[EMPTY_RESPONSE]))
             else:
                 try:
                     _ = await redis_node.parse_response(connection, "_")
+                except self.SLOT_REDIRECT_ERRORS as slot_error:
+                    self._annotate_exception(slot_error, i + 1, command.args)
+                    errors.append(slot_error)
                 except self.CONNECTION_ERRORS as cluster_error:
                     self._annotate_exception(cluster_error, i + 1, command.args)
                     cluster_error.connection = connection
                     raise
                 except ResponseError as e:
                     self._annotate_exception(e, i + 1, command.args)
-                    response_inserts.append((i, e))
-                    if first_error is None:
-                        first_error = e
+                    errors.append(e)
 
         response = None
         # parse the EXEC.
         try:
             response = await redis_node.parse_response(connection, "EXEC")
         except ExecAbortError:
-            if first_error is not None:
-                raise first_error
+            if errors:
+                raise errors[0]
             raise
 
         self._executing = False
@@ -5535,12 +5535,9 @@ class TransactionStrategy(AbstractStrategy):
         if response is None:
             raise WatchError("Watched variable changed.")
 
-        # MULTI has no command index in the EXEC response.
-        if multi_error is not None:
-            raise multi_error
-
-        for i, value in response_inserts:
-            response.insert(i, value)
+        # put any parse errors into the response
+        for i, e in errors:
+            response.insert(i, e)
 
         if len(response) != len(self._command_queue):
             raise InvalidPipelineStack(
@@ -5551,7 +5548,7 @@ class TransactionStrategy(AbstractStrategy):
             )
 
         # find any errors in the response and raise if necessary
-        if raise_on_error:
+        if raise_on_error or len(errors) > 0:
             await self._raise_first_error(
                 response,
                 self._command_queue,

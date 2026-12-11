@@ -558,6 +558,21 @@ class TestPipeline:
             assert await r.get("z") == b"zzz"
 
     @pytest.mark.onlynoncluster
+    async def test_parse_error_raised_after_empty_response(self, r):
+        async with r.pipeline() as pipe:
+            pipe.mget([]).zrem("b").set("b", 2)
+            with pytest.raises(redis.ResponseError) as ex:
+                await pipe.execute()
+
+            assert str(ex.value).startswith(
+                "Command # 2 (ZREM b) of pipeline caused error: "
+            )
+
+            # make sure the pipe was restored to a working state
+            assert await pipe.set("z", "zzz").execute() == [True]
+            assert await r.get("z") == b"zzz"
+
+    @pytest.mark.onlynoncluster
     async def test_callback_error_does_not_leave_replies_on_connection(self, r):
         # The score callback raises on the first reply, while the BLPOP reply is
         # still in flight. The next command on the pooled connection must not

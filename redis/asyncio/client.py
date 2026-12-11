@@ -2254,7 +2254,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         )
         await connection.send_packed_command(all_cmds)
         response_inserts = []
-        multi_error = first_error = None
+        first_error = None
         may_yield = len(commands) >= _PIPELINE_YIELD_MIN_COMMANDS
 
         # parse off the response for MULTI
@@ -2264,7 +2264,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         try:
             await self.parse_response(connection, "_")
         except ResponseError as err:
-            multi_error = first_error = err
+            first_error = err
 
         # and all the other commands
         for i, command in enumerate(commands):
@@ -2294,10 +2294,6 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
 
         if response is None:
             raise WatchError("Watched variable changed.") from None
-
-        # MULTI has no command index in the EXEC response.
-        if multi_error is not None:
-            raise multi_error
 
         for i, value in response_inserts:
             response.insert(i, value)
