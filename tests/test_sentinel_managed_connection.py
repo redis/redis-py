@@ -68,15 +68,18 @@ def test_connect_runs_the_handshake_again_on_the_kept_socket():
     conn._connect = mock.Mock()
     conn.on_connect_check_health = mock.Mock()
 
-    conn.connect()
+    try:
+        conn.connect()
 
-    connection_pool.get_master_address.assert_called_once()
-    conn._connect.assert_not_called()
-    conn.on_connect_check_health.assert_called_once_with(
-        check_health=connection_pool.check_connection
-    )
-    assert conn._sock is sock
-    assert not conn._needs_auth
+        connection_pool.get_master_address.assert_called_once()
+        conn._connect.assert_not_called()
+        conn.on_connect_check_health.assert_called_once_with(
+            check_health=connection_pool.check_connection
+        )
+        assert conn._sock is sock
+        assert not conn._needs_auth
+    finally:
+        conn.disconnect()
 
 
 @pytest.mark.fixed_client
@@ -92,12 +95,15 @@ def test_connect_opens_a_socket_for_a_moved_master():
     conn._connect = mock.Mock(return_value=new_sock)
     conn.on_connect_check_health = mock.Mock()
 
-    conn.connect()
+    try:
+        conn.connect()
 
-    old_sock.close.assert_called_once()
-    conn._connect.assert_called_once()
-    assert conn._sock is new_sock
-    assert (conn.host, conn.port) == ("new-master", 6380)
+        old_sock.close.assert_called_once()
+        conn._connect.assert_called_once()
+        assert conn._sock is new_sock
+        assert (conn.host, conn.port) == ("new-master", 6380)
+    finally:
+        conn.disconnect()
 
 
 @pytest.mark.fixed_client
@@ -120,16 +126,19 @@ def test_replica_rotation_continues_after_every_replica_rejected():
     rejected = redis.AuthenticationError("WRONGPASS")
     conn.on_connect_check_health = mock.Mock(side_effect=[rejected, rejected, None])
 
-    with pytest.raises(SlaveNotFoundError):
+    try:
+        with pytest.raises(SlaveNotFoundError):
+            conn.connect()
+        assert conn._sock is socks[1]
+
         conn.connect()
-    assert conn._sock is socks[1]
 
-    conn.connect()
-
-    assert conn._connect.call_count == 3
-    socks[1].close.assert_called_once()
-    assert conn._sock is socks[2]
-    assert (conn.host, conn.port) == ("replica-1", 6379)
+        assert conn._connect.call_count == 3
+        socks[1].close.assert_called_once()
+        assert conn._sock is socks[2]
+        assert (conn.host, conn.port) == ("replica-1", 6379)
+    finally:
+        conn.disconnect()
 
 
 @pytest.mark.fixed_client
@@ -152,12 +161,15 @@ def test_replica_rotation_opens_a_socket_for_the_next_replica():
         side_effect=[redis.AuthenticationError("WRONGPASS"), None]
     )
 
-    conn.connect()
+    try:
+        conn.connect()
 
-    assert conn._connect.call_count == 2
-    first_sock.close.assert_called_once()
-    assert conn._sock is second_sock
-    assert (conn.host, conn.port) == ("replica-2", 6379)
+        assert conn._connect.call_count == 2
+        first_sock.close.assert_called_once()
+        assert conn._sock is second_sock
+        assert (conn.host, conn.port) == ("replica-2", 6379)
+    finally:
+        conn.disconnect()
 
 
 @pytest.mark.fixed_client

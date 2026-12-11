@@ -5309,9 +5309,22 @@ class TestAuthErrorKeepsTheSocket:
     handshake, which runs on that same socket before its next use.
     """
 
-    @staticmethod
-    def _connection(**kwargs):
-        conn = Connection(**kwargs)
+    @pytest.fixture(autouse=True)
+    def _disconnect_after_the_test(self):
+        # A kept socket outlives the test otherwise. A connection freed later by
+        # the garbage collector disconnects then, inside another test that may
+        # count the closes it records.
+        self._connections = []
+        yield
+        for conn in self._connections:
+            conn.disconnect()
+
+    def _track(self, conn):
+        self._connections.append(conn)
+        return conn
+
+    def _connection(self, **kwargs):
+        conn = self._track(Connection(**kwargs))
         sock = mock.Mock()
         conn._connect = mock.Mock(return_value=sock)
         conn.on_connect_check_health = mock.Mock()
@@ -5392,7 +5405,7 @@ class TestAuthErrorKeepsTheSocket:
         assert conn._re_auth_token is None
 
     def test_handshake_tail_reads_every_reply_before_raising(self):
-        conn = Connection(client_name="name", db=1, protocol=2)
+        conn = self._track(Connection(client_name="name", db=1, protocol=2))
         conn._sock = mock.Mock()
         conn._parser = mock.Mock()
         conn.send_command = mock.Mock()
@@ -5562,7 +5575,7 @@ class TestAuthErrorKeepsTheSocket:
         assert conn._himport_prepared == {}
 
     def test_re_auth_skips_a_connection_that_needs_the_handshake(self):
-        conn = Connection()
+        conn = self._track(Connection())
         conn._sock = mock.Mock()
         conn._needs_auth = True
         token = mock.Mock()
