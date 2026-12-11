@@ -882,6 +882,57 @@ class TestPubSubSubscribeUnsubscribe:
         assert len(calls) == 2
 
     @pytest.mark.fixed_client
+    def test_per_node_pubsub_on_connect_still_replays_shard_channels(self):
+        """A reconnect of a per-node pubsub must still replay its shard
+        channels, grouped by slot. ClusterPubSub.on_connect skips shard
+        channels only on the cluster-level connection; the per-node pubsubs
+        keep the base PubSub.on_connect with the slot-grouped
+        _resubscribe_shard_channels bound in _get_node_pubsub (see #4716).
+        """
+        from types import MethodType
+
+        pool = mock.MagicMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        # Bind exactly as ClusterPubSub._get_node_pubsub does.
+        p._resubscribe_shard_channels = MethodType(
+            ClusterPubSub._resubscribe_shard_channels, p
+        )
+
+        ch_a1 = b"{slot-a}-one"
+        ch_a2 = b"{slot-a}-two"
+        ch_b = b"{slot-b}-one"
+        p.shard_channels = {ch_a1: None, ch_a2: None, ch_b: None}
+
+        calls = []
+        with mock.patch.object(
+            p,
+            "ssubscribe",
+            side_effect=lambda *a, **kw: calls.append((tuple(a), dict(kw))),
+        ):
+            p.on_connect(connection=None)
+
+        slots_per_call = []
+        all_channels = set()
+        for args, kwargs in calls:
+            channels = set(args) | set(
+                k.encode() if isinstance(k, str) else k for k in kwargs
+            )
+            assert channels, "ssubscribe called with no channels"
+            call_slots = {key_slot(c) for c in channels}
+            assert len(call_slots) == 1, (
+                f"ssubscribe grouped channels from multiple slots: {call_slots}"
+            )
+            slots_per_call.append(next(iter(call_slots)))
+            all_channels.update(channels)
+
+        assert all_channels == {ch_a1, ch_a2, ch_b}
+        assert set(slots_per_call) == {key_slot(ch_a1), key_slot(ch_b)}
+        assert len(calls) == 2
+
+    @pytest.mark.fixed_client
     def test_cluster_pubsub_resubscribe_binary_shard_channel_with_handler(self):
         pool = mock.MagicMock()
         encoder = Encoder(
