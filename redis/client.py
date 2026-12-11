@@ -44,7 +44,11 @@ from redis.commands import (
 )
 from redis.commands.core import Script
 from redis.commands.helpers import parse_pubsub_subscriptions, pubsub_subscription_args
-from redis.commands.metadata import MetadataResolver
+from redis.commands.metadata import (
+    _BLOCK_TIME_ARGUMENTS,
+    MetadataResolver,
+    _block_time_seconds,
+)
 from redis.connection import (
     AbstractConnection,
     Connection,
@@ -906,7 +910,17 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             key, fieldset_name, values = himport_set
             return self._himport_execute_set(conn, key, fieldset_name, values)
         conn.send_command(*args, **options)
-        return self.parse_response(conn, command_name, **options)
+        return self.parse_response(
+            conn,
+            command_name,
+            _block_time=(
+                _block_time_seconds(args)
+                if isinstance(command_name, str)
+                and command_name in _BLOCK_TIME_ARGUMENTS
+                else None
+            ),
+            **options,
+        )
 
     def _himport_reconcile_discards(self, conn):
         """Delegate to the shared sync HIMPORT executor."""
@@ -1015,7 +1029,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 if not self.connection:
                     pool.release(conn)
 
-    def parse_response(self, connection, command_name, **options):
+    def parse_response(self, connection, command_name, *, _block_time=None, **options):
         """Parses a response from the Redis server"""
         try:
             if NEVER_DECODE in options:
@@ -1023,8 +1037,12 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 options.pop(NEVER_DECODE)
                 if command_name == "INFO":
                     response = decode_info(response, self.get_encoder())
-            else:
+            elif _block_time is None:
                 response = connection.read_response()
+            else:
+                # A blocking command: the connection reads its reply with the
+                # block time plus socket_timeout.
+                response = connection.read_response(_block_time=_block_time)
         except ResponseError:
             if EMPTY_RESPONSE in options:
                 return options[EMPTY_RESPONSE]
