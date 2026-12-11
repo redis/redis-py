@@ -50,7 +50,7 @@ from redis.asyncio.connection import (
     SSLConnection,
     UnixDomainSocketConnection,
 )
-from redis.asyncio.lock import Lock
+from redis.asyncio.lock import Lock, _mark_lock_set_dispatch
 from redis.asyncio.observability.recorder import (
     record_error_count,
     record_operation_duration,
@@ -917,6 +917,7 @@ class Redis(
             # returns its arity error instead of a client-side IndexError here.
             key, fieldset_name, values = himport_set
             return await self._himport_execute_set(conn, key, fieldset_name, values)
+        _mark_lock_set_dispatch(args)
         await conn.send_command(*args)
         return await self.parse_response(conn, command_name, **options)
 
