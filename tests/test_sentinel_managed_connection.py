@@ -5,6 +5,7 @@ import time
 import pytest
 
 import redis
+from redis.connection import Connection
 from redis.retry import Retry
 from redis.sentinel import SentinelConnectionPool, SentinelManagedConnection
 from redis.backoff import NoBackoff
@@ -45,6 +46,204 @@ def test_connect_retry_on_timeout_error(master_host):
     assert conn._connect.call_count == 3
     assert connection_pool.get_master_address.call_count == 3
     conn.disconnect()
+
+
+@pytest.mark.fixed_client
+class TestSentinelManagedConnectionReconnect:
+    """
+    send_packed_command() reconnects a connection that lost its socket, as a
+    retry after a disconnect does. The new socket must go where Sentinel says,
+    not to the previous address, which may now be a replica.
+    """
+
+    def _connection(
+        self, connection_class=SentinelManagedConnection, host="old-master"
+    ):
+        connection_pool = mock.Mock()
+        connection_pool.is_master = True
+        connection_pool.check_connection = True
+        connection_pool.get_master_address.return_value = ("new-master", 6379)
+        return connection_class(
+            host=host,
+            port=6379,
+            retry=Retry(NoBackoff(), 2),
+            connection_pool=connection_pool,
+        )
+
+    def _record_connects(self, failures=0):
+        """Patch the socket connect to record the address and health check."""
+        connects = []
+
+        def connect_check_health(conn, check_health=True, retry_socket_connect=True):
+            connects.append((conn.host, conn.port, check_health))
+            if len(connects) <= failures:
+                raise redis.ConnectionError("Connection refused")
+            conn._sock = mock.Mock()
+
+        patch = mock.patch.object(
+            Connection, "connect_check_health", connect_check_health
+        )
+        return connects, patch
+
+    def test_send_command_reconnects_to_the_current_master(self):
+        """
+        The reconnect also keeps the health check off, even when the pool checks
+        connections, so that a failing health check cannot recurse into another
+        reconnect.
+        """
+        conn = self._connection()
+        connects, patch = self._record_connects()
+        try:
+            with patch:
+                conn.send_command("PING")
+            assert connects == [("new-master", 6379, False)]
+        finally:
+            conn.disconnect()
+
+    def test_each_connect_attempt_asks_sentinel(self):
+        conn = self._connection()
+        conn.connection_pool.get_master_address.side_effect = [
+            ("master-1", 6379),
+            ("master-2", 6379),
+            ("new-master", 6379),
+        ]
+        connects, patch = self._record_connects(failures=2)
+        try:
+            with patch:
+                conn.connect()
+            assert connects == [
+                ("master-1", 6379, True),
+                ("master-2", 6379, True),
+                ("new-master", 6379, True),
+            ]
+        finally:
+            conn.disconnect()
+
+    def test_send_command_reconnect_is_retried_by_the_caller(self):
+        """
+        The reconnect of send_command() makes one attempt, and the retry loop
+        around the command, as in Redis._execute_command(), retries it: one
+        Sentinel lookup per retry, not a retry loop nested in each one.
+        """
+        conn = self._connection()
+        connects, patch = self._record_connects(failures=10)
+        try:
+            with patch, pytest.raises(redis.ConnectionError):
+                conn.retry.call_with_retry(
+                    lambda: conn.send_command("PING"),
+                    lambda error: conn.disconnect(),
+                )
+            assert connects == [("new-master", 6379, False)] * 3
+        finally:
+            conn.disconnect()
+
+    def test_failed_attempt_disconnects_before_the_retry(self):
+        """
+        A connect callback can fail after the socket is open. The retry must
+        record the close as an error and reconnect, which runs the callbacks
+        again, rather than return on the open socket.
+        """
+        conn = self._connection()
+        connects = []
+        failure = redis.ConnectionError("Connect callback failed")
+
+        def connect_check_health(conn, check_health=True, retry_socket_connect=True):
+            connects.append((conn.host, conn.port))
+            conn._sock = mock.Mock()
+            if len(connects) == 1:
+                raise failure
+
+        try:
+            with (
+                mock.patch.object(
+                    Connection, "connect_check_health", connect_check_health
+                ),
+                mock.patch("redis.connection.record_connection_closed") as closed,
+            ):
+                conn.connect()
+            assert connects == [("new-master", 6379), ("new-master", 6379)]
+            closed.assert_called_once_with(
+                close_reason=CloseReason.ERROR, error_type=failure
+            )
+        finally:
+            conn.disconnect()
+
+    def test_replica_reconnect_rotates_through_sentinel_replicas(self):
+        conn = self._connection(host="old-replica")
+        conn.connection_pool.is_master = False
+        conn.connection_pool.rotate_slaves.side_effect = lambda: iter(
+            [("replica-1", 6379), ("replica-2", 6379)]
+        )
+        connects, patch = self._record_connects(failures=1)
+        try:
+            with patch:
+                conn.send_command("PING")
+            assert connects == [
+                ("replica-1", 6379, False),
+                ("replica-2", 6379, False),
+            ]
+        finally:
+            conn.disconnect()
+
+    def test_failed_replica_is_disconnected_before_the_next_one(self):
+        conn = self._connection(host="old-replica")
+        conn.connection_pool.is_master = False
+        conn.connection_pool.rotate_slaves.side_effect = lambda: iter(
+            [("replica-1", 6379), ("replica-2", 6379)]
+        )
+        connects = []
+        failure = redis.ConnectionError("Connect callback failed")
+
+        def connect_check_health(conn, check_health=True, retry_socket_connect=True):
+            if conn._sock:
+                return
+            connects.append((conn.host, conn.port))
+            conn._sock = mock.Mock()
+            if len(connects) == 1:
+                raise failure
+
+        try:
+            with (
+                mock.patch.object(
+                    Connection, "connect_check_health", connect_check_health
+                ),
+                mock.patch("redis.connection.record_connection_closed") as closed,
+            ):
+                conn.send_command("PING")
+            assert connects == [("replica-1", 6379), ("replica-2", 6379)]
+            closed.assert_called_once_with(
+                close_reason=CloseReason.ERROR, error_type=failure
+            )
+        finally:
+            conn.disconnect()
+
+    @pytest.mark.parametrize(
+        "reconnect, check_health",
+        [
+            (lambda conn: conn.send_command("PING"), False),
+            (lambda conn: conn.connect(), True),
+        ],
+        ids=["send_command", "connect"],
+    )
+    def test_subclass_override_sees_every_connect(self, reconnect, check_health):
+        calls = []
+
+        class TracingConnection(SentinelManagedConnection):
+            def connect_check_health(
+                self, check_health=True, retry_socket_connect=True
+            ):
+                calls.append(retry_socket_connect)
+                super().connect_check_health(check_health, retry_socket_connect)
+
+        conn = self._connection(connection_class=TracingConnection)
+        connects, patch = self._record_connects()
+        try:
+            with patch:
+                reconnect(conn)
+            assert calls == [True, False]
+            assert connects == [("new-master", 6379, check_health)]
+        finally:
+            conn.disconnect()
 
 
 @pytest.mark.fixed_client
