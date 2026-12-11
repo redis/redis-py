@@ -568,14 +568,14 @@ def _get_response_callback_name(args: tuple, callbacks: Mapping) -> Any:
     ``("COMMAND", "DOCS", "get")``, uses the joined name in the caller's spelling
     (``"COMMAND DOCS"``), so the reply is parsed as for the joined form.
     ``COMMAND INFO`` keeps the ``COMMAND`` callback, which parses its reply. So does
-    any subcommand when ``callbacks`` holds a custom ``COMMAND`` callback, so that
+    any subcommand when the callback set for ``args[0]`` is a custom one, so that
     callback still gets the reply. Callers check ``len(args) > 1`` and a
     seven-character string ``args[0]`` first, so other commands skip this call.
     """
     command_name = args[0]
     if (
         command_name.upper() == "COMMAND"
-        and callbacks.get("COMMAND") in _COMMAND_CALLBACKS
+        and callbacks.get(command_name) in _COMMAND_CALLBACKS
     ):
         subcommand = str_if_bytes(args[1])
         if isinstance(subcommand, str) and subcommand.upper() != "INFO":

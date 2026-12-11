@@ -5952,6 +5952,19 @@ class TestClusterRedisCommands:
         info = await decoded_r.info("server", target_nodes=decoded_r.get_random_node())
         assert "redis_version" in info
 
+    async def test_command_subcommand_as_separate_argument_custom_callback(
+        self, r: RedisCluster
+    ) -> None:
+        # Callbacks are looked up case-sensitively here, so a callback set under
+        # "command" applies to a lowercase call.
+        r.set_response_callback(
+            "command", lambda response, **options: ("custom", response)
+        )
+        assert await r.execute_command("command", "getkeys", "set", "a", "b") == (
+            "custom",
+            [b"a"],
+        )
+
     async def _init_slowlog_test(self, r: RedisCluster, node: ClusterNode) -> str:
         slowlog_lim = await r.config_get("slowlog-log-slower-than", target_nodes=node)
         assert (
