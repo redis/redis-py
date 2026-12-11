@@ -27,13 +27,16 @@ from tests.test_scenario.scenario_monitor import (
     _mapped_slots,
     _now,
     _primaries,
+    _socket_of,
     record,
     record_relaxed,
     record_sent,
+    record_socket_state,
     record_timed_out,
     refreshing,
     relaxations,
     relaxed_connections,
+    sock_tcp_info,
     unattributed_events,
 )
 
@@ -69,6 +72,9 @@ def instrument(monkeypatch):
     original_initialize = NodesManager.initialize
     original_move_slot = NodesManager.move_slot
     original_disconnect = AbstractConnection.disconnect
+    original_send_packed_command = AbstractConnection.send_packed_command
+    original_read_response = AbstractConnection.read_response
+    original_mark_for_reconnect = AbstractConnection.mark_for_reconnect
 
     async def _connect(self):
         address = f"{self.host}:{self.port}"
@@ -88,6 +94,7 @@ def instrument(monkeypatch):
 
     async def disconnect(self, *args, **kwargs):
         if self.is_connected:
+            record_socket_state(self)
             record("drop", f"{self.host}:{self.port}")
         return await original_disconnect(self, *args, **kwargs)
 
@@ -108,34 +115,6 @@ def instrument(monkeypatch):
             record("moved", owners[0].name if owners else None)
         return await original_move_slot(self, e)
 
-    monkeypatch.setattr(Connection, "_connect", _connect)
-    monkeypatch.setattr(
-        AbstractConnection, "connect_check_health", connect_check_health
-    )
-    monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
-    monkeypatch.setattr(NodesManager, "initialize", initialize)
-    monkeypatch.setattr(NodesManager, "move_slot", move_slot)
-
-
-def instrument_notifications(monkeypatch):
-    """The async counterpart of instrument_notifications in the sync suite.
-
-    The pool handler schedules its deferred work as tasks, which inherit the
-    monitor binding of the task that scheduled them, so no hook is needed for it.
-    """
-    relaxations.clear()
-    relaxed_connections.clear()
-    original_set_tmp_settings = (
-        AsyncMaintNotificationsAbstractConnection.set_tmp_settings
-    )
-    original_send_packed_command = AbstractConnection.send_packed_command
-    original_read_response = AbstractConnection.read_response
-
-    def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
-        if tmp_relaxed_timeout != -1:
-            record_relaxed(self, tmp_relaxed_timeout)
-        return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
-
     async def send_packed_command(self, command, check_health=True):
         record_sent(self)
         try:
@@ -151,11 +130,45 @@ def instrument_notifications(monkeypatch):
             record_timed_out(self)
             raise
 
+    def mark_for_reconnect(self):
+        # A closed connection connects on its next use anyway, and a marked one
+        # reconnects once however often it is marked
+        if self.is_connected and not self.should_reconnect():
+            record("marked", f"{self.host}:{self.port}")
+        return original_mark_for_reconnect(self)
+
+    monkeypatch.setattr(Connection, "_connect", _connect)
+    monkeypatch.setattr(
+        AbstractConnection, "connect_check_health", connect_check_health
+    )
+    monkeypatch.setattr(AbstractConnection, "disconnect", disconnect)
+    monkeypatch.setattr(NodesManager, "initialize", initialize)
+    monkeypatch.setattr(NodesManager, "move_slot", move_slot)
+    monkeypatch.setattr(AbstractConnection, "send_packed_command", send_packed_command)
+    monkeypatch.setattr(AbstractConnection, "read_response", read_response)
+    monkeypatch.setattr(AbstractConnection, "mark_for_reconnect", mark_for_reconnect)
+
+
+def instrument_notifications(monkeypatch):
+    """The async counterpart of instrument_notifications in the sync suite.
+
+    The pool handler schedules its deferred work as tasks, which inherit the
+    monitor binding of the task that scheduled them, so no hook is needed for it.
+    """
+    relaxations.clear()
+    relaxed_connections.clear()
+    original_set_tmp_settings = (
+        AsyncMaintNotificationsAbstractConnection.set_tmp_settings
+    )
+
+    def set_tmp_settings(self, tmp_host_address=SENTINEL, tmp_relaxed_timeout=-1):
+        if tmp_relaxed_timeout != -1:
+            record_relaxed(self, tmp_relaxed_timeout)
+        return original_set_tmp_settings(self, tmp_host_address, tmp_relaxed_timeout)
+
     monkeypatch.setattr(
         AsyncMaintNotificationsAbstractConnection, "set_tmp_settings", set_tmp_settings
     )
-    monkeypatch.setattr(AbstractConnection, "send_packed_command", send_packed_command)
-    monkeypatch.setattr(AbstractConnection, "read_response", read_response)
 
 
 def inject_auth_outage(monkeypatch, outage: AuthOutage):
@@ -211,22 +224,40 @@ def _connections_to(client: Redis | RedisCluster, address: str) -> int:
     return sum(1 for conn in node._connections if conn.is_connected)
 
 
-def _peers(connections: list) -> dict[str, int]:
-    """Count the connections by the IP they are connected to."""
-    return dict(
-        Counter(peer for peer in (c.getpeername() for c in connections) if peer)
-    )
+def _peers(connections: list) -> tuple[dict[str, int], dict[str, int]]:
+    """Count the connections by the IP they are connected to.
+
+    Returns the sockets the server still serves, then the ones it closed (see
+    ClientSnapshot.closed_peers).
+    """
+    served: Counter[str] = Counter()
+    closed: Counter[str] = Counter()
+    for conn in connections:
+        peer = conn.getpeername()
+        if not peer:
+            continue
+        tcp = sock_tcp_info(_socket_of(conn))
+        (closed if tcp is not None and tcp.server_closed else served)[peer] += 1
+    return dict(served), dict(closed)
 
 
 def _connected_peers(client: Redis) -> frozenset[str]:
-    """The IPs the standalone client is connected to."""
+    """The IPs the standalone client is connected to, through sockets the server
+    still serves."""
     return frozenset(_snapshot(client).peers)
+
+
+def _closed_peers(client: Redis) -> dict[str, int]:
+    """The sockets the server closed that the standalone client still holds, by
+    IP."""
+    return _snapshot(client).closed_peers
 
 
 def _standalone_snapshot(client: Redis) -> ClientSnapshot:
     connections = _client_connections(client)
     endpoint = _endpoint(client)
     connected = sum(1 for conn in connections if conn.is_connected)
+    served, closed = _peers(connections)
     return ClientSnapshot(
         _now(),
         frozenset({endpoint}),
@@ -234,7 +265,8 @@ def _standalone_snapshot(client: Redis) -> ClientSnapshot:
         {endpoint: connected},
         connected,
         0,
-        _peers(connections),
+        served,
+        closed,
     )
 
 

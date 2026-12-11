@@ -25,7 +25,7 @@ from redis.asyncio.multidb.healthcheck import (
 )
 from redis.backoff import ExponentialWithJitterBackoff
 from redis.client import Redis
-from redis.exceptions import ResponseError
+from redis.exceptions import RedisClusterUnreachableError, ResponseError
 from redis.maint_notifications import EndpointType, MaintNotificationsConfig
 from redis.retry import Retry
 from tests.test_scenario.fault_injector_client import (
@@ -35,6 +35,10 @@ from tests.test_scenario.fault_injector_client import (
 
 RELAXED_TIMEOUT = 30
 CLIENT_TIMEOUT = 5
+# How many times a cluster client runs its first topology discovery. The client
+# retries no connect there, so a slow DNS lookup or a packet the network loses
+# would fail the test before any fault runs.
+FIRST_DISCOVERY_ATTEMPTS = 2
 
 DEFAULT_ENDPOINT_NAME = "m-standard"
 DEFAULT_OSS_API_ENDPOINT_NAME = "maint-notifications-oss-api"
@@ -557,6 +561,7 @@ def get_standalone_client_maint_notifications(
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
     socket_timeout: float | None = None,
     socket_connect_timeout: float | None = None,
@@ -565,6 +570,8 @@ def get_standalone_client_maint_notifications(
     """Create a Redis standalone client for the database.
 
     enable_maintenance_notifications turns maintenance notifications on or off.
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
     host_config replaces the host of the endpoint URL, for example with the
     database's DNS name.
     """
@@ -590,7 +597,7 @@ def get_standalone_client_maint_notifications(
         retry = Retry(NoBackoff(), 0)
     else:
         retry = Retry(
-            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=10
+            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=retries
         )
 
     tls_enabled = True if parsed.scheme == "rediss" else False
@@ -640,12 +647,17 @@ def get_cluster_client_maint_notifications(
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
     socket_timeout: float | None = None,
     socket_connect_timeout: float | None = None,
     dynamic_startup_nodes: bool = True,
 ):
-    """Create Redis cluster client with maintenance notifications enabled."""
+    """Create Redis cluster client with maintenance notifications enabled.
+
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
+    """
     # Get credentials from the configuration
     username = endpoints_config.get("username")
     password = endpoints_config.get("password")
@@ -668,7 +680,7 @@ def get_cluster_client_maint_notifications(
         retry = Retry(NoBackoff(), 0)
     else:
         retry = Retry(
-            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=10
+            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=retries
         )
 
     tls_enabled = True if parsed.scheme == "rediss" else False
@@ -689,22 +701,38 @@ def get_cluster_client_maint_notifications(
         endpoint_type=endpoint_type,
     )
 
-    # Create Redis cluster client with maintenance notifications config
-    client = RedisCluster(
-        host=host,
-        port=port,
-        socket_timeout=CLIENT_TIMEOUT if socket_timeout is None else socket_timeout,
-        socket_connect_timeout=CLIENT_TIMEOUT
-        if socket_connect_timeout is None
-        else socket_connect_timeout,
-        username=username,
-        password=password,
-        protocol=protocol,  # RESP3 required for push notifications
-        maint_notifications_config=maintenance_config,
-        retry=retry,
-        dynamic_startup_nodes=dynamic_startup_nodes,
-        **tls_kwargs,
-    )
+    # Create Redis cluster client with maintenance notifications config. The
+    # constructor runs the first topology discovery, so a discovery that reached no
+    # node creates the client again (see FIRST_DISCOVERY_ATTEMPTS).
+    for attempt in range(1, FIRST_DISCOVERY_ATTEMPTS + 1):
+        try:
+            client = RedisCluster(
+                host=host,
+                port=port,
+                socket_timeout=(
+                    CLIENT_TIMEOUT if socket_timeout is None else socket_timeout
+                ),
+                socket_connect_timeout=(
+                    CLIENT_TIMEOUT
+                    if socket_connect_timeout is None
+                    else socket_connect_timeout
+                ),
+                username=username,
+                password=password,
+                protocol=protocol,  # RESP3 required for push notifications
+                maint_notifications_config=maintenance_config,
+                retry=retry,
+                dynamic_startup_nodes=dynamic_startup_nodes,
+                **tls_kwargs,
+            )
+            break
+        except RedisClusterUnreachableError as e:
+            if attempt == FIRST_DISCOVERY_ATTEMPTS:
+                raise
+            logging.warning(
+                f"The first topology discovery reached no node, creating the "
+                f"client again: {e}"
+            )
     logging.info(
         "Redis cluster client created with maintenance notifications "
         f"{'enabled' if enable_maintenance_notifications else 'disabled'}"
