@@ -355,6 +355,28 @@ async def test_async_resp_read_reply_split_across_reads(parser_class, split, len
     assert await parser.read_response(disable_decoding=True) == b"next"
 
 
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("split", [3000, -3, -2, -1])
+@pytest.mark.parametrize("parser_class", [_AsyncRESP2Parser, _AsyncRESP3Parser])
+async def test_async_resp_read_large_reply_after_timeout(parser_class, split):
+    # a timeout interrupts the read, and the next read_response replays it
+    length = 70000
+    reply = bytes(range(256)) * (length // 256) + b"x" * (length % 256)
+    frame = b"$%d\r\n" % length + reply + b"\r\n"
+    split = split if split > 0 else len(frame) + split
+    stream = asyncio.StreamReader()
+    stream.feed_data(frame[:split])
+    parser = parser_class(socket_read_size=65536)
+    parser.on_connect(types.SimpleNamespace(_reader=stream, encoder=mock.Mock()))
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(parser.read_response(disable_decoding=True), 0.01)
+    stream.feed_data(frame[split:] + b"+next\r\n")
+
+    assert await parser.read_response(disable_decoding=True) == reply
+    assert await parser.read_response(disable_decoding=True) == b"next"
+
+
 # A burst of consecutive push frames ahead of a reply, far more than the default
 # recursion limit allows. Client-side cache invalidations arrive one per key, so
 # writes to many cached keys while a command is in flight queue that many frames
