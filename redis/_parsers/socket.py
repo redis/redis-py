@@ -164,13 +164,9 @@ class SocketBuffer:
                 # it in parts and slicing off the terminator copies it again
                 buffered = self.unread_bytes()
                 if buffered < length + 2:
-                    # step over the buffered part while the socket is read, so a
-                    # failed read leaves the cursor where the short path leaves it
-                    buf.seek(buffered, SEEK_CUR)
                     self._read_from_socket(
                         length=length + 2 - buffered, timeout=timeout
                     )
-                    buf.seek(-buffered, SEEK_CUR)
                 data = buf.read(length)
                 buf.seek(2, SEEK_CUR)
                 return data
