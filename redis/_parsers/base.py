@@ -41,7 +41,11 @@ from ..exceptions import (
 )
 from ..typing import EncodableT
 from .encoders import Encoder
-from .socket import SERVER_CLOSED_CONNECTION_ERROR, SocketBuffer
+from .socket import (
+    LARGE_REPLY_LENGTH,
+    SERVER_CLOSED_CONNECTION_ERROR,
+    SocketBuffer,
+)
 
 # Errors a parser can raise from the middle of a reply, after the read cursor
 # has already advanced past bytes the parser cannot re-interpret. The resume
@@ -638,6 +642,27 @@ class _AsyncRESPBase(AsyncBaseParser):
         end = self._pos + want
         if len(self._buffer) >= end:
             result = self._buffer[self._pos : end - 2]
+        elif length > LARGE_REPLY_LENGTH:
+            # read the reply and the terminator apart: slicing the terminator off
+            # copies the reply again
+            buffered = max(len(self._buffer) - self._pos, 0)
+            data = b""
+            try:
+                if buffered < length:
+                    data = await self._stream.readexactly(length - buffered)
+                    self._chunks.append(data)
+                terminator = await self._stream.readexactly(
+                    2 - max(buffered - length, 0)
+                )
+                self._chunks.append(terminator)
+            except IncompleteReadError as error:
+                raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR) from error
+            if buffered:
+                # part of the reply is buffered, after a read was interrupted
+                head = memoryview(self._buffer)[self._pos : self._pos + length]
+                result = b"".join((head, data))
+            else:
+                result = data
         else:
             tail = self._buffer[self._pos :]
             try:
