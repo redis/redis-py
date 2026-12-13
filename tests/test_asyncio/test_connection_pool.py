@@ -1252,12 +1252,12 @@ class TestConnectionPoolURLParsing:
         pool = redis.ConnectionPool.from_url("redis://localhost/1?is_master=0")
         assert pool.connection_class == redis.Connection
         assert_kwargs_subset(
-            pool.connection_kwargs,{"host": "localhost", "db": 1, "is_master": False}
+            pool.connection_kwargs, {"host": "localhost", "db": 1, "is_master": False}
         )
         pool = redis.ConnectionPool.from_url("redis://localhost/1?is_master=false")
         assert pool.connection_class == redis.Connection
         assert_kwargs_subset(
-            pool.connection_kwargs,{"host": "localhost", "db": 1, "is_master": False}
+            pool.connection_kwargs, {"host": "localhost", "db": 1, "is_master": False}
         )
 
 
