@@ -1086,9 +1086,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         command_packer: Callable[[], None] | None = None,
         event_dispatcher: EventDispatcher | None = None,
         maint_notifications_config: MaintNotificationsConfig | None = None,
-        maint_notifications_pool_handler: (
-            MaintNotificationsPoolHandler | None
-        ) = None,
+        maint_notifications_pool_handler: MaintNotificationsPoolHandler | None = None,
         maintenance_state: "MaintenanceState" = MaintenanceState.NONE,
         maintenance_notification_hash: int | None = None,
         orig_host_address: str | None = None,
