@@ -435,6 +435,26 @@ def test_ckquorum(sentinel):
     assert resp is True
 
 
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("decode_responses", [False, True])
+def test_ckquorum_status_reply(decode_responses):
+    reply = b"OK 3 usable Sentinels. Quorum and failover authorization can be reached"
+    with Sentinel(
+        [("localhost", 26379)], sentinel_kwargs={"decode_responses": decode_responses}
+    ) as sentinel:
+        client = sentinel.sentinels[0]
+        conn = client.connection_pool.make_connection()
+        conn.send_command = mock.Mock()
+        conn.read_response = mock.Mock(return_value=conn.encoder.decode(reply))
+        with mock.patch.object(client, "connection", conn):
+            assert sentinel.sentinel_ckquorum("mymaster") is True
+            assert client.sentinel_ckquorum("mymaster") is True
+
+            conn.read_response.side_effect = exceptions.ResponseError("NOQUORUM")
+            with pytest.raises(exceptions.ResponseError, match="NOQUORUM"):
+                sentinel.sentinel_ckquorum("mymaster")
+
+
 @pytest.mark.onlynoncluster
 def test_flushconfig(sentinel):
     resp = sentinel.sentinel_flushconfig()

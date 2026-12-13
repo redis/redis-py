@@ -213,7 +213,7 @@ _RedisCallbacks = {
     "SCRIPT FLUSH": bool_ok,
     "SCRIPT KILL": bool_ok,
     "SCRIPT LOAD": str_if_bytes,
-    "SENTINEL CKQUORUM": bool_ok,
+    "SENTINEL CKQUORUM": lambda r, **kwargs: str_if_bytes(r).partition(" ")[0] == "OK",
     "SENTINEL FAILOVER": bool_ok,
     "SENTINEL FLUSHCONFIG": bool_ok,
     "SENTINEL GET-MASTER-ADDR-BY-NAME": parse_sentinel_get_master,
