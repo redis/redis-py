@@ -369,7 +369,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         ssl_ciphers: str | None = None,
         max_connections: int | None = None,
         single_connection_client: bool = False,
-        health_check_interval: int = 0,
+        health_check_interval: float = 0,
         client_name: str | None = None,
         lib_name: str | object | None = SENTINEL,
         lib_version: str | object | None = SENTINEL,
