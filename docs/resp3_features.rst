@@ -65,20 +65,24 @@ Push notifications
 
 Push notifications are a way that redis sends out of band data. The RESP 3 protocol includes a `push type <https://github.com/redis/redis-specifications/blob/master/protocol/RESP3.md#push-type>`_ that allows our client to intercept these out of band messages. By default, clients will log simple messages, but redis-py includes the ability to bring your own function processor.
 
-This means that should you want to perform something, on a given push notification, you specify a function during the connection, as per this examples:
+Pass a custom push handler to ``pubsub()`` to inspect incoming notifications.
+With the default ``decode_responses=False``, the message type and payload are bytes.
 
 .. code:: python
 
-    >> from redis import Redis
-    >>
-    >> def our_func(message):
-    >>    if message.find("This special thing happened"):
-    >>        raise IOError("This was the message: \n" + message)
-    >>
-    >> r = Redis(protocol=3)
-    >> p = r.pubsub(push_handler_func=our_func)
+    from redis import Redis
 
-In the example above, upon receipt of a push notification, rather than log the message, in the case where specific text occurs, an IOError is raised. This example, highlights how one could start implementing a customized message handler.
+    def on_push(message):
+        if message[0] == b"message" and b"This special thing happened" in message[2]:
+            print("Received:", message[2])
+        return message
+
+    r = Redis(protocol=3)
+    p = r.pubsub(push_handler_func=on_push)
+
+The handler checks the payload of ordinary channel messages only. This skips
+subscription acknowledgements, whose third element is a subscription count.
+Returning the original list lets PubSub continue processing the notification.
 
 Client-side caching
 -------------------
