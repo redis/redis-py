@@ -129,6 +129,7 @@ from .._parsers import (
     _AsyncHiredisParser,
     _AsyncRESP2Parser,
     _AsyncRESP3Parser,
+    _AsyncRESPBase,
 )
 
 # ``SYM_STAR`` and ``SYM_DOLLAR`` are deprecated: nothing in this library uses them any
@@ -1681,10 +1682,13 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
                             if _block_time is not None:
                                 self._active_read_block_end = None
                 else:
+                    # The read returns None when this timeout expires and the
+                    # next one parses the reply again, so it must not yield.
                     async with timeout_context:
                         response = await self._read_response_from_parser(
                             disable_decoding=disable_decoding,
                             push_request=push_request,
+                            may_yield=False,
                         )
             else:
                 response = await self._read_response_from_parser(
@@ -1747,8 +1751,13 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         return response
 
     async def _read_response_from_parser(
-        self, disable_decoding: bool = False, push_request: bool | None = False
+        self,
+        disable_decoding: bool = False,
+        push_request: bool | None = False,
+        may_yield: bool = True,
     ):
+        if isinstance(self._parser, _AsyncRESPBase):
+            self._parser.may_yield = may_yield
         if check_protocol_version(self.protocol, 3):
             return await self._parser.read_response(
                 disable_decoding=disable_decoding, push_request=push_request
