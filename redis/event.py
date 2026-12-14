@@ -710,10 +710,12 @@ class RegisterReAuthForPubSub(EventListenerInterface):
         pubsub = self._pubsub() if self._pubsub is not None else None
         with self._connection_lock:
             if self._owns_connection(pubsub):
-                self._connection.send_command(
-                    "AUTH", token.try_get("oid"), token.get_value()
-                )
                 try:
+                    # The send can raise an auth error too: an overdue health
+                    # check sends a PING first
+                    self._connection.send_command(
+                        "AUTH", token.try_get("oid"), token.get_value()
+                    )
                     self._connection.read_response()
                 except _AUTH_ERRORS:
                     # Closed, not kept as other connections are after an auth
@@ -734,10 +736,12 @@ class RegisterReAuthForPubSub(EventListenerInterface):
         pubsub = self._pubsub() if self._pubsub is not None else None
         async with self._connection_lock:
             if self._owns_connection(pubsub):
-                await self._connection.send_command(
-                    "AUTH", token.try_get("oid"), token.get_value()
-                )
                 try:
+                    # The send can raise an auth error too: an overdue health
+                    # check sends a PING first
+                    await self._connection.send_command(
+                        "AUTH", token.try_get("oid"), token.get_value()
+                    )
                     await self._connection.read_response()
                 except _AUTH_ERRORS:
                     # Closed, not kept as other connections are after an auth

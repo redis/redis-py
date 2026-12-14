@@ -1314,3 +1314,56 @@ class TestAuthErrorKeepsTheSocket:
         finally:
             await p.aclose()
             await client.aclose()
+
+    async def test_pubsub_auth_closes_the_socket_when_its_health_check_fails(
+        self, request, r, user
+    ):
+        """
+        The AUTH send runs an overdue health check first. A PING that gets an
+        auth error closes the subscribed socket too, so no handshake runs on it.
+        """
+        client = self._client(
+            request,
+            username=user,
+            password="secret",
+            protocol=3,
+            health_check_interval=1,
+        )
+        p = client.pubsub()
+        try:
+            await p.subscribe("auth-error-channel")
+            message = await p.get_message(timeout=1)
+            assert message["type"] == "subscribe"
+            listener = RegisterReAuthForPubSub()
+            # As listen() sets it up for a streaming credential provider
+            listener._connection = p.connection
+            listener._connection_pool = client.connection_pool
+            listener._client_type = ClientType.ASYNC
+            listener._connection_lock = p._lock
+            listener._pubsub = weakref.ref(p)
+            token = SimpleToken("secret", -1, time.time() * 1000, {"oid": user})
+            connection = p.connection
+
+            async def ping_gets_noauth():
+                # As read_response does for the reply of an expired session
+                connection._needs_auth = True
+                raise AuthenticationError("NOAUTH Authentication required.")
+
+            connection.next_health_check = 0
+            with patch.object(connection, "_send_ping", side_effect=ping_gets_noauth):
+                with pytest.raises(AuthenticationError):
+                    await listener._re_auth_async(token)
+
+            assert not connection.is_connected
+            deadline = time.monotonic() + 5
+            while (await r.pubsub_numsub("auth-error-channel"))[0][1] != 0:
+                assert time.monotonic() < deadline
+                await async_sleep(0.01)
+
+            # The next read reconnects and subscribes again
+            message = await p.get_message(timeout=1)
+            assert message["type"] == "subscribe"
+            assert (await r.pubsub_numsub("auth-error-channel"))[0][1] == 1
+        finally:
+            await p.aclose()
+            await client.aclose()
