@@ -81,7 +81,7 @@ With the default ``decode_responses=False``, the message type and payload are by
     p = r.pubsub(push_handler_func=on_push)
 
 The handler checks the payload of ordinary channel messages only. This skips
-subscription acknowledgements, whose third element is a subscription count.
+subscription acknowledgments, whose third element is a subscription count.
 Returning the original list lets PubSub continue processing the notification.
 
 Client-side caching
