@@ -46,6 +46,7 @@ from redis.cluster import (
     parse_cluster_shards,
     parse_cluster_shards_unified,
     parse_cluster_shards_with_str_keys,
+    parse_cluster_slot_stats_result,
 )
 from redis.cache import CacheConfig
 from redis.commands.cluster import ClusterMultiKeyCommands
@@ -2262,6 +2263,112 @@ class TestClusterRedisCommands:
             for i in range(0, len(res) - 1, 2):
                 assert res[i][b"node"] == res[i + 1][b"node"]
 
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.2.0")
+    def test_cluster_slot_stats_slotsrange(self, r):
+        key = "{slot-stats}key"
+        slot = r.keyslot(key)
+        r.set(key, "value")
+
+        # Each primary reports the slots it serves; the replies are put back in
+        # slot order
+        stats = r.cluster_slot_stats(
+            start_slot=0, end_slot=REDIS_CLUSTER_HASH_SLOTS - 1
+        )
+
+        assert list(stats) == list(range(REDIS_CLUSTER_HASH_SLOTS))
+        assert stats[slot]["key-count"] == 1
+        assert r.cluster_slot_stats(start_slot=slot, end_slot=slot) == {
+            slot: stats[slot]
+        }
+
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.2.0")
+    def test_cluster_slot_stats_orderby(self, r):
+        # A slot on every shard, holding 1, 2, 3, ... keys
+        expected = []
+        for count, key in enumerate(_keys_on_every_shard(r, "slot-stats"), start=1):
+            r.mset({f"{key}{index}": index for index in range(count)})
+            expected.insert(0, (r.keyslot(key), count))
+        used = {slot for slot, _ in expected}
+        empty = [slot for slot in range(REDIS_CLUSTER_HASH_SLOTS) if slot not in used]
+
+        # Each shard answers with its own best slots; they are merged and cut to the
+        # limit, as one node serving every slot would answer
+        top = r.cluster_slot_stats(orderby="key-count", limit=len(expected) - 1)
+        assert _slot_key_counts(top) == expected[:-1]
+        bottom = r.cluster_slot_stats(orderby="key-count", limit=2, asc=True)
+        assert _slot_key_counts(bottom) == [(empty[0], 0), (empty[1], 0)]
+        every_slot = r.cluster_slot_stats(orderby="key-count")
+        assert len(every_slot) == REDIS_CLUSTER_HASH_SLOTS
+        assert _slot_key_counts(every_slot)[: len(expected)] == expected
+
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.2.0")
+    def test_cluster_slot_stats_same_reply_in_every_mode(self, request, r):
+        # A slot on every shard, holding 1, 2, 3, ... keys
+        expected = {}
+        for count, key in enumerate(_keys_on_every_shard(r, "slot-stats"), start=1):
+            r.mset({f"{key}{index}": index for index in range(count)})
+            expected[r.keyslot(key)] = count
+
+        url = request.config.getoption("--redis-url")
+        replies = []
+        for mode in _SLOT_STATS_MODES:
+            with RedisCluster.from_url(url, **mode) as client:
+                slot_range = client.cluster_slot_stats(
+                    start_slot=0, end_slot=REDIS_CLUSTER_HASH_SLOTS - 1
+                )
+                top = client.cluster_slot_stats(
+                    orderby="key-count", limit=len(expected)
+                )
+            # The order of the slots is part of the reply, so compare the items
+            replies.append((list(slot_range.items()), list(top.items())))
+
+        slot_range, top = replies[0]
+        assert all(isinstance(name, str) for _, stats in slot_range for name in stats)
+        assert [(slot, stats["key-count"]) for slot, stats in top] == sorted(
+            expected.items(), key=lambda entry: (-entry[1], entry[0])
+        )
+        for mode, reply in zip(_SLOT_STATS_MODES[1:], replies[1:]):
+            assert reply == replies[0], mode
+
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.2.0")
+    def test_cluster_slot_stats_target_nodes(self, r):
+        key = "{slot-stats}key"
+        r.set(key, "value")
+        node = r.get_node_from_key(key)
+
+        stats = r.cluster_slot_stats(orderby="key-count", limit=1, target_nodes=node)
+        assert _slot_key_counts(stats) == [(r.keyslot(key), 1)]
+        served = r.cluster_slot_stats(orderby="key-count", target_nodes=node)
+        assert set(served) == {
+            slot
+            for slot in range(REDIS_CLUSTER_HASH_SLOTS)
+            if r.nodes_manager.get_node_from_slot(slot).name == node.name
+        }
+
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.2.0")
+    def test_cluster_slot_stats_server_errors(self, r):
+        with pytest.raises(ResponseError):
+            r.cluster_slot_stats(start_slot=5, end_slot=1)
+        with pytest.raises(ResponseError):
+            r.cluster_slot_stats(orderby="no-such-statistic")
+
+    def test_cluster_slot_stats_invalid_arguments(self, r):
+        with pytest.raises(DataError):
+            r.cluster_slot_stats()
+        with pytest.raises(DataError):
+            r.cluster_slot_stats(start_slot=0)
+        with pytest.raises(DataError):
+            r.cluster_slot_stats(start_slot=0, end_slot=1, orderby="key-count")
+        with pytest.raises(DataError):
+            r.cluster_slot_stats(start_slot=0, end_slot=1, limit=1)
+        with pytest.raises(DataError):
+            r.cluster_slot_stats(start_slot=0, end_slot=1, asc=True)
+
     def test_cluster_flshslots_not_implemented(self, r):
         with pytest.raises(NotImplementedError):
             r.cluster_flushslots()
@@ -4310,6 +4417,25 @@ class TestStaticMetadataRouting:
 def _route_by_live_tips(r, monkeypatch):
     """Route ``r`` by the tips of the connected server instead of the shipped records."""
     monkeypatch.setattr(r, "_policy_resolver", DynamicPolicyResolver(r.commands_parser))
+
+
+def _slot_key_counts(stats):
+    """The ``(slot, key-count)`` of each slot of a CLUSTER SLOT-STATS reply, in order."""
+    return [(slot, statistics["key-count"]) for slot, statistics in stats.items()]
+
+
+# Every ``protocol`` and ``legacy_responses`` combination, with and without
+# ``decode_responses``. ``protocol`` is left out for the default.
+_SLOT_STATS_MODES = [
+    {
+        **({} if protocol is None else {"protocol": protocol}),
+        "legacy_responses": legacy_responses,
+        "decode_responses": decode_responses,
+    }
+    for protocol in (2, 3, None)
+    for legacy_responses in (True, False)
+    for decode_responses in (False, True)
+]
 
 
 def _keys_on_every_shard(r, prefix):
@@ -11298,3 +11424,55 @@ def test_cluster_shards_slots_shape_is_protocol_agnostic():
     assert parse_cluster_shards([]) == []
     assert parse_cluster_shards_unified([]) == []
     assert parse_cluster_shards_with_str_keys([]) == []
+
+
+def test_cluster_slot_stats_merge_orders_like_one_node():
+    """The replies of several primaries merge into what one node serving every slot
+    would return: by the statistic, ties in slot order, cut to the limit."""
+    res = {
+        "node-a": {5: {"key-count": 2}, 1: {"key-count": 1}, 0: {"key-count": 0}},
+        "node-b": {7: {"key-count": 2}, 9: {"key-count": 1}, 3: {"key-count": 0}},
+    }
+
+    descending = parse_cluster_slot_stats_result(
+        "CLUSTER SLOT-STATS", res, orderby="key-count", limit=4, asc=False
+    )
+    assert list(descending.items()) == [
+        (5, {"key-count": 2}),
+        (7, {"key-count": 2}),
+        (1, {"key-count": 1}),
+        (9, {"key-count": 1}),
+    ]
+    # The server matches the statistic name case-insensitively
+    ascending = parse_cluster_slot_stats_result(
+        "CLUSTER SLOT-STATS", res, orderby="KEY-COUNT", limit=3, asc=True
+    )
+    assert list(ascending) == [0, 3, 1]
+    every_slot = parse_cluster_slot_stats_result(
+        "CLUSTER SLOT-STATS", res, orderby=b"key-count", limit=None, asc=False
+    )
+    assert list(every_slot) == [5, 7, 1, 9, 0, 3]
+
+
+def test_cluster_slot_stats_merge_puts_a_slot_range_in_slot_order():
+    res = {
+        "node-b": {10923: {"key-count": 0}, 10924: {"key-count": 1}},
+        "node-a": {5460: {"key-count": 3}, 5461: {"key-count": 0}},
+    }
+
+    merged = parse_cluster_slot_stats_result("CLUSTER SLOT-STATS", res)
+    assert list(merged.items()) == [
+        (5460, {"key-count": 3}),
+        (5461, {"key-count": 0}),
+        (10923, {"key-count": 0}),
+        (10924, {"key-count": 1}),
+    ]
+
+    # A single node's reply is returned as the server sent it
+    reply = {7: {"key-count": 0}, 3: {"key-count": 0}}
+    assert (
+        parse_cluster_slot_stats_result(
+            "CLUSTER SLOT-STATS", {"node-a": reply}, orderby="key-count"
+        )
+        is reply
+    )
