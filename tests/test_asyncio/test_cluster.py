@@ -13818,3 +13818,107 @@ class TestClusterPubSubWithMocks:
         second = pubsub._get_node_pubsub(node)
 
         assert first is second
+
+    async def test_on_connect_replays_only_channels_and_patterns(self) -> None:
+        """
+        A reconnect of the cluster-level connection must replay channels and
+        patterns, but never shard channels: SSUBSCRIBE is sent on the
+        per-node pubsubs, which replay their own shard channels on their own
+        reconnects. Replaying them here re-sends SSUBSCRIBE on per-node
+        connections that did not reconnect, and takes _shard_state_lock
+        while the re-auth path holds _lock (see #4716).
+        """
+        cluster = Mock()
+        pubsub = self._make_pubsub(cluster)
+        pubsub.channels = {"foo": None}
+        pubsub.patterns = {"foo*": None}
+        pubsub.shard_channels = {b"shard-foo": None}
+        pubsub.pending_unsubscribe_shard_channels = {b"shard-foo"}
+
+        real_lock = pubsub._shard_state_lock
+        acquired = []
+
+        class _ReportingAsyncLock:
+            """Delegates to the real asyncio.Lock, recording every acquire."""
+
+            async def acquire(self):
+                acquired.append(True)
+                await real_lock.acquire()
+
+            def release(self):
+                real_lock.release()
+
+            def locked(self):
+                return real_lock.locked()
+
+            async def __aenter__(self):
+                await self.acquire()
+                return True
+
+            async def __aexit__(self, *exc_info):
+                self.release()
+
+        pubsub._shard_state_lock = _ReportingAsyncLock()
+        pubsub.subscribe = mock.AsyncMock()
+        pubsub.psubscribe = mock.AsyncMock()
+        pubsub.ssubscribe = mock.AsyncMock()
+
+        await pubsub.on_connect(connection=None)
+
+        pubsub.subscribe.assert_awaited_once()
+        pubsub.psubscribe.assert_awaited_once()
+        pubsub.ssubscribe.assert_not_awaited()
+        assert acquired == [], "on_connect took _shard_state_lock"
+        # Shard subscriptions live on the per-node pubsubs, so the
+        # cluster-level mirror - and a pending unsubscribe - survives a
+        # cluster-level reconnect.
+        assert pubsub.shard_channels == {b"shard-foo": None}
+        assert pubsub.pending_unsubscribe_shard_channels == {b"shard-foo"}
+
+    async def test_aclose_completes_while_reauth_reconnects(self) -> None:
+        """
+        aclose() must finish while a token rotation reconnects the
+        cluster-level connection. Before the fix, the reconnect replayed
+        shard channels through on_connect -> ssubscribe, which waits for
+        _shard_state_lock while the re-auth holds _lock, and aclose() holds
+        _shard_state_lock while waiting for _lock: a deadlock (see #4716).
+        """
+        cluster = Mock()
+        pubsub = self._make_pubsub(cluster)
+        pubsub.channels = {"foo": None}
+        pubsub.patterns = {"foo*": None}
+        pubsub.shard_channels = {b"shard-foo": None}
+        pubsub.subscribe = mock.AsyncMock()
+        pubsub.psubscribe = mock.AsyncMock()
+        # Mirror the real ClusterPubSub.ssubscribe's lock discipline: it
+        # takes _shard_state_lock. A plain AsyncMock would return at once
+        # and hide the deadlock this test guards against.
+        ssubscribe_calls = []
+
+        async def _fake_ssubscribe(*args, **kwargs):
+            ssubscribe_calls.append((args, kwargs))
+            async with pubsub._shard_state_lock:
+                pass
+
+        pubsub.ssubscribe = mock.AsyncMock(side_effect=_fake_ssubscribe)
+
+        # Stand in for RegisterReAuthForPubSub._re_auth_async, which holds
+        # _lock while AUTH reconnects and runs the on_connect callback.
+        await pubsub._lock.acquire()
+        try:
+            aclose_task = asyncio.create_task(pubsub.aclose())
+            # aclose() must reach _shard_state_lock, then block on _lock.
+            async with async_timeout(5):
+                while not pubsub._shard_state_lock.locked():
+                    await asyncio.sleep(0.01)
+            # The reconnect replays channels and patterns only: it must not
+            # wait for _shard_state_lock, so it finishes while aclose() is
+            # parked on _lock. Without the fix, on_connect reaches
+            # ssubscribe, which waits for _shard_state_lock held by aclose(),
+            # while aclose() waits for _lock: this times out.
+            await asyncio.wait_for(pubsub.on_connect(None), timeout=5)
+            assert ssubscribe_calls == []
+        finally:
+            pubsub._lock.release()
+        await asyncio.wait_for(aclose_task, timeout=5)
+        assert aclose_task.done() and not aclose_task.cancelled()

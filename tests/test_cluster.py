@@ -9634,6 +9634,59 @@ class TestClusterPubSubWithMocks:
         assert acquired, "reset() waits for _lock while holding _shard_state_lock"
         assert not resetter.is_alive()
 
+    def test_on_connect_replays_only_channels_and_patterns(self):
+        """
+        A reconnect of the cluster-level connection must replay channels and
+        patterns, but never shard channels: SSUBSCRIBE is sent on the
+        per-node pubsubs, which replay their own shard channels on their own
+        reconnects. Replaying them here re-sends SSUBSCRIBE on per-node
+        connections that did not reconnect, and takes _shard_state_lock
+        while the re-auth path holds _lock (see #4716).
+        """
+        cluster = Mock()
+        pubsub = self._make_pubsub(cluster)
+        pubsub.channels = {"foo": None}
+        pubsub.patterns = {"foo*": None}
+        pubsub.shard_channels = {b"shard-foo": None}
+        pubsub.pending_unsubscribe_shard_channels = {b"shard-foo"}
+
+        real_lock = pubsub._shard_state_lock
+        acquired = []
+
+        class _ReportingLock:
+            """Delegates to the real RLock, recording every acquire."""
+
+            def acquire(self, *args, **kwargs):
+                acquired.append(True)
+                return real_lock.acquire(*args, **kwargs)
+
+            def release(self):
+                real_lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return True
+
+            def __exit__(self, *exc_info):
+                self.release()
+
+        pubsub._shard_state_lock = _ReportingLock()
+        pubsub.subscribe = Mock()
+        pubsub.psubscribe = Mock()
+        pubsub.ssubscribe = Mock()
+
+        pubsub.on_connect(connection=None)
+
+        pubsub.subscribe.assert_called_once()
+        pubsub.psubscribe.assert_called_once()
+        pubsub.ssubscribe.assert_not_called()
+        assert acquired == [], "on_connect took _shard_state_lock"
+        # Shard subscriptions live on the per-node pubsubs, so the
+        # cluster-level mirror - and a pending unsubscribe - survives a
+        # cluster-level reconnect.
+        assert pubsub.shard_channels == {b"shard-foo": None}
+        assert pubsub.pending_unsubscribe_shard_channels == {b"shard-foo"}
+
 
 @pytest.mark.onlycluster
 class TestClusterPubSubObject:
