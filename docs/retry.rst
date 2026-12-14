@@ -34,8 +34,12 @@ list of names from :mod:`redis.exceptions` (for example
 ``redis://localhost?retry_on_error=ConnectionError,TimeoutError``).
 
 
-If no ``retry`` is provided, a default one is created with  :class:`~.ExponentialWithJitterBackoff` as backoff strategy
-and 3 retries.
+If no ``retry`` is provided to ``Redis(...)``, a default one is created with :class:`~.ExponentialWithJitterBackoff`
+as backoff strategy and 10 retries. This default only applies when ``Redis(...)`` creates the connection pool itself.
+A client created with ``Redis.from_url()`` or with a ``connection_pool`` uses the retry configuration of the pool.
+When the pool was created without ``retry``, its connections do not retry: they use ``Retry(NoBackoff(), 0)``,
+or ``Retry(NoBackoff(), 1)`` when ``retry_on_error`` is set.
+To configure retries for such a client, pass ``retry`` to ``Redis.from_url()`` or to the connection pool.
 
 
 Opt-in retryability checker

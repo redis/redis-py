@@ -458,6 +458,12 @@ class AbstractHealthCheckPolicy(HealthCheckPolicy):
                     # drops, so without this the probe would speak plaintext
                     # to a TLS port and mark a healthy database unavailable.
                     filtered_kwargs["ssl"] = True
+                if conn_kwargs.get("path"):
+                    # Unix sockets are carried as path=... with
+                    # connection_class=UnixDomainSocketConnection, neither of
+                    # which survives the filter; without this the probe would
+                    # connect to localhost:6379 instead of the socket.
+                    filtered_kwargs["unix_socket_path"] = conn_kwargs["path"]
                 filtered_kwargs["maint_notifications_config"] = (
                     self._probe_maint_notifications_config(db_id, database.client)
                 )

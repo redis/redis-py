@@ -494,7 +494,8 @@ class AsyncOSSMaintNotificationsHandler:
     Cluster-wide handler for OSS (open-source) cluster maintenance notifications.
 
     Reacts to SMIGRATED (slot migration completed) push notifications and
-    triggers topology re-initialization via nodes_manager.initialize().
+    triggers topology re-initialization via the client's _refresh_topology(),
+    which runs nodes_manager.initialize() and repoints the commands parser.
 
     Lock discipline: _lock is held across the whole pool mutation, including
     await initialize(), so the topology refresh and the subsequent connection
@@ -637,8 +638,11 @@ class AsyncOSSMaintNotificationsHandler:
                             (dest_host, int(dest_port))
                         )
             # Updates the cluster slots cache with the new slots mapping
-            # This will also update the nodes cache with the new nodes mapping
-            await self.cluster_client.nodes_manager.initialize(
+            # This will also update the nodes cache with the new nodes mapping,
+            # and point the commands parser at a node of the new topology: the
+            # parser asks its node for the keys of commands like XREAD, and the
+            # maintenance may have removed the node it asked so far
+            await self.cluster_client._refresh_topology(
                 additional_startup_nodes_info=additional_startup_nodes_info,
             )
 
