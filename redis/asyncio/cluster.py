@@ -130,6 +130,7 @@ from redis.commands.metadata import (
     _block_time_seconds,
 )
 from redis.commands.policies import AsyncPolicyResolver, AsyncStaticPolicyResolver
+from redis.connection import _builtin_connect_func
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
 from redis.credentials import CredentialProvider
 from redis.driver_info import DriverInfo, resolve_driver_info
@@ -141,6 +142,7 @@ from redis.event import (
     _log_re_auth_failure,
 )
 from redis.exceptions import (
+    _AUTH_ERRORS,
     AskError,
     AuthenticationError,
     AuthorizationError,
@@ -736,8 +738,10 @@ class RedisCluster(
             )
 
         if read_from_replicas or load_balancing_strategy:
-            # Call our on_connect function to configure READONLY mode
-            kwargs["redis_connect_func"] = self.on_connect
+            # Call our on_connect function to configure READONLY mode. Only
+            # redis-py's own handshake and READONLY run then, so an auth error
+            # from them keeps the socket, as after the default handshake.
+            kwargs["redis_connect_func"] = _builtin_connect_func(self.on_connect)
 
         if retry:
             self.retry = _to_async_retry(retry)
@@ -1435,7 +1439,7 @@ class RedisCluster(
             replies[index] = reply
         for index, ((_, slot_args, _, keys), reply) in enumerate(zip(splits, replies)):
             if isinstance(reply, self.ERRORS_ALLOW_RETRY) and not isinstance(
-                reply, self.NOT_NODE_FAILURE_ERRORS
+                reply, self.NOT_RETRYABLE_ERRORS
             ):
                 nodes[index] = None
                 try:
@@ -2131,7 +2135,7 @@ class RedisCluster(
                     error=e,
                 )
                 raise
-            except AuthenticationError as e:
+            except _AUTH_ERRORS as e:
                 # Rejected or expired credentials are not a node failure:
                 # recycling the node's connections or refreshing the topology
                 # cannot repair them, so re-raise without either.
@@ -3038,7 +3042,8 @@ class ClusterNode:
 
         A free connection whose AUTH fails keeps ``token`` pending, like an
         in-use one. The first error is raised after every connection is
-        handled, an ``AuthenticationError`` first.
+        handled, an ``AuthenticationError`` or ``ExternalAuthProviderError``
+        first.
         """
         auth_error = None
         first_error = None
@@ -3059,11 +3064,12 @@ class ClusterNode:
                 # This AUTH replaces any deferred one, so the prepare below
                 # does not send that one first
                 conn.set_re_auth_token(None)
-                if conn.should_reconnect() or not conn.is_connected:
-                    # Not connected, or marked for reconnect: it authenticates
+                if conn.should_reconnect() or not conn.is_connected or conn._needs_auth:
+                    # Not connected, marked for reconnect, or due to run the
+                    # handshake again after an auth error: it authenticates
                     # with fresh credentials when it (re)connects on acquire,
-                    # and opening a socket here only to authenticate could
-                    # raise and stop the token renewal
+                    # and opening a socket or running the handshake here only
+                    # to authenticate could raise and stop the token renewal
                     continue
                 try:
                     # A connection the server has closed, or a dirty one, is
@@ -3089,11 +3095,9 @@ class ClusterNode:
                     await conn.retry.call_with_retry(
                         lambda: conn.read_response(),
                         lambda error: self._mock(error),
-                        is_retryable=lambda error: not isinstance(
-                            error, AuthenticationError
-                        ),
+                        is_retryable=lambda error: not isinstance(error, _AUTH_ERRORS),
                     )
-                except AuthenticationError as e:
+                except _AUTH_ERRORS as e:
                     conn.set_re_auth_token(token)
                     if auth_error is None:
                         auth_error = e
@@ -3807,7 +3811,9 @@ class NodesManager:
                 # invalid credentials - AuthenticationError and
                 # AuthorizationError subclass ConnectionError but cannot be
                 # repaired by a failover) must keep surfacing as a plain
-                # RedisClusterException.
+                # RedisClusterException. An ExternalAuthProviderError means the
+                # auth provider failed, which can recover, so it is reported
+                # as unreachable.
                 try:
                     if isinstance(
                         exception, (ConnectionError, TimeoutError, OSError)
@@ -4433,7 +4439,8 @@ class PipelineStrategy(AbstractStrategy):
         times as ``retry`` allows, with the backoff delay before each attempt
         and a fixed 0.25 seconds first after CLUSTERDOWN or an uncovered slot.
         Every retried error asks for a topology refresh, which the next attempt
-        runs once due. NOT_NODE_FAILURE_ERRORS are raised at once. Out of
+        runs once due, unless it is one of NOT_NODE_FAILURE_ERRORS.
+        NOT_RETRYABLE_ERRORS are raised at once. Out of
         retries, the last error is raised, as RedisClusterUnreachableError when
         the last refresh reached no node; a refresh that reached no node since
         an attempt failed ends the retries the same way.
@@ -4484,7 +4491,7 @@ class PipelineStrategy(AbstractStrategy):
                         allow_redirections=allow_redirections,
                     )
 
-                except RedisCluster.NOT_NODE_FAILURE_ERRORS:
+                except RedisCluster.NOT_RETRYABLE_ERRORS:
                     raise
                 except (*RedisCluster.ERRORS_ALLOW_RETRY, ReadOnlyError) as e:
                     if isinstance(e, ReadOnlyError) and not getattr(
@@ -4495,9 +4502,13 @@ class PipelineStrategy(AbstractStrategy):
                         # Try again with the new cluster setup. All other errors
                         # should be raised.
                         retry_attempts -= 1
-                        # Refresh the topology on the next attempt, without
-                        # closing the connections of the shared client
-                        self._pipe.cluster_client._request_refresh()
+                        if not isinstance(e, RedisCluster.NOT_NODE_FAILURE_ERRORS):
+                            # Refresh the topology on the next attempt, without
+                            # closing the connections of the shared client. A
+                            # retried error that is not a node failure, such as
+                            # an ExternalAuthProviderError, asks for none: a
+                            # refresh cannot repair it.
+                            self._pipe.cluster_client._request_refresh()
                         failure_count += 1
                         last_error = e
                         last_refresh_at = nodes_manager._last_refresh_at
@@ -5256,6 +5267,9 @@ class TransactionStrategy(AbstractStrategy):
                 is_retryable=RedisCluster._is_retryable_cluster_error,
                 with_failure_count=True,
             )
+        except _AUTH_ERRORS:
+            await self._disconnect_after_auth_error_while_watching()
+            raise
         except (ConnectionError, TimeoutError) as e:
             nodes_manager = self._pipe.cluster_client.nodes_manager
             raise _error_to_raise(nodes_manager._last_refresh_unreachable_args, e)
@@ -5383,8 +5397,12 @@ class TransactionStrategy(AbstractStrategy):
 
         # WATCH is requested before the first attempt, but only a reply
         # establishes the protection that a retry must not silently discard.
-        if self._watch_acknowledged or isinstance(
-            error, self.SLOT_REDIRECT_ERRORS + self.CONNECTION_ERRORS
+        # An error that is not a node failure, such as a retried
+        # ExternalAuthProviderError, keeps the connection: the retry runs the
+        # handshake again on it.
+        if self._watch_acknowledged or (
+            isinstance(error, self.SLOT_REDIRECT_ERRORS + self.CONNECTION_ERRORS)
+            and not isinstance(error, RedisCluster.NOT_NODE_FAILURE_ERRORS)
         ):
             if self._transaction_connection and self._transaction_node:
                 # Disconnect and release back to pool. The socket is discarded,
@@ -5479,12 +5497,26 @@ class TransactionStrategy(AbstractStrategy):
                 is_retryable=RedisCluster._is_retryable_cluster_error,
                 with_failure_count=True,
             )
+        except _AUTH_ERRORS:
+            await self._disconnect_after_auth_error_while_watching()
+            raise
         except (ConnectionError, TimeoutError) as e:
             nodes_manager = self._pipe.cluster_client.nodes_manager
             raise _error_to_raise(nodes_manager._last_refresh_unreachable_args, e)
         finally:
             # The error of a retried attempt serves the run's next attempt only
             self._retrying = None
+
+    async def _disconnect_after_auth_error_while_watching(self) -> None:
+        """
+        An auth error keeps the socket, so the handshake runs again on it.
+        While keys are watched it does not: the WATCH is dropped with the
+        socket, as for other connection errors. The socket is discarded, so
+        the close is not waited for: a close that times out must not replace
+        the auth error.
+        """
+        if self._watching and self._transaction_connection is not None:
+            await self._transaction_connection.disconnect(nowait=True)
 
     async def _execute_transaction(
         self, stack: List["PipelineCommand"], raise_on_error: bool
@@ -5531,6 +5563,9 @@ class TransactionStrategy(AbstractStrategy):
         await connection.send_packed_command(packed_commands)
         errors = []
         may_yield = len(self._command_queue) >= _PIPELINE_YIELD_MIN_COMMANDS
+        # An auth error keeps the socket, so every reply up to and including
+        # the EXEC is read before it is raised
+        auth_error = None
 
         # parse off the response for MULTI
         # NOTE: we need to handle ResponseErrors here and continue
@@ -5541,6 +5576,10 @@ class TransactionStrategy(AbstractStrategy):
         except ResponseError as e:
             self._annotate_exception(e, 0, "MULTI")
             errors.append(e)
+        except _AUTH_ERRORS as e:
+            self._annotate_exception(e, 0, "MULTI")
+            e.connection = connection
+            auth_error = e
         except self.CONNECTION_ERRORS as cluster_error:
             self._annotate_exception(cluster_error, 0, "MULTI")
             cluster_error.connection = connection
@@ -5558,6 +5597,11 @@ class TransactionStrategy(AbstractStrategy):
                 except self.SLOT_REDIRECT_ERRORS as slot_error:
                     self._annotate_exception(slot_error, i + 1, command.args)
                     errors.append(slot_error)
+                except _AUTH_ERRORS as e:
+                    if auth_error is None:
+                        self._annotate_exception(e, i + 1, command.args)
+                        e.connection = connection
+                        auth_error = e
                 except self.CONNECTION_ERRORS as cluster_error:
                     self._annotate_exception(cluster_error, i + 1, command.args)
                     cluster_error.connection = connection
@@ -5571,9 +5615,15 @@ class TransactionStrategy(AbstractStrategy):
         try:
             response = await redis_node.parse_response(connection, "EXEC")
         except ExecAbortError:
+            if auth_error is not None:
+                raise auth_error
             if errors:
                 raise errors[0]
             raise
+        except _AUTH_ERRORS as e:
+            raise auth_error or e
+        if auth_error is not None:
+            raise auth_error
 
         self._executing = False
 

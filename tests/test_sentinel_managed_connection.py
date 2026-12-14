@@ -6,7 +6,11 @@ import pytest
 
 import redis
 from redis.retry import Retry
-from redis.sentinel import SentinelConnectionPool, SentinelManagedConnection
+from redis.sentinel import (
+    SentinelConnectionPool,
+    SentinelManagedConnection,
+    SlaveNotFoundError,
+)
 from redis.backoff import NoBackoff
 from redis.observability.metrics import CloseReason
 from redis.utils import SENTINEL
@@ -45,6 +49,127 @@ def test_connect_retry_on_timeout_error(master_host):
     assert conn._connect.call_count == 3
     assert connection_pool.get_master_address.call_count == 3
     conn.disconnect()
+
+
+@pytest.mark.fixed_client
+def test_connect_runs_the_handshake_again_on_the_kept_socket():
+    """
+    An auth error keeps the socket. The next connect still asks Sentinel for
+    the master, and runs the handshake on the kept socket when the master is
+    the same.
+    """
+    connection_pool = mock.Mock()
+    connection_pool.is_master = True
+    connection_pool.get_master_address.return_value = ("localhost", 6379)
+    conn = SentinelManagedConnection(connection_pool=connection_pool)
+    sock = mock.Mock()
+    conn._sock = sock
+    conn._needs_auth = True
+    conn._connect = mock.Mock()
+    conn.on_connect_check_health = mock.Mock()
+
+    try:
+        conn.connect()
+
+        connection_pool.get_master_address.assert_called_once()
+        conn._connect.assert_not_called()
+        conn.on_connect_check_health.assert_called_once_with(
+            check_health=connection_pool.check_connection
+        )
+        assert conn._sock is sock
+        assert not conn._needs_auth
+    finally:
+        conn.disconnect()
+
+
+@pytest.mark.fixed_client
+def test_connect_opens_a_socket_for_a_moved_master():
+    """A socket kept after an auth error is dropped once the master moves."""
+    connection_pool = mock.Mock()
+    connection_pool.is_master = True
+    connection_pool.get_master_address.return_value = ("new-master", 6380)
+    conn = SentinelManagedConnection(connection_pool=connection_pool)
+    old_sock, new_sock = mock.Mock(), mock.Mock()
+    conn._sock = old_sock
+    conn._needs_auth = True
+    conn._connect = mock.Mock(return_value=new_sock)
+    conn.on_connect_check_health = mock.Mock()
+
+    try:
+        conn.connect()
+
+        old_sock.close.assert_called_once()
+        conn._connect.assert_called_once()
+        assert conn._sock is new_sock
+        assert (conn.host, conn.port) == ("new-master", 6380)
+    finally:
+        conn.disconnect()
+
+
+@pytest.mark.fixed_client
+def test_replica_rotation_continues_after_every_replica_rejected():
+    """
+    When every replica rejects the AUTH, the last one keeps its socket. The
+    next connect still rotates through the replicas, so a replica that
+    accepts the credentials again is found.
+    """
+    connection_pool = mock.Mock()
+    connection_pool.is_master = False
+    connection_pool.rotate_slaves.side_effect = lambda: iter(
+        [("replica-1", 6379), ("replica-2", 6379)]
+    )
+    conn = SentinelManagedConnection(
+        connection_pool=connection_pool, retry=Retry(NoBackoff(), 0)
+    )
+    socks = [mock.Mock(), mock.Mock(), mock.Mock()]
+    conn._connect = mock.Mock(side_effect=socks)
+    rejected = redis.AuthenticationError("WRONGPASS")
+    conn.on_connect_check_health = mock.Mock(side_effect=[rejected, rejected, None])
+
+    try:
+        with pytest.raises(SlaveNotFoundError):
+            conn.connect()
+        assert conn._sock is socks[1]
+
+        conn.connect()
+
+        assert conn._connect.call_count == 3
+        socks[1].close.assert_called_once()
+        assert conn._sock is socks[2]
+        assert (conn.host, conn.port) == ("replica-1", 6379)
+    finally:
+        conn.disconnect()
+
+
+@pytest.mark.fixed_client
+def test_replica_rotation_opens_a_socket_for_the_next_replica():
+    """
+    A replica that rejects the AUTH keeps its socket. Rotating on to the next
+    replica must not run the handshake on that socket, but open its own.
+    """
+    connection_pool = mock.Mock()
+    connection_pool.is_master = False
+    connection_pool.rotate_slaves.return_value = iter(
+        [("replica-1", 6379), ("replica-2", 6379)]
+    )
+    conn = SentinelManagedConnection(
+        connection_pool=connection_pool, retry=Retry(NoBackoff(), 0)
+    )
+    first_sock, second_sock = mock.Mock(), mock.Mock()
+    conn._connect = mock.Mock(side_effect=[first_sock, second_sock])
+    conn.on_connect_check_health = mock.Mock(
+        side_effect=[redis.AuthenticationError("WRONGPASS"), None]
+    )
+
+    try:
+        conn.connect()
+
+        assert conn._connect.call_count == 2
+        first_sock.close.assert_called_once()
+        assert conn._sock is second_sock
+        assert (conn.host, conn.port) == ("replica-2", 6379)
+    finally:
+        conn.disconnect()
 
 
 @pytest.mark.fixed_client
