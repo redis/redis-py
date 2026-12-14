@@ -373,6 +373,8 @@ async def test_async_resp_read_large_reply_after_timeout(parser_class, split):
 
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(parser.read_response(disable_decoding=True), 0.01)
+    # the connection still shows pending data
+    assert await parser.can_read() is True
     stream.feed_data(frame[split:] + b"+next\r\n")
 
     assert await parser.read_response(disable_decoding=True) == reply

@@ -766,9 +766,19 @@ class _AsyncRESPBase(AsyncBaseParser):
                 if buffered < length:
                     data = await self._stream.readexactly(length - buffered)
                     self._chunks.append(data)
-                terminator = await self._stream.readexactly(
-                    2 - max(buffered - length, 0)
-                )
+                try:
+                    terminator = await self._stream.readexactly(
+                        2 - max(buffered - length, 0)
+                    )
+                except IncompleteReadError:
+                    raise
+                except BaseException:
+                    # the reply left the stream: keep it in the parsing buffer,
+                    # so can_read() still sees it
+                    if data:
+                        self._buffer += b"".join(self._chunks)
+                        self._chunks.clear()
+                    raise
                 self._chunks.append(terminator)
             except IncompleteReadError as error:
                 raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR) from error
