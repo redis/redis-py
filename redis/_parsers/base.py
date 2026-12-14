@@ -734,8 +734,9 @@ class _AsyncRESPBase(AsyncBaseParser):
             raise OSError("Buffer is closed.")
         # buffered data wins over EOF, like the sync SocketBuffer: a pending
         # response or push notification must stay readable even if the server
-        # has since closed the connection.
-        if self._buffer:
+        # has since closed the connection. _chunks holds data only between an
+        # interrupted read and its replay.
+        if self._buffer or self._chunks:
             return True
         if self._stream.at_eof() or self._stream.exception() is not None:
             # Raise like the sync SocketBuffer does on a server-closed
@@ -766,19 +767,9 @@ class _AsyncRESPBase(AsyncBaseParser):
                 if buffered < length:
                     data = await self._stream.readexactly(length - buffered)
                     self._chunks.append(data)
-                try:
-                    terminator = await self._stream.readexactly(
-                        2 - max(buffered - length, 0)
-                    )
-                except IncompleteReadError:
-                    raise
-                except BaseException:
-                    # the reply left the stream: keep it in the parsing buffer,
-                    # so can_read() still sees it
-                    if data:
-                        self._buffer += b"".join(self._chunks)
-                        self._chunks.clear()
-                    raise
+                terminator = await self._stream.readexactly(
+                    2 - max(buffered - length, 0)
+                )
                 self._chunks.append(terminator)
             except IncompleteReadError as error:
                 raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR) from error

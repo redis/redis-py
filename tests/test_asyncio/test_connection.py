@@ -358,7 +358,7 @@ async def test_async_resp_read_reply_split_across_reads(parser_class, split, len
 
 
 @pytest.mark.fixed_client
-@pytest.mark.parametrize("split", [3000, -3, -2, -1])
+@pytest.mark.parametrize("split", [8, 3000, -3, -2, -1])
 @pytest.mark.parametrize("parser_class", [_AsyncRESP2Parser, _AsyncRESP3Parser])
 async def test_async_resp_read_large_reply_after_timeout(parser_class, split):
     # a timeout interrupts the read, and the next read_response replays it
