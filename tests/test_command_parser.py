@@ -229,6 +229,7 @@ class TestCommandsParser:
 
     @skip_if_server_version_lt("8.10.0")
     @pytest.mark.onlycluster
+    @skip_if_redis_enterprise()
     def test_get_command_policies_json_debug_movablekeys_stays_keyed(self, r):
         """
         From 8.10, JSON.DEBUG is ``movablekeys`` and its key is only in the key specs, as

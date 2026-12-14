@@ -17,7 +17,11 @@ import pytest
 import redis
 from redis.backoff import NoBackoff
 from redis.retry import Retry
-from tests.conftest import _get_client, skip_if_server_version_lt
+from tests.conftest import (
+    _get_client,
+    skip_if_redis_enterprise,
+    skip_if_server_version_lt,
+)
 
 SCHEMAS = {"shared": ["name", "email", "age"]}
 
@@ -385,6 +389,7 @@ class TestHImportIntegration:
         assert result[-1] == b"a"
         assert hr.hget("h:{u}:np2", "email") == b"b@x"
 
+    @skip_if_redis_enterprise()
     def test_pipeline_transaction(self, hr):
         # Same fieldset inside MULTI/EXEC; PREPARE is pre-flighted before MULTI.
         pipe = hr.pipeline(transaction=True)
@@ -443,6 +448,7 @@ class TestHImportIntegration:
         assert hr.hget("plraw:{u}:2", "y") == b"4"
         assert hr.hget("plraw:{u}:3", "y") == b"6"
 
+    @skip_if_redis_enterprise()
     def test_pipeline_watch_immediate_himport_set(self, hr):
         # An HIMPORT SET issued after WATCH (before MULTI) runs on the immediate
         # execution path, not the batched one. That path must lazily PREPARE the

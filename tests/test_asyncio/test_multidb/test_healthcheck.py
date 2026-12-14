@@ -8,6 +8,9 @@ from redis.asyncio import Redis
 from redis.asyncio.cluster import ClusterNode as AsyncClusterNode
 from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
 from redis.asyncio.connection import SSLConnection as AsyncSSLConnection
+from redis.asyncio.connection import (
+    UnixDomainSocketConnection as AsyncUnixDomainSocketConnection,
+)
 from redis.asyncio.multidb.database import Database
 from redis.asyncio.multidb.healthcheck import (
     PingHealthCheck,
@@ -1344,6 +1347,34 @@ class TestAbstractHealthCheckPolicy:
             assert client.connection_pool.connection_class is AsyncSSLConnection
         finally:
             await policy.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_cls", ["sync", "async"])
+    async def test_get_client_preserves_unix_socket_for_standalone(self, client_cls):
+        """
+        Verify the health-check client connects through the underlying
+        client's unix socket: the source connection kwargs carry the socket
+        as path=... with connection_class=UnixDomainSocketConnection, neither
+        of which survives the kwargs filter, so without re-expressing it as
+        unix_socket_path the probe would connect to localhost:6379 instead.
+        """
+        from redis import Redis as SyncRedis
+
+        redis_cls = SyncRedis if client_cls == "sync" else Redis
+        underlying = redis_cls(unix_socket_path="/tmp/redis.sock")
+        mock_db = Mock(spec=Database)
+        mock_db.client = underlying
+
+        policy = HealthyAllPolicy()
+        try:
+            client = await policy.get_client(mock_db)
+            pool = client.connection_pool
+            assert pool.connection_class is AsyncUnixDomainSocketConnection
+            assert pool.connection_kwargs["path"] == "/tmp/redis.sock"
+        finally:
+            await policy.close()
+            if client_cls == "async":
+                await underlying.aclose()
 
     @pytest.mark.asyncio
     async def test_get_client_preserves_tls_for_cluster(self):

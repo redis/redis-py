@@ -1585,9 +1585,9 @@ class SearchCommands:
         elif isinstance(query, Query):
             cmd[2] = "SEARCH"
             cmd += query.get_args()
-            cmd += self.get_params_args(query_params)
         else:
             raise ValueError("Must provide AggregateRequest object or Query object.")
+        cmd += self.get_params_args(query_params)
 
         return cmd
 

@@ -1,4 +1,5 @@
 import binascii
+import functools
 import logging
 import time
 from typing import Any, Dict, Optional, Union
@@ -338,6 +339,21 @@ def is_endpoint_configured_correctly(
     return True
 
 
+@functools.cache
+def _asm_enabled(fault_injector_client: FaultInjectorClient) -> bool:
+    """Whether the fault injector reshards with Atomic Slot Migration (ASM).
+
+    With ASM on, reshard is the only trigger it offers for a slot migration.
+    Without ASM, it offers migrate and failover.
+    """
+    triggers_data = ClusterOperations.get_slot_migrate_triggers(
+        fault_injector_client, SlotMigrateEffects.SLOT_SHUFFLE
+    )
+    enabled = {trigger["name"] for trigger in triggers_data["triggers"]} == {"reshard"}
+    logging.info(f"Fault injector reshards with ASM: {enabled}")
+    return enabled
+
+
 def generate_params(
     fault_injector_client: FaultInjectorClient,
     effect_names: list[SlotMigrateEffects | TopologyChangeStandaloneEffects],
@@ -345,6 +361,7 @@ def generate_params(
     endpoint_types: list[EndpointType] | None = None,
     include_tls: bool = True,
     triggers: list[str] | None = None,
+    include_maintenance_mode: bool = False,
 ):
     """Build parametrize tuples for maint-notification scenario tests.
 
@@ -355,9 +372,17 @@ def generate_params(
     Set include_tls=False to drop the TLS and mTLS requirement variants, for suites
     whose client cannot use a rediss:// endpoint.
 
-    Set triggers to keep only the named triggers. The maintenance_mode trigger is
-    skipped unless it is named there: its cleanup leaves the shards on the nodes
-    they were evacuated to, so only a suite that moves them back itself can use it.
+    Set triggers to keep only the named triggers.
+
+    The maintenance_mode trigger is skipped unless it is named in triggers or
+    include_maintenance_mode is set.
+    Its cleanup leaves the shards on the nodes they were moved to.
+    Only two kinds of suites can use it: one that moves the shards back itself,
+    and one that deletes the database before it takes the node out of maintenance.
+
+    Without ASM, the reshard trigger of a standalone effect is skipped.
+    That reshard pauses traffic without sending any maintenance notification, so
+    the client has no chance to relax its timeouts.
     """
     params = []
     try:
@@ -378,10 +403,16 @@ def generate_params(
                 trigger = trigger_info["name"]
                 if (effect_name, trigger) in skip_combinations:
                     continue
+                if (
+                    trigger == "reshard"
+                    and isinstance(effect_name, TopologyChangeStandaloneEffects)
+                    and not _asm_enabled(fault_injector_client)
+                ):
+                    continue
                 if triggers is not None:
                     if trigger not in triggers:
                         continue
-                elif trigger == "maintenance_mode":
+                elif trigger == "maintenance_mode" and not include_maintenance_mode:
                     continue
                 trigger_requirements = trigger_info["requirements"]
                 for requirement in trigger_requirements:

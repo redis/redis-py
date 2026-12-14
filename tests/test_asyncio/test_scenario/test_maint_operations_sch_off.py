@@ -1,5 +1,5 @@
-"""Async cluster client behavior during maintenance operations, with maintenance
-notifications (Smart Client Handoffs) disabled.
+"""Async cluster and standalone client behavior during maintenance operations, with
+maintenance notifications (Smart Client Handoffs) disabled.
 
 The async counterpart of tests/test_scenario/test_maint_operations_sch_off.py, which
 describes the scenario pattern, the checks and the scenarios. The app's workers are
@@ -15,24 +15,29 @@ import pytest
 
 from tests.test_asyncio.test_scenario.async_maint_operations_helpers import (
     AsyncClusterMaintScenarioBase,
+    AsyncStandaloneMaintScenarioBase,
     AsyncWorkloadRun,
 )
 from tests.test_asyncio.test_scenario.async_scenario_monitor import (
     _connections_to,
     inject_auth_outage,
 )
+from tests.test_scenario.fault_injector_client import (
+    SlotMigrateEffects,
+    TopologyChangeStandaloneEffects,
+)
 from tests.test_scenario.maint_operations_helpers import (
+    CLUSTER_EFFECT_PARAMS,
     FAILBACK_TEST_TIMEOUT,
     HOLD_SECONDS,
     NODE_MAINTENANCE_DB_CONFIGS,
-    OPERATE_SECONDS,
     SINGLE_OPERATION_TEST_TIMEOUT,
     SINGLE_OPERATIONS,
+    STANDALONE_EFFECT_PARAMS,
     Expectation,
     node_removed_expectation,
     reconnects_settled,
     recovery_status,
-    throughput_status,
     validate_auth_outage,
     validate_failback_topology,
     validate_joining_node,
@@ -57,7 +62,9 @@ class TestAsyncClusterNodeMaintenanceFailbackSchOff(AsyncClusterMaintScenarioBas
         """
         if outage is not None:
             inject_auth_outage(monkeypatch, outage)
-        runs = await self._start_app(monkeypatch, db_config, dynamic_startup_nodes)
+        runs = await self._start_app(
+            monkeypatch, db_config, dynamic_startup_nodes=dynamic_startup_nodes
+        )
         timeline = self._timeline
         before = self._common_primaries()
 
@@ -192,26 +199,60 @@ class TestAsyncClusterSingleOperationSchOff(AsyncClusterMaintScenarioBase):
     ):
         """One operation under load causes no connection storm, and the client
         keeps serving on the topology the operation left."""
-        runs = await self._start_app(monkeypatch, db_config, dynamic_startup_nodes)
-        timeline = self._timeline
-        before = self._common_primaries()
-
-        with timeline.operation(operation) as op:
-            expectation = await getattr(self, f"_operate_{operation}")(before)
-        op.settled = await self._wait_for_recovery(
-            expectation.reached,
-            lambda run: (
-                f"{expectation.status(run.client)}, "
-                + throughput_status(run.app.stats, run.baseline)
-            ),
+        await self._start_app(
+            monkeypatch, db_config, dynamic_startup_nodes=dynamic_startup_nodes
         )
-        for run in runs:
-            logging.info(
-                f"[{run.name}] After {operation}: {expectation.status(run.client)}"
-            )
-        logging.info(f"Operating for {OPERATE_SECONDS}s")
-        await asyncio.sleep(OPERATE_SECONDS)
+        await self._run_operation(operation, getattr(self, f"_operate_{operation}"))
 
-        await self._finish(
-            validate_run=lambda run: expectation.validate(run.monitor, timeline)
-        )
+
+class TestAsyncClusterEffectSchOff(AsyncClusterMaintScenarioBase):
+    """Every fault injector effect on an async cluster client, with SCH disabled.
+
+    The async counterpart of TestClusterEffectSchOff in the sync suite.
+    The effect runs once and is not undone, as in
+    TestAsyncClusterSingleOperationSchOff.
+    The seed endpoint is the only startup node, as in the drill.
+    """
+
+    @pytest.mark.timeout(SINGLE_OPERATION_TEST_TIMEOUT)
+    @pytest.mark.parametrize("effect, trigger, db_config", CLUSTER_EFFECT_PARAMS)
+    async def test_effect_without_connection_storm(
+        self,
+        monkeypatch,
+        effect: SlotMigrateEffects,
+        trigger: str,
+        db_config: dict[str, Any],
+    ):
+        """The effect under load causes no connection storm.
+
+        The client follows the effect as its expectation says, and keeps serving on
+        the new topology.
+        """
+        await self._start_app(monkeypatch, db_config, dynamic_startup_nodes=False)
+        await self._run_effect(effect, trigger)
+
+
+class TestAsyncStandaloneEffectSchOff(AsyncStandaloneMaintScenarioBase):
+    """Every fault injector effect on an async standalone client, with SCH disabled.
+
+    The async counterpart of TestStandaloneEffectSchOff in the sync suite.
+    The effect runs once and is not undone, as in
+    TestAsyncClusterSingleOperationSchOff.
+    """
+
+    @pytest.mark.timeout(SINGLE_OPERATION_TEST_TIMEOUT)
+    @pytest.mark.parametrize("effect, trigger, db_config", STANDALONE_EFFECT_PARAMS)
+    async def test_effect_without_connection_storm(
+        self,
+        monkeypatch,
+        effect: TopologyChangeStandaloneEffects,
+        trigger: str,
+        db_config: dict[str, Any],
+    ):
+        """The effect under load causes no connection storm.
+
+        The client follows the effect as its expectation says, and keeps serving on
+        the new topology.
+        """
+        await self._start_app(monkeypatch, db_config)
+        await self._run_effect(effect, trigger)

@@ -386,6 +386,7 @@ class AsyncMaintNotificationsAbstractConnection:
         *,
         disconnect_on_error: bool = True,
         push_request: bool | None = False,
+        _block_time: float | None = None,
     ) -> Any:
         pass
 
@@ -673,6 +674,7 @@ class AsyncMaintNotificationsAbstractConnection:
 
     def _reschedule_active_read_timeout(self, timeout: float | None) -> None:
         timeout_context = getattr(self, "_active_read_timeout", None)
+        block_end = getattr(self, "_active_read_block_end", None)
         if timeout_context is None:
             # No read_response call is currently inside its socket timeout
             # context, so there is no in-flight deadline to relax or restore.
@@ -690,7 +692,10 @@ class AsyncMaintNotificationsAbstractConnection:
             return
 
         # Active read timeouts are stored as loop-time deadlines, not durations.
-        deadline = asyncio.get_running_loop().time() + timeout
+        # During the reply to a blocking command the read may first wait out the
+        # rest of the block, so the new timeout never cuts the block short.
+        now = asyncio.get_running_loop().time()
+        deadline = (now if block_end is None else max(now, block_end)) + timeout
         if hasattr(timeout_context, "reschedule"):
             # Python 3.11 asyncio.timeout exposes reschedule().
             timeout_context.reschedule(deadline)
@@ -750,6 +755,7 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         "_writer",
         "_parser",
         "_active_read_timeout",
+        "_active_read_block_end",
         "_connect_callbacks",
         "_buffer_cutoff",
         "_lock",
@@ -876,6 +882,9 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         self._writer: Optional[asyncio.StreamWriter] = None
         self._socket_read_size = socket_read_size
         self._active_read_timeout = None
+        # When the server stops blocking, on the loop clock, while the reply to a
+        # blocking command is read with a deadline. See read_response.
+        self._active_read_block_end: float | None = None
         self._connect_callbacks: List[weakref.WeakMethod[ConnectCallbackT]] = []
         self._buffer_cutoff = 6000
         self._re_auth_token: Optional[TokenInterface] = None
@@ -1621,6 +1630,7 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         *,
         disconnect_on_error: bool = True,
         push_request: bool | None = False,
+        _block_time: float | None = None,
     ):
         """Read the response from a previously sent command.
 
@@ -1640,6 +1650,12 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         That swap is a breaking change, so it must wait for a major
         release. Until then, callers that need an indefinitely blocking
         read pass ``math.inf`` explicitly.
+
+        ``_block_time`` is internal: the block time, in seconds, of the
+        blocking command whose reply this is (#2807), read with ``timeout``
+        left at None. The reply is then read with the block time plus
+        ``socket_timeout``, and without a deadline for a block time of 0. An
+        expired deadline raises ``TimeoutError`` like ``socket_timeout``.
         """
         # TODO(next-major): drop the math.inf branch. Use SENTINEL as the
         # default for ``timeout`` and treat ``timeout is None`` as the
@@ -1647,7 +1663,12 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         # Match only positive infinity here. ``-math.inf`` is not a valid
         # "block forever" signal and historically behaved as an already-
         # expired timeout; preserve that.
-        if timeout == math.inf:
+        if _block_time is not None:
+            if _block_time == 0 or self.socket_timeout is None:
+                read_timeout = None
+            else:
+                read_timeout = _block_time + self.socket_timeout
+        elif timeout == math.inf:
             read_timeout = None
         else:
             read_timeout = timeout if timeout is not None else self.socket_timeout
@@ -1658,6 +1679,10 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
                 if timeout is None:
                     async with timeout_context as active_timeout:
                         self._active_read_timeout = active_timeout
+                        if _block_time is not None:
+                            self._active_read_block_end = (
+                                asyncio.get_running_loop().time() + _block_time
+                            )
                         try:
                             response = await self._read_response_from_parser(
                                 disable_decoding=disable_decoding,
@@ -1665,6 +1690,8 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
                             )
                         finally:
                             self._active_read_timeout = None
+                            if _block_time is not None:
+                                self._active_read_block_end = None
                 else:
                     async with timeout_context:
                         response = await self._read_response_from_parser(
@@ -2204,6 +2231,7 @@ URL_QUERY_ARGUMENT_PARSERS: Mapping[str, Callable[..., object]] = MappingProxyTy
         "ssl_exclude_verify_flags": parse_ssl_verify_flags,
         "ssl_min_version": int,
         "timeout": float,
+        "is_master": to_bool,
         "protocol": int,
         "legacy_responses": to_bool,
     }

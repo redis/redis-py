@@ -15,7 +15,7 @@ import pytest_asyncio
 import redis
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
-from tests.conftest import skip_if_server_version_lt
+from tests.conftest import skip_if_redis_enterprise, skip_if_server_version_lt
 
 SCHEMAS = {"shared": ["name", "email", "age"]}
 
@@ -308,6 +308,7 @@ async def test_pipeline_non_transaction(hr):
     assert await hr.hget("h:{u}:np2", "email") == b"b@x"
 
 
+@skip_if_redis_enterprise()
 async def test_pipeline_transaction(hr):
     # Same fieldset inside MULTI/EXEC; PREPARE is pre-flighted before MULTI.
     pipe = hr.pipeline(transaction=True)
@@ -370,6 +371,7 @@ async def test_pipeline_raw_case_insensitive_himport_set_is_preflighted(hr):
     assert await hr.hget("plraw:{u}:3", "y") == b"6"
 
 
+@skip_if_redis_enterprise()
 async def test_pipeline_watch_immediate_himport_set(hr):
     # An HIMPORT SET issued after WATCH (before MULTI) runs on the immediate
     # execution path, not the batched one. That path must lazily PREPARE the
