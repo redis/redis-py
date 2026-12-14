@@ -179,7 +179,7 @@ class TestRedisClientMetricsRecording:
 
         Note: record_operation_duration is NOT called for final errors -
         only record_error_count is called. record_operation_duration is
-        only called during retries (in _close_connection) and on success.
+        only called during retries (in _on_command_failure) and on success.
         """
 
         recorder.reset_collector()
