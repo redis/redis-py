@@ -1,4 +1,5 @@
 import binascii
+import functools
 import logging
 import time
 from typing import Any, Dict, Optional, Union
@@ -338,6 +339,21 @@ def is_endpoint_configured_correctly(
     return True
 
 
+@functools.cache
+def _asm_enabled(fault_injector_client: FaultInjectorClient) -> bool:
+    """Whether the fault injector reshards with Atomic Slot Migration (ASM).
+
+    With ASM on, reshard is the only trigger it offers for a slot migration.
+    Without ASM, it offers migrate and failover.
+    """
+    triggers_data = ClusterOperations.get_slot_migrate_triggers(
+        fault_injector_client, SlotMigrateEffects.SLOT_SHUFFLE
+    )
+    enabled = {trigger["name"] for trigger in triggers_data["triggers"]} == {"reshard"}
+    logging.info(f"Fault injector reshards with ASM: {enabled}")
+    return enabled
+
+
 def generate_params(
     fault_injector_client: FaultInjectorClient,
     effect_names: list[SlotMigrateEffects | TopologyChangeStandaloneEffects],
@@ -363,6 +379,10 @@ def generate_params(
     Its cleanup leaves the shards on the nodes they were moved to.
     Only two kinds of suites can use it: one that moves the shards back itself,
     and one that deletes the database before it takes the node out of maintenance.
+
+    Without ASM, the reshard trigger of a standalone effect is skipped.
+    That reshard pauses traffic without sending any maintenance notification, so
+    the client has no chance to relax its timeouts.
     """
     params = []
     try:
@@ -382,6 +402,12 @@ def generate_params(
             for trigger_info in triggers_data["triggers"]:
                 trigger = trigger_info["name"]
                 if (effect_name, trigger) in skip_combinations:
+                    continue
+                if (
+                    trigger == "reshard"
+                    and isinstance(effect_name, TopologyChangeStandaloneEffects)
+                    and not _asm_enabled(fault_injector_client)
+                ):
                     continue
                 if triggers is not None:
                     if trigger not in triggers:

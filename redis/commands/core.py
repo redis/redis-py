@@ -8722,11 +8722,11 @@ class StreamCommands(CommandsProtocol):
 
         name: name of the stream.
 
-        start: first stream ID. defaults to '-',
-               meaning the earliest available.
+        min: first stream ID. defaults to '-',
+             meaning the earliest available.
 
-        finish: last stream ID. defaults to '+',
-                meaning the latest available.
+        max: last stream ID. defaults to '+',
+             meaning the latest available.
 
         count: if set, only return this many items, beginning with the
                earliest available.
@@ -8834,13 +8834,19 @@ class StreamCommands(CommandsProtocol):
             async def _record_and_return():
                 actual_response = await response
 
-                await async_record_streaming_lag(response=actual_response)
+                await async_record_streaming_lag(
+                    response=actual_response,
+                    otel_config=getattr(self, "otel_config", None),
+                )
                 return actual_response
 
             return _record_and_return()
         else:
             # Sync client
-            record_streaming_lag_from_response(response=response)
+            record_streaming_lag_from_response(
+                response=response,
+                otel_config=getattr(self, "otel_config", None),
+            )
             return response
 
     @overload
@@ -8968,6 +8974,7 @@ class StreamCommands(CommandsProtocol):
                 await async_record_streaming_lag(
                     response=actual_response,
                     consumer_group=groupname,
+                    otel_config=getattr(self, "otel_config", None),
                 )
                 return actual_response
 
@@ -8977,6 +8984,7 @@ class StreamCommands(CommandsProtocol):
             record_streaming_lag_from_response(
                 response=response,
                 consumer_group=groupname,
+                otel_config=getattr(self, "otel_config", None),
             )
             return response
 
@@ -9010,11 +9018,11 @@ class StreamCommands(CommandsProtocol):
 
         name: name of the stream
 
-        start: first stream ID. defaults to '+',
-               meaning the latest available.
+        max: first stream ID. defaults to '+',
+             meaning the latest available.
 
-        finish: last stream ID. defaults to '-',
-                meaning the earliest available.
+        min: last stream ID. defaults to '-',
+             meaning the earliest available.
 
         count: if set, only return this many items, beginning with the
                latest available.
@@ -12161,6 +12169,7 @@ class PubSubCommands(CommandsProtocol):
         record_pubsub_message(
             direction=PubSubDirection.PUBLISH,
             channel=str_if_bytes(channel),
+            otel_config=getattr(self, "otel_config", None),
         )
         return response
 
@@ -12188,6 +12197,7 @@ class PubSubCommands(CommandsProtocol):
             direction=PubSubDirection.PUBLISH,
             channel=str_if_bytes(shard_channel),
             sharded=True,
+            otel_config=getattr(self, "otel_config", None),
         )
         return response
 

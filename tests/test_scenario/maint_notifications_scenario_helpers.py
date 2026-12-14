@@ -6,12 +6,16 @@ the same app, monitors and validations, on clients that get maintenance
 notifications.
 What differs:
 - The client has maintenance notifications on, a socket timeout of
-  NOTIFICATIONS_SOCKET_TIMEOUT and no retries.
+  NOTIFICATIONS_SOCKET_TIMEOUT, a connect timeout of NOTIFICATIONS_CONNECT_TIMEOUT
+  and NOTIFICATIONS_RETRIES retry.
 - The app runs every workload but the blocking one. Blocking commands, client-side
   caching and pub/sub behave differently during maintenance. They need tests of
   their own.
 - No command may fail, apart from the best-effort timeouts that
   is_best_effort_timeout allows.
+- From the fault injector call until MAINTENANCE_TIMEOUT_MARGIN seconds after the
+  operation, no attempt or connect may time out either, even when the retry then
+  runs the command; see validate_errors_with_notifications.
 - At the end, every connection is back in its default state: no maintenance state,
   the configured timeout and the configured host.
 - The app keeps running for NOTIFICATIONS_OPERATE_SECONDS after the effect.
@@ -40,6 +44,15 @@ from tests.test_scenario.scenario_workloads import BlockingWorkload, CommandErro
 # It is short, so a command sent before the client relaxed its connection can time
 # out before the relaxed timeout applies.
 NOTIFICATIONS_SOCKET_TIMEOUT = 1
+# The connect timeout of the clients.
+# A lost TCP SYN is first sent again after 1 second. This timeout leaves time for
+# it, so one lost packet does not fail the connect.
+NOTIFICATIONS_CONNECT_TIMEOUT = 3
+# How many times the client runs a command again after a connection error or a
+# timeout.
+# The retry rides out a network hiccup outside the operations. During an operation,
+# a timeout fails the scenario even when the retry then runs the command.
+NOTIFICATIONS_RETRIES = 1
 # How long the app keeps running after an effect.
 # The client follows the effect from the notifications, so it needs less time than
 # the scenarios without them.
@@ -79,7 +92,7 @@ class NotificationsScenarioMixin:
     ):
         """Check the app's errors; see validate_errors_with_notifications."""
         validate_errors_with_notifications(
-            run.app.stats, self._timeline, expected_errors
+            run.app.stats, run.monitor, self._timeline, expected_errors
         )
 
 
@@ -96,8 +109,9 @@ class StandaloneNotificationsScenarioBase(
     def _new_client(self, endpoint_type: EndpointType | None = None) -> Redis:
         client = get_standalone_client_maint_notifications(
             endpoints_config=self._endpoint_config,
-            disable_retries=True,
+            retries=NOTIFICATIONS_RETRIES,
             socket_timeout=NOTIFICATIONS_SOCKET_TIMEOUT,
+            socket_connect_timeout=NOTIFICATIONS_CONNECT_TIMEOUT,
             enable_maintenance_notifications=True,
             endpoint_type=endpoint_type,
             auth_ssl_client_certs=uses_client_certs(self._db_config),
@@ -124,9 +138,9 @@ class ClusterNotificationsScenarioBase(
     def _new_client(self, dynamic_startup_nodes: bool = True) -> RedisCluster:
         client = get_cluster_client_maint_notifications(
             endpoints_config=self._endpoint_config,
-            disable_retries=True,
+            retries=NOTIFICATIONS_RETRIES,
             socket_timeout=NOTIFICATIONS_SOCKET_TIMEOUT,
-            socket_connect_timeout=NOTIFICATIONS_SOCKET_TIMEOUT,
+            socket_connect_timeout=NOTIFICATIONS_CONNECT_TIMEOUT,
             enable_maintenance_notifications=True,
             auth_ssl_client_certs=uses_client_certs(self._db_config),
             dynamic_startup_nodes=dynamic_startup_nodes,

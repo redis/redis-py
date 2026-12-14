@@ -19,6 +19,7 @@ from tests.test_asyncio.test_scenario.conftest import (
     _get_async_client_maint_notifications,
     get_async_cluster_client_maint_notifications,
     get_async_standalone_client_maint_notifications,
+    initialize_cluster_client,
 )
 from tests.test_asyncio.test_scenario.maint_notifications_helpers import (
     AsyncClientValidations,
@@ -1216,7 +1217,7 @@ class TestAsyncClusterClientPushNotificationsWithEffectTriggerBase(
             auth_ssl_client_certs=auth_ssl_client_certs,
         )
         # The async cluster discovers its topology lazily.
-        await self._client.initialize()
+        await initialize_cluster_client(self._client)
         return self._client, cluster_endpoint_config
 
     async def _acquire_connected_connection(self, node):
