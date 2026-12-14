@@ -908,10 +908,10 @@ class AuthOutage:
     each client with its first handshake to that node, and lasts
     AUTH_OUTAGE_SECONDS: the node accepts connections again, but not the
     database's credentials yet. The TCP connect succeeds and the handshake raises
-    AuthenticationError, so the client cleans up the connection as it would after a
-    real rejection. A client is the monitor current_monitor names. Each client gets
-    the whole outage, as the clients start to route to the returning node at
-    different times.
+    AuthenticationError, and the client reacts as it would to a real rejection: it
+    keeps the socket and runs the handshake on it again on its next use. A client is
+    the monitor current_monitor names. Each client gets the whole outage, as the
+    clients start to route to the returning node at different times.
     """
 
     def __init__(self, duration: float = AUTH_OUTAGE_SECONDS):
@@ -978,9 +978,9 @@ class AuthOutage:
         """Whether the monitor's event is a dial to the node while it rejects AUTH
         for the client that current_monitor names.
 
-        Every command the app routes to the node then dials it and fails, so the
-        app's command rate sets how many of these there are. validate_auth_outage
-        bounds them by the failed commands instead of by a rate.
+        The client keeps the socket of a rejected handshake, so it dials the node
+        only for a new connection. validate_auth_outage bounds the handshakes by the
+        failed commands instead of by a rate.
         """
         started = self.started(current_monitor.get())
         return (
@@ -1012,6 +1012,9 @@ def inject_auth_outage(monkeypatch, outage: AuthOutage):
 
     def on_connect_check_health(self, *args, **kwargs):
         if outage.rejects(f"{self.host}:{self.port}"):
+            # A real handshake connects the parser before it sends HELLO, so
+            # a rejected one leaves a connected parser on the kept socket.
+            self._parser.on_connect(self)
             raise AuthenticationError(AUTH_REJECTED_MESSAGE)
         return original_handshake(self, *args, **kwargs)
 
