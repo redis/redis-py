@@ -1206,18 +1206,19 @@ def validate_auth_outage(
     The rejected handshakes stay within what the app's commands need.
     Once AUTH works again, the node gets only the connections the app needs.
 
-    Each command the app routes to the node while it rejects AUTH dials it and
-    fails.
-    So the app's command rate sets the dials to it per second, and
-    validate_connections leaves them out (AuthOutage.expected_dial).
-    A command sent once dials the node once.
-    A pipeline dials it once for each command it sends: a cluster pipeline sends
-    its commands again one at a time after a failed attempt, and raises only the
-    first error.
+    Each command the app routes to the node while it rejects AUTH runs a handshake
+    and fails.
+    The client keeps the socket of a rejected handshake, so it dials the node only for
+    new connections (validate_outage_keeps_sockets).
+    validate_connections leaves the dials of the outage out (AuthOutage.expected_dial).
+    A command sent once runs one handshake.
+    A pipeline runs one for each command it sends: a cluster pipeline sends its
+    commands again one at a time after a failed attempt, and raises only the first
+    error.
     AuthOutage counts the rejected handshakes of each app command.
 
-    A reconnect loop shows instead in one of two ways:
-    - handshakes that no failed command made: the client redials on its own.
+    A retry loop shows instead in one of two ways:
+    - handshakes that no failed command made: the client retries on its own.
     - a command with more rejected handshakes than the commands it sends.
 
     A topology refresh may try the node too and fail over to the next one.
@@ -1267,16 +1268,16 @@ def validate_auth_outage(
     assert len(rejected) <= of_failed_commands, (
         f"{len(rejected)} rejected handshakes to {outage.node} during the AUTH "
         f"outage, outside topology refreshes, but the commands that failed made "
-        f"only {of_failed_commands} of them: the client redials the node on its "
-        f"own. Rejected handshakes by caller: {outage.callers(monitor)}. Peak "
+        f"only {of_failed_commands} of them: the client retries the handshake on "
+        f"its own. Rejected handshakes by caller: {outage.callers(monitor)}. Peak "
         f"{peak} new connections per second, at {clock(peak_at)}: "
         + second_activity(monitor, peak_at)
     )
     redialed = [e for e in rejected_commands if e.auth_rejections > e.commands]
     assert not redialed, (
         f"{len(redialed)} command(s) had more rejected handshakes to "
-        f"{outage.node} than the commands they send: the client redials the node "
-        f"for the same command. "
+        f"{outage.node} than the commands they send: the client retries the "
+        f"handshake for the same command. "
         + "; ".join(
             f"{e.command} at {clock(e.at)}: {e.auth_rejections} rejected handshakes "
             f"for {e.commands} command(s), failed with {e.error_type}"
@@ -1284,6 +1285,45 @@ def validate_auth_outage(
         )
     )
     validate_joining_node(monitor, ended, end, outage.node)
+
+
+def validate_outage_keeps_sockets(monitor: ClientMonitor, outage: AuthOutage):
+    """A rejected handshake leaves its socket open.
+
+    The client keeps the socket of a handshake the returning node rejects, and runs
+    the handshake on it again on its next use. So during the AUTH outage the client
+    closes none of its sockets to that node, and dials it only for new connections,
+    not once for every rejected handshake.
+
+    A topology refresh closes the clients it built for its queries, so the sockets
+    it closes are not counted.
+    """
+    started, ended = outage.started(monitor), outage.ended(monitor)
+    assert started is not None and ended is not None, (
+        f"The returning node {outage.node} never got a handshake from the client, "
+        f"so the AUTH outage never started for it"
+    )
+    addresses = {outage.node}
+    closed = [
+        e
+        for e in monitor.events("drop", start=started, end=ended, addresses=addresses)
+        if not e.in_refresh
+    ]
+    dials = [
+        e
+        for e in monitor.events("dial", start=started, end=ended, addresses=addresses)
+        if not e.in_refresh
+    ]
+    logging.info(
+        f"AUTH outage on {outage.node} for {monitor.name}: {len(dials)} dials and "
+        f"{len(closed)} closed sockets outside topology refreshes, for "
+        f"{outage.rejections(monitor)} rejected handshakes"
+    )
+    assert not closed, (
+        f"{len(closed)} socket(s) to {outage.node} closed during the AUTH outage, "
+        f"outside topology refreshes: a rejected handshake must keep its socket for "
+        f"the next handshake. Closed at: " + ", ".join(clock(e.at) for e in closed[:5])
+    )
 
 
 @dataclass

@@ -127,7 +127,6 @@ class TokenManager:
         self._next_timer = None
         self._listener = None
         self._init_timer = None
-        self._retries = 0
         self._loop: asyncio.AbstractEventLoop | None = None
 
     def __del__(self):
@@ -234,34 +233,30 @@ class TokenManager:
                     raise
 
     def acquire_token(self, force_refresh=False) -> TokenResponse:
-        try:
-            token = self._idp.request_token(force_refresh)
-        except RequestTokenErr as e:
-            if self._retries < self._config.get_retry_policy().get_max_attempts():
-                self._retries += 1
-                sleep(self._config.get_retry_policy().get_delay_in_ms() / 1000)
-                return self.acquire_token(force_refresh)
-            else:
-                raise e
-
-        self._retries = 0
-        return TokenResponse(token)
+        retries = 0
+        while True:
+            try:
+                token = self._idp.request_token(force_refresh)
+                return TokenResponse(token)
+            except RequestTokenErr:
+                retry_policy = self._config.get_retry_policy()
+                if retries >= retry_policy.get_max_attempts():
+                    raise
+                retries += 1
+                sleep(retry_policy.get_delay_in_ms() / 1000)
 
     async def acquire_token_async(self, force_refresh=False) -> TokenResponse:
-        try:
-            token = self._idp.request_token(force_refresh)
-        except RequestTokenErr as e:
-            if self._retries < self._config.get_retry_policy().get_max_attempts():
-                self._retries += 1
-                await asyncio.sleep(
-                    self._config.get_retry_policy().get_delay_in_ms() / 1000
-                )
-                return await self.acquire_token_async(force_refresh)
-            else:
-                raise e
-
-        self._retries = 0
-        return TokenResponse(token)
+        retries = 0
+        while True:
+            try:
+                token = self._idp.request_token(force_refresh)
+                return TokenResponse(token)
+            except RequestTokenErr:
+                retry_policy = self._config.get_retry_policy()
+                if retries >= retry_policy.get_max_attempts():
+                    raise
+                retries += 1
+                await asyncio.sleep(retry_policy.get_delay_in_ms() / 1000)
 
     def _calculate_renewal_delay(self, expire_date: float, issue_date: float) -> float:
         delay_for_lower_refresh = self._delay_for_lower_refresh(expire_date)
