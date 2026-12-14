@@ -7428,9 +7428,10 @@ class TestTopologyRefreshPacing:
 
 class TestPipelineNonNodeFailureErrors:
     """
-    A full client pool, a server at its maxclients limit or rejected
-    credentials are not node failures: commands, pipelines and transactions
-    re-raise them without refreshing the topology and without a retry.
+    A full client pool, a server at its maxclients limit, rejected credentials
+    or a failed external auth provider are not node failures: commands,
+    pipelines and transactions re-raise them without refreshing the topology.
+    Pipelines and transactions retry only the provider error.
     """
 
     ERRORS = [
@@ -7448,7 +7449,7 @@ class TestPipelineNonNodeFailureErrors:
 
     @pytest.mark.fixed_client
     @pytest.mark.parametrize("transaction", [False, True], ids=["pipeline", "tx"])
-    @pytest.mark.parametrize("error", ERRORS, ids=IDS)
+    @pytest.mark.parametrize("error", ERRORS[:-1], ids=IDS[:-1])
     def test_pipeline_does_not_refresh_or_retry(self, error, transaction):
         r = get_mocked_redis_client(host=default_host, port=default_port)
         with (
@@ -7460,6 +7461,30 @@ class TestPipelineNonNodeFailureErrors:
 
         assert checkout.call_count == 1
         initialize.assert_not_called()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("transaction", [False, True], ids=["pipeline", "tx"])
+    def test_pipeline_retries_external_auth_provider_error_without_refresh(
+        self, transaction
+    ):
+        """
+        An external auth provider that failed can recover, so pipelines and
+        transactions retry the error, but a topology refresh cannot repair it.
+        """
+        r = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 2)
+        )
+        error = ExternalAuthProviderError("problem with ENTRAID service")
+        with (
+            patch("redis.cluster.get_connection", side_effect=error) as checkout,
+            patch.object(NodesManager, "initialize", autospec=True) as initialize,
+        ):
+            with pytest.raises(ExternalAuthProviderError):
+                r.pipeline(transaction=transaction).get("foo").execute()
+
+        assert checkout.call_count == 3
+        initialize.assert_not_called()
+        assert r.nodes_manager._refresh_requested is False
 
     @pytest.mark.fixed_client
     @pytest.mark.parametrize("error", ERRORS, ids=IDS)
@@ -7943,6 +7968,7 @@ class TestNodesManager:
         "error_type, raised_type",
         [
             (ConnectionError, RedisClusterUnreachableError),
+            (ExternalAuthProviderError, RedisClusterUnreachableError),
             (AuthenticationError, RedisClusterException),
         ],
     )

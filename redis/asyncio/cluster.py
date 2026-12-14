@@ -144,6 +144,7 @@ from redis.event import (
 from redis.exceptions import (
     _AUTH_ERRORS,
     AskError,
+    AuthenticationError,
     AuthorizationError,
     BusyLoadingError,
     ClusterDownError,
@@ -1438,7 +1439,7 @@ class RedisCluster(
             replies[index] = reply
         for index, ((_, slot_args, _, keys), reply) in enumerate(zip(splits, replies)):
             if isinstance(reply, self.ERRORS_ALLOW_RETRY) and not isinstance(
-                reply, self.NOT_NODE_FAILURE_ERRORS
+                reply, self.NOT_RETRYABLE_ERRORS
             ):
                 nodes[index] = None
                 try:
@@ -3807,15 +3808,17 @@ class NodesManager:
                 # The unreachable subtype is reserved for connectivity failures:
                 # MultiDB registers it as retryable, so a deterministic
                 # server/configuration error (e.g. cluster mode disabled or
-                # invalid credentials - AuthenticationError,
-                # ExternalAuthProviderError and AuthorizationError subclass
-                # ConnectionError but are treated as credential errors) must
-                # keep surfacing as a plain RedisClusterException.
+                # invalid credentials - AuthenticationError and
+                # AuthorizationError subclass ConnectionError but cannot be
+                # repaired by a failover) must keep surfacing as a plain
+                # RedisClusterException. An ExternalAuthProviderError means the
+                # auth provider failed, which can recover, so it is reported
+                # as unreachable.
                 try:
                     if isinstance(
                         exception, (ConnectionError, TimeoutError, OSError)
                     ) and not isinstance(
-                        exception, (*_AUTH_ERRORS, AuthorizationError)
+                        exception, (AuthenticationError, AuthorizationError)
                     ):
                         raise RedisClusterUnreachableError(
                             f"Redis Cluster cannot be connected. Please provide at least "
@@ -4436,7 +4439,8 @@ class PipelineStrategy(AbstractStrategy):
         times as ``retry`` allows, with the backoff delay before each attempt
         and a fixed 0.25 seconds first after CLUSTERDOWN or an uncovered slot.
         Every retried error asks for a topology refresh, which the next attempt
-        runs once due. NOT_NODE_FAILURE_ERRORS are raised at once. Out of
+        runs once due, unless it is one of NOT_NODE_FAILURE_ERRORS.
+        NOT_RETRYABLE_ERRORS are raised at once. Out of
         retries, the last error is raised, as RedisClusterUnreachableError when
         the last refresh reached no node; a refresh that reached no node since
         an attempt failed ends the retries the same way.
@@ -4487,7 +4491,7 @@ class PipelineStrategy(AbstractStrategy):
                         allow_redirections=allow_redirections,
                     )
 
-                except RedisCluster.NOT_NODE_FAILURE_ERRORS:
+                except RedisCluster.NOT_RETRYABLE_ERRORS:
                     raise
                 except (*RedisCluster.ERRORS_ALLOW_RETRY, ReadOnlyError) as e:
                     if isinstance(e, ReadOnlyError) and not getattr(
@@ -4498,9 +4502,13 @@ class PipelineStrategy(AbstractStrategy):
                         # Try again with the new cluster setup. All other errors
                         # should be raised.
                         retry_attempts -= 1
-                        # Refresh the topology on the next attempt, without
-                        # closing the connections of the shared client
-                        self._pipe.cluster_client._request_refresh()
+                        if not isinstance(e, RedisCluster.NOT_NODE_FAILURE_ERRORS):
+                            # Refresh the topology on the next attempt, without
+                            # closing the connections of the shared client. A
+                            # retried error that is not a node failure, such as
+                            # an ExternalAuthProviderError, asks for none: a
+                            # refresh cannot repair it.
+                            self._pipe.cluster_client._request_refresh()
                         failure_count += 1
                         last_error = e
                         last_refresh_at = nodes_manager._last_refresh_at
@@ -5389,8 +5397,12 @@ class TransactionStrategy(AbstractStrategy):
 
         # WATCH is requested before the first attempt, but only a reply
         # establishes the protection that a retry must not silently discard.
-        if self._watch_acknowledged or isinstance(
-            error, self.SLOT_REDIRECT_ERRORS + self.CONNECTION_ERRORS
+        # An error that is not a node failure, such as a retried
+        # ExternalAuthProviderError, keeps the connection: the retry runs the
+        # handshake again on it.
+        if self._watch_acknowledged or (
+            isinstance(error, self.SLOT_REDIRECT_ERRORS + self.CONNECTION_ERRORS)
+            and not isinstance(error, RedisCluster.NOT_NODE_FAILURE_ERRORS)
         ):
             if self._transaction_connection and self._transaction_node:
                 # Disconnect and release back to pool. The socket is discarded,

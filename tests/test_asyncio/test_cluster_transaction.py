@@ -9,6 +9,7 @@ import redis
 from redis import CrossSlotTransactionError, RedisClusterException
 from redis.asyncio import RedisCluster, Connection
 from redis.asyncio.cluster import ClusterNode, NodesManager
+from redis.asyncio.connection import AbstractConnection
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.cluster import PRIMARY
@@ -736,3 +737,40 @@ async def test_auth_error_drops_the_connection_only_while_watching(
 
     [connection] = failed_on
     assert connection.is_connected is not watching
+
+
+@pytest.mark.onlycluster
+async def test_external_auth_provider_error_is_retried_on_the_kept_connection(r):
+    """
+    An external auth provider that failed can recover, so a transaction whose
+    handshake fails with its error is retried, on the same socket: the
+    connection is kept, and the handshake runs again on it.
+    """
+    key = "provider-error-transaction"
+    await r.set(key, 0)
+    for connection in r.get_node_from_key(key)._connections:
+        # As after an auth error: the next use runs the handshake again
+        connection._needs_auth = True
+    original_handshake = AbstractConnection.on_connect_check_health
+    handshakes = []
+
+    async def fail_first_handshake(self, *args, **kwargs):
+        handshakes.append((self, self._writer))
+        if len(handshakes) == 1:
+            raise redis.exceptions.ExternalAuthProviderError(
+                "problem with ENTRAID service"
+            )
+        return await original_handshake(self, *args, **kwargs)
+
+    async with r.pipeline(transaction=True) as pipe:
+        with patch.object(
+            AbstractConnection, "on_connect_check_health", fail_first_handshake
+        ):
+            pipe.multi()
+            pipe.incr(key)
+            assert await pipe.execute() == [1]
+
+    (first, first_writer), (retried, retried_writer) = handshakes
+    assert retried is first
+    assert first_writer is not None
+    assert retried_writer is first_writer

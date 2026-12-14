@@ -3017,14 +3017,8 @@ class TestTopologyRefreshKeepsConnections:
             MaxConnectionsError("pool exhausted"),
             MaxClientsReachedError("max number of clients reached"),
             AuthenticationError("invalid password"),
-            ExternalAuthProviderError("problem with ENTRAID service"),
         ],
-        ids=[
-            "max_connections",
-            "max_clients_reached",
-            "authentication",
-            "external_auth_provider",
-        ],
+        ids=["max_connections", "max_clients_reached", "authentication"],
     )
     async def test_pipeline_does_not_refresh_or_retry_on_non_node_failure(
         self, error, transaction
@@ -3051,6 +3045,43 @@ class TestTopologyRefreshKeepsConnections:
                     await pipe.get("foo").execute()
 
         assert failing.call_count == 1
+        assert refreshes == []
+        assert r._initialize is False
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("transaction", [False, True], ids=["pipeline", "tx"])
+    async def test_pipeline_retries_external_auth_provider_error_without_refresh(
+        self, transaction
+    ) -> None:
+        """
+        An external auth provider that failed can recover, so pipelines and
+        transactions retry the error, but a topology refresh cannot repair it.
+        """
+        r = await get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 2)
+        )
+        execute_command, refreshes = self._command_side_effect([])
+        error = ExternalAuthProviderError("problem with ENTRAID service")
+        # A pipeline sends through execute_pipeline, a transaction checks out its
+        # own connection
+        method = "acquire_connection" if transaction else "execute_pipeline"
+        with (
+            mock.patch.object(
+                ClusterNode, method, autospec=True, side_effect=error
+            ) as failing,
+            mock.patch.object(
+                ClusterNode,
+                "execute_command",
+                autospec=True,
+                side_effect=execute_command,
+            ),
+            mock.patch("redis.asyncio.cluster.asyncio.sleep"),
+        ):
+            with pytest.raises(ExternalAuthProviderError):
+                async with r.pipeline(transaction=transaction) as pipe:
+                    await pipe.get("foo").execute()
+
+        assert failing.call_count == 3
         assert refreshes == []
         assert r._initialize is False
 
@@ -9146,6 +9177,7 @@ class TestNodesManager:
         "error_type, raised_type",
         [
             (ConnectionError, RedisClusterUnreachableError),
+            (ExternalAuthProviderError, RedisClusterUnreachableError),
             (AuthenticationError, RedisClusterException),
         ],
     )
