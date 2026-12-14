@@ -902,6 +902,52 @@ class TestRedisCommands:
             [b"mylist2", [b"RW", b"insert"]],
         ]
 
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ("COMMAND", "COUNT"),
+            ("command", "getkeys", "set", "a", "b"),
+            ("COMMAND", "GETKEYS", "SET", "a", "b"),
+            ("COMMAND", "GETKEYSANDFLAGS", "SET", "a", "b"),
+        ],
+    )
+    async def test_command_subcommand_as_separate_argument(self, r: redis.Redis, args):
+        joined = f"{args[0]} {args[1]}"
+        assert await r.execute_command(*args) == await r.execute_command(
+            joined, *args[2:]
+        )
+
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    async def test_command_docs_and_info_as_separate_argument(self, r: redis.Redis):
+        assert b"get" in await r.execute_command("COMMAND", "DOCS", "get")
+        assert await r.execute_command("COMMAND", "INFO", "get") == {
+            "get": (await r.command())["get"]
+        }
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    async def test_command_subcommand_as_separate_argument_custom_callback(
+        self, r: redis.Redis
+    ):
+        r.set_response_callback(
+            "COMMAND", lambda response, **options: ("custom", response)
+        )
+        assert await r.execute_command("COMMAND", "GETKEYS", "SET", "a", "b") == (
+            "custom",
+            [b"a"],
+        )
+
+    @pytest.mark.onlynoncluster
+    async def test_command_name_not_a_string_releases_connection(self, create_redis):
+        r = await create_redis(max_connections=1)
+        with pytest.raises(TypeError):
+            await r.execute_command(None, "x")
+        assert await r.ping()
+
     @pytest.mark.onlynoncluster
     async def test_slowlog_get(self, r: redis.Redis, slowlog):
         assert await r.slowlog_reset()
