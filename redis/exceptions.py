@@ -338,6 +338,12 @@ class ExternalAuthProviderError(ConnectionError):
     pass
 
 
+# Errors that mean the credentials were rejected or could not be checked. They
+# are not node failures, and a connection that reads one keeps its socket and
+# runs the handshake again, as the whole error reply was read.
+_AUTH_ERRORS = (AuthenticationError, ExternalAuthProviderError)
+
+
 class IncorrectPolicyType(Exception):
     """
     Raised when a policy type isn't matching to any known policy types.

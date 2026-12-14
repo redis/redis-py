@@ -46,6 +46,10 @@ class SentinelManagedConnection(Connection):
         return s
 
     def connect_to(self, address):
+        if self._sock is not None and (self.host, self.port) != tuple(address):
+            # An auth error kept the socket of another address. Moving on to
+            # this one, such as the next replica, needs a socket of its own.
+            self.disconnect()
         self.host, self.port = address
 
         self.connect_check_health(
@@ -54,8 +58,11 @@ class SentinelManagedConnection(Connection):
         )
 
     def _connect_retry(self):
-        if self._sock:
+        if self._sock is not None and not self._needs_auth:
             return  # already connected
+        # After an auth error the socket is kept. Sentinel still picks the
+        # address: connect_to() runs the handshake again on the kept socket
+        # only when the address is the same, and opens a new socket otherwise.
         if self.connection_pool.is_master:
             self.connect_to(self.connection_pool.get_master_address())
         else:
@@ -76,13 +83,22 @@ class SentinelManagedConnection(Connection):
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error: Optional[bool] = True,
         push_request: Optional[bool] = False,
+        _block_time: Optional[float] = None,
     ):
         try:
+            if _block_time is None:
+                return super().read_response(
+                    disable_decoding=disable_decoding,
+                    timeout=timeout,
+                    disconnect_on_error=disconnect_on_error,
+                    push_request=push_request,
+                )
             return super().read_response(
                 disable_decoding=disable_decoding,
                 timeout=timeout,
                 disconnect_on_error=disconnect_on_error,
                 push_request=push_request,
+                _block_time=_block_time,
             )
         except ReadOnlyError:
             if self.connection_pool.is_master:

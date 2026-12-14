@@ -9,6 +9,8 @@ tests/test_scenario/maint_notifications_scenario_helpers.py says what differs wi
 maintenance notifications on.
 The main difference is in the errors: no command may fail, apart from a timeout of a
 command in flight when the client relaxed the timeout of its connection.
+The client retries a command once. During an operation and shortly after it, a
+timeout still fails the test, even when the retry then runs the command.
 """
 
 import logging

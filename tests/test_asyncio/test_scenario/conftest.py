@@ -19,17 +19,17 @@ from redis.asyncio.retry import Retry
 from redis.backoff import ExponentialBackoff, ExponentialWithJitterBackoff, NoBackoff
 from redis.asyncio.multidb.healthcheck import DEFAULT_HEALTH_CHECK_TIMEOUT
 from redis.event import AsyncEventListenerInterface, EventDispatcher
-from redis.exceptions import ResponseError
+from redis.exceptions import RedisClusterUnreachableError, ResponseError
 from redis.maint_notifications import EndpointType, MaintNotificationsConfig
 from redis.multidb.failure_detector import DEFAULT_MIN_NUM_FAILURES
 from tests.test_scenario.conftest import (
     CLIENT_TIMEOUT,
+    FIRST_DISCOVERY_ATTEMPTS,
     MULTI_DB_READY_INTERVAL,
     MULTI_DB_READY_TIMEOUT,
     MULTI_DB_STABLE_SECONDS,
     RELAXED_TIMEOUT,
     _prepare_ssl_certificates,
-    extract_cluster_fqdn,
     get_endpoints_config,
     multi_db_client_kwargs,
     use_mock_proxy,
@@ -179,6 +179,7 @@ def _get_async_client_maint_notifications(
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
     socket_timeout: float | None = None,
     socket_connect_timeout: float | None = None,
@@ -187,6 +188,8 @@ def _get_async_client_maint_notifications(
     """Create an async Redis client for the database.
 
     enable_maintenance_notifications turns maintenance notifications on or off.
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
     host_config replaces the host of the endpoint URL, for example with the
     database's DNS name.
     """
@@ -218,7 +221,7 @@ def _get_async_client_maint_notifications(
         retry = Retry(NoBackoff(), 0)
     else:
         retry = Retry(
-            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=10
+            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=retries
         )
 
     tls_enabled = parsed.scheme == "rediss"
@@ -249,6 +252,7 @@ def get_async_standalone_client_maint_notifications(
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
     socket_timeout: float | None = None,
     socket_connect_timeout: float | None = None,
@@ -257,6 +261,8 @@ def get_async_standalone_client_maint_notifications(
     """Create an async Redis standalone client for the database.
 
     enable_maintenance_notifications turns maintenance notifications on or off.
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
     host_config replaces the host of the endpoint URL, for example with the
     database's DNS name.
     """
@@ -268,6 +274,7 @@ def get_async_standalone_client_maint_notifications(
         enable_relaxed_timeout=enable_relaxed_timeout,
         enable_proactive_reconnect=enable_proactive_reconnect,
         disable_retries=disable_retries,
+        retries=retries,
         auth_ssl_client_certs=auth_ssl_client_certs,
         socket_timeout=socket_timeout,
         socket_connect_timeout=socket_connect_timeout,
@@ -283,12 +290,17 @@ def get_async_cluster_client_maint_notifications(
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
     socket_timeout: float | None = None,
     socket_connect_timeout: float | None = None,
     dynamic_startup_nodes: bool = True,
 ) -> RedisCluster:
-    """Create async RedisCluster client with maintenance notifications enabled."""
+    """Create async RedisCluster client with maintenance notifications enabled.
+
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
+    """
     username = endpoints_config.get("username")
     password = endpoints_config.get("password")
 
@@ -316,7 +328,7 @@ def get_async_cluster_client_maint_notifications(
         retry = Retry(NoBackoff(), 0)
     else:
         retry = Retry(
-            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=10
+            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=retries
         )
 
     tls_enabled = parsed.scheme == "rediss"
@@ -340,6 +352,25 @@ def get_async_cluster_client_maint_notifications(
         dynamic_startup_nodes=dynamic_startup_nodes,
         **tls_kwargs,
     )
+
+
+async def initialize_cluster_client(client: RedisCluster) -> RedisCluster:
+    """Run the first topology discovery of client.
+
+    A discovery that reached no node runs again (see FIRST_DISCOVERY_ATTEMPTS).
+    A client whose first discovery failed has closed its connections and has
+    no topology yet, so it runs its first discovery again.
+    """
+    for attempt in range(1, FIRST_DISCOVERY_ATTEMPTS + 1):
+        try:
+            return await client.initialize()
+        except RedisClusterUnreachableError as e:
+            if attempt == FIRST_DISCOVERY_ATTEMPTS:
+                raise
+            logging.warning(
+                f"The first topology discovery reached no node, running it again: {e}"
+            )
+    return client
 
 
 @pytest_asyncio.fixture()
@@ -366,7 +397,6 @@ async def r_multi_db(
     health_check_timeout = request.param.get(
         "health_check_timeout", DEFAULT_HEALTH_CHECK_TIMEOUT
     )
-    health_checks = request.param.get("health_checks", [])
     maint_notifications_config = request.param.get("maint_notifications_config", None)
     event_dispatcher = EventDispatcher()
     listener = CheckActiveDatabaseChangedListener()
@@ -383,7 +413,6 @@ async def r_multi_db(
         client_kwargs=multi_db_client_kwargs(
             username, password, maint_notifications_config
         ),
-        health_check_url=extract_cluster_fqdn(endpoint_config["endpoints"][0]),
     )
     db_configs.append(db_config)
 
@@ -393,7 +422,6 @@ async def r_multi_db(
         client_kwargs=multi_db_client_kwargs(
             username, password, maint_notifications_config
         ),
-        health_check_url=extract_cluster_fqdn(endpoint_config["endpoints"][1]),
     )
     db_configs.append(db_config1)
 
@@ -402,7 +430,6 @@ async def r_multi_db(
         databases_config=db_configs,
         command_retry=command_retry,
         min_num_failures=min_num_failures,
-        health_checks=health_checks,
         health_check_probes=3,
         health_check_interval=health_check_interval,
         event_dispatcher=event_dispatcher,
