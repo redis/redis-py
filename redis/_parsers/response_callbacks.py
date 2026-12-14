@@ -556,3 +556,26 @@ def _get_response_callback(
             normalized_command, _RedisCallbacks.get(normalized_command)
         )
     return callback
+
+
+_COMMAND_CALLBACKS = (parse_command, parse_command_resp3, parse_command_unified)
+_COMMAND_NAMES = frozenset({"COMMAND", "command"})
+
+
+def _get_response_callback_name(args: tuple, callbacks: Mapping) -> Any:
+    """Return the name to look up the response callback of ``args`` under.
+
+    ``COMMAND`` with its subcommand as a separate argument, as in
+    ``("COMMAND", "DOCS", "get")``, uses the joined name in the caller's spelling
+    (``"COMMAND DOCS"``), so the reply is parsed as for the joined form.
+    ``COMMAND INFO`` keeps the ``COMMAND`` callback, which parses its reply. So does
+    any subcommand when the callback set for ``args[0]`` is a custom one, so that
+    callback still gets the reply. Callers call it only when ``len(args) > 1`` and
+    ``args[0]`` is a ``str`` in ``_COMMAND_NAMES``, so other commands skip this call.
+    """
+    command_name = args[0]
+    if callbacks.get(command_name) in _COMMAND_CALLBACKS:
+        subcommand = str_if_bytes(args[1])
+        if isinstance(subcommand, str) and subcommand.upper() != "INFO":
+            return f"{command_name} {subcommand}"
+    return command_name

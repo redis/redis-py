@@ -10,6 +10,7 @@ from redis import CrossSlotTransactionError, ConnectionPool, RedisClusterExcepti
 from redis.backoff import NoBackoff
 from redis.client import Redis
 from redis.cluster import PRIMARY, ClusterNode, RedisCluster
+from redis.connection import AbstractConnection
 from redis.observability import recorder
 from redis.observability.config import OTelConfig, MetricGroup
 from redis.observability.metrics import RedisMetricsCollector
@@ -1089,3 +1090,100 @@ class TestClusterTransactionMetricsRecording:
         assert "server.address" in attrs
         assert "server.port" in attrs
         assert "db.namespace" in attrs
+
+
+@pytest.mark.onlycluster
+@pytest.mark.parametrize(
+    "command, watching",
+    [("GET", True), ("EXEC", True), ("EXEC", False)],
+)
+def test_auth_error_drops_the_connection_only_while_watching(r, command, watching):
+    """
+    An auth error keeps the socket, so the handshake runs again on it. While
+    keys are watched it does not: the WATCH is dropped with the socket.
+    """
+    key = "auth-error-transaction"
+    r[key] = 0
+    original_parse = Redis.parse_response
+    failed_on = []
+
+    def fail_after_read(redis_node, conn, name, **options):
+        # The real reply is read first, so a kept socket stays in sync
+        result = original_parse(redis_node, conn, name, **options)
+        if name == command:
+            failed_on.append(conn)
+            raise redis.AuthenticationError("NOAUTH Authentication required.")
+        return result
+
+    with r.pipeline(transaction=True) as pipe:
+        if watching:
+            pipe.watch(key)
+        with patch.object(Redis, "parse_response", fail_after_read):
+            with pytest.raises(redis.AuthenticationError):
+                if command == "GET":
+                    pipe.get(key)
+                else:
+                    pipe.multi()
+                    pipe.set(key, 1)
+                    pipe.execute()
+
+    [connection] = failed_on
+    assert connection.is_connected is not watching
+
+
+@pytest.mark.onlycluster
+def test_external_auth_provider_error_is_retried_on_the_kept_connection(r):
+    """
+    An external auth provider that failed can recover, so a transaction whose
+    handshake fails with its error is retried, on the same socket: the socket
+    is kept, and the handshake runs again on it.
+    """
+    key = "provider-error-transaction"
+    r[key] = 0
+    pool = r.get_node_from_key(key).redis_connection.connection_pool
+    for connection in pool._available_connections:
+        # As after an auth error: the next use runs the handshake again
+        connection._needs_auth = True
+    original_handshake = AbstractConnection.on_connect_check_health
+    handshakes = []
+
+    def fail_first_handshake(self, *args, **kwargs):
+        handshakes.append((self, self._sock))
+        if len(handshakes) == 1:
+            raise redis.exceptions.ExternalAuthProviderError(
+                "problem with ENTRAID service"
+            )
+        return original_handshake(self, *args, **kwargs)
+
+    with r.pipeline(transaction=True) as pipe:
+        with patch.object(
+            AbstractConnection, "on_connect_check_health", fail_first_handshake
+        ):
+            pipe.multi()
+            pipe.incr(key)
+            assert pipe.execute() == [1]
+
+    (first, first_sock), (retried, retried_sock) = handshakes
+    assert retried is first
+    assert first_sock is not None
+    assert retried_sock is first_sock
+
+
+@pytest.mark.onlycluster
+def test_external_auth_provider_error_keeps_the_held_connection(r):
+    """
+    A retried external auth provider error is not a node failure: the
+    transaction keeps the connection it holds, and the retry runs the
+    handshake again on it.
+    """
+    with r.pipeline(transaction=True) as pipe:
+        pipe.multi()
+        pipe.get("provider-error-held")
+        strategy = pipe._execution_strategy
+        _, connection = strategy._get_client_and_connection_for_transaction()
+        strategy._reinitialize_on_error(
+            redis.exceptions.ExternalAuthProviderError("problem with ENTRAID service"),
+            1,
+        )
+        assert strategy._transaction_connection is connection
+        assert connection.is_connected

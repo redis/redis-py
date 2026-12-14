@@ -34,9 +34,11 @@ from redis.asyncio.connection import (
 )
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
+from redis.connection import _builtin_connect_func
 from redis.exceptions import (
     AuthenticationError,
     ConnectionError,
+    ExternalAuthProviderError,
     InvalidResponse,
     ResponseError,
     TimeoutError,
@@ -517,6 +519,7 @@ async def test_send_packed_command_writes_to_open_transport(socket_timeout):
     writer.drain = mock.AsyncMock()
     conn._reader = mock.Mock()
     conn._writer = writer
+    conn._needs_auth = False
 
     await conn.send_packed_command(b"PING", check_health=False)
 
@@ -825,11 +828,16 @@ async def test_connect_timeout_error_without_retry():
 @pytest.mark.fixed_client
 async def test_connect_raises_the_handshake_error_when_the_close_hangs():
     """
-    A rejected AUTH discards the new socket without waiting for it to close,
-    so a close that would time out does not replace the AuthenticationError
-    with a retryable TimeoutError.
+    A rejected AUTH in a user redis_connect_func discards the new socket
+    without waiting for it to close, so a close that would time out does not
+    replace the AuthenticationError with a retryable TimeoutError.
+    redis-py's own handshake keeps the socket instead.
     """
-    conn = Connection(socket_connect_timeout=0.01)
+
+    async def connect_func(connection) -> None:
+        raise AuthenticationError("invalid password")
+
+    conn = Connection(socket_connect_timeout=0.01, redis_connect_func=connect_func)
     writer = mock.Mock()
 
     async def never_closed() -> None:
@@ -842,13 +850,8 @@ async def test_connect_raises_the_handshake_error_when_the_close_hangs():
         conn._writer = writer
 
     conn._connect = mock.AsyncMock(side_effect=connect)
-    with patch.object(
-        conn,
-        "on_connect_check_health",
-        mock.AsyncMock(side_effect=AuthenticationError("invalid password")),
-    ):
-        with pytest.raises(AuthenticationError, match="invalid password"):
-            await conn.connect()
+    with pytest.raises(AuthenticationError, match="invalid password"):
+        await conn.connect()
 
     writer.close.assert_called_once()
     writer.wait_closed.assert_not_awaited()
@@ -2037,6 +2040,7 @@ async def test_read_response_error_reply_breaks_reference_cycle():
 async def test_send_packed_command_os_level_timeout_is_a_connection_error():
     conn = Connection(socket_timeout=1)
     conn._reader = conn._writer = mock.Mock()  # look connected
+    conn._needs_auth = False
     conn._send_packed_command = mock.AsyncMock(
         side_effect=OSError(ETIMEDOUT, "Operation timed out")
     )
@@ -2288,3 +2292,485 @@ class TestDeprecatedRespSymbols:
 
         with pytest.raises(AttributeError, match="nosuchattribute"):
             connection_module.nosuchattribute
+
+
+@pytest.mark.fixed_client
+class TestAuthErrorKeepsTheSocket:
+    """
+    An auth error keeps the socket and marks the connection for a new
+    handshake, which runs on that same socket before its next use.
+    """
+
+    @pytest.fixture(autouse=True)
+    async def _disconnect_after_the_test(self):
+        # A kept socket outlives the test otherwise. A connection freed later by
+        # the garbage collector disconnects then, inside another test that may
+        # count the closes it records.
+        self._connections = []
+        yield
+        for conn in self._connections:
+            # Through the class, as some tests mock the instance's disconnect
+            await type(conn).disconnect(conn, nowait=True)
+
+    def _track(self, conn):
+        self._connections.append(conn)
+        return conn
+
+    @staticmethod
+    def _writer():
+        writer = mock.Mock()
+        writer.transport.is_closing.return_value = False
+        writer.drain = mock.AsyncMock()
+        writer.wait_closed = mock.AsyncMock()
+        return writer
+
+    def _connection(self, **kwargs):
+        conn = self._track(Connection(**kwargs))
+        writer = self._writer()
+
+        async def connect():
+            conn._reader = mock.Mock()
+            conn._writer = writer
+
+        conn._connect = mock.AsyncMock(side_effect=connect)
+        conn.on_connect_check_health = mock.AsyncMock()
+        return conn, writer
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            AuthenticationError("WRONGPASS"),
+            ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
+    async def test_handshake_auth_error_keeps_the_socket(self, error):
+        conn, writer = self._connection(retry=Retry(NoBackoff(), 0))
+        conn.on_connect_check_health.side_effect = error
+
+        with pytest.raises(type(error)):
+            await conn.connect()
+
+        assert conn._writer is writer
+        assert conn._needs_auth
+
+        # The next use runs the handshake again, on the same socket
+        conn.on_connect_check_health.side_effect = None
+        await conn.send_command("PING", check_health=False)
+
+        conn._connect.assert_awaited_once()
+        assert conn.on_connect_check_health.await_count == 2
+        assert not conn._needs_auth
+        writer.writelines.assert_called_once()
+
+    async def test_connect_retries_the_handshake_on_the_same_socket(self):
+        conn, writer = self._connection(retry=Retry(NoBackoff(), 1))
+        conn.on_connect_check_health.side_effect = [
+            AuthenticationError("WRONGPASS"),
+            None,
+        ]
+
+        await conn.connect()
+
+        conn._connect.assert_awaited_once()
+        assert conn.on_connect_check_health.await_count == 2
+        assert conn._writer is writer
+        assert not conn._needs_auth
+
+    async def test_other_handshake_error_disconnects(self):
+        conn, _ = self._connection(retry=Retry(NoBackoff(), 0))
+        conn.on_connect_check_health.side_effect = ResponseError("ERR failed")
+
+        with pytest.raises(ResponseError):
+            await conn.connect()
+
+        assert not conn.is_connected
+        assert conn._needs_auth
+
+    async def test_connect_callbacks_run_after_the_handshake_runs_again(self):
+        conn, _ = self._connection(retry=Retry(NoBackoff(), 1))
+        conn.on_connect_check_health.side_effect = [
+            AuthenticationError("WRONGPASS"),
+            None,
+        ]
+        callback = mock.Mock()
+
+        class Listener:
+            def on_connect(self, connection):
+                callback(connection)
+
+        listener = Listener()
+        conn.register_connect_callback(listener.on_connect)
+
+        await conn.connect()
+
+        callback.assert_called_once_with(conn)
+
+    async def test_handshake_clears_the_pending_re_auth_token(self):
+        conn, _ = self._connection(retry=Retry(NoBackoff(), 0))
+        conn.on_connect_check_health.side_effect = AuthenticationError("WRONGPASS")
+        with pytest.raises(AuthenticationError):
+            await conn.connect()
+        conn.set_re_auth_token(mock.Mock())
+
+        conn.on_connect_check_health.side_effect = None
+        await conn.connect()
+
+        assert conn._re_auth_token is None
+
+    async def test_handshake_tail_reads_every_reply_before_raising(self):
+        conn = self._track(Connection(db=1, protocol=2))
+        conn._reader = mock.Mock()
+        conn._writer = self._writer()
+        conn._parser = mock.Mock()
+        conn.send_command = mock.AsyncMock()
+        replies = iter([AuthenticationError("NOAUTH")])
+
+        async def read_response(*args, **kwargs):
+            reply = next(replies, b"OK")
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        conn.read_response = mock.AsyncMock(side_effect=read_response)
+
+        with pytest.raises(AuthenticationError):
+            await conn.on_connect_check_health(check_health=False)
+
+        # SETINFO LIB-NAME, SETINFO LIB-VER and SELECT
+        assert conn.send_command.await_count == 3
+        assert conn.read_response.await_count == conn.send_command.await_count
+
+    async def test_handshake_tail_stops_when_a_read_drops_the_socket(self):
+        conn = self._track(Connection(db=1, protocol=2))
+        conn._reader = mock.Mock()
+        conn._writer = self._writer()
+        conn._parser = mock.Mock()
+        conn.send_command = mock.AsyncMock()
+
+        async def read_response(*args, **kwargs):
+            conn._reader = conn._writer = None
+            raise ConnectionError("closed")
+
+        conn.read_response = mock.AsyncMock(side_effect=read_response)
+
+        with pytest.raises(ConnectionError, match="closed"):
+            await conn.on_connect_check_health(check_health=False)
+
+        conn.read_response.assert_awaited_once()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            AuthenticationError("WRONGPASS"),
+            ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
+    @pytest.mark.parametrize("disconnect_on_error", [True, False])
+    async def test_read_response_auth_error_keeps_the_socket(
+        self, disconnect_on_error, error
+    ):
+        conn = self._track(Connection())
+        writer = self._writer()
+        conn._reader = mock.Mock()
+        conn._writer = writer
+        conn._needs_auth = False
+        conn._parser = mock.Mock()
+        conn._parser.read_response = mock.AsyncMock(side_effect=error)
+        conn.disconnect = mock.AsyncMock()
+
+        with pytest.raises(type(error)):
+            await conn.read_response(disconnect_on_error=disconnect_on_error)
+
+        conn.disconnect.assert_not_called()
+        assert conn._writer is writer
+        assert conn._needs_auth
+
+    async def test_disconnect_resets_needs_auth(self):
+        conn = Connection()
+        conn._reader = mock.Mock()
+        conn._writer = self._writer()
+        conn._needs_auth = False
+
+        await conn.disconnect()
+
+        assert conn._needs_auth
+
+    async def test_health_check_auth_error_is_not_retried(self):
+        conn = self._track(
+            Connection(health_check_interval=1, retry=Retry(NoBackoff(), 3))
+        )
+        conn._reader = mock.Mock()
+        conn._writer = self._writer()
+        conn._needs_auth = False
+        conn.next_health_check = 0
+        conn._send_ping = mock.AsyncMock(side_effect=AuthenticationError("NOAUTH"))
+        conn.disconnect = mock.AsyncMock()
+
+        with pytest.raises(AuthenticationError):
+            await conn.check_health()
+
+        conn._send_ping.assert_awaited_once()
+        conn.disconnect.assert_not_called()
+
+    async def test_auth_error_from_a_user_connect_func_disconnects(self):
+        # A user redis_connect_func may leave replies unread
+        async def connect_func(conn):
+            raise AuthenticationError("WRONGPASS")
+
+        conn, _ = self._connection(
+            retry=Retry(NoBackoff(), 0), redis_connect_func=connect_func
+        )
+
+        with pytest.raises(AuthenticationError):
+            await conn.connect()
+
+        assert not conn.is_connected
+        assert conn._needs_auth
+
+    async def test_user_connect_func_that_calls_on_connect_disconnects(self):
+        # Any error while a user function runs disconnects, as before
+        async def connect_func(conn):
+            await conn.on_connect()
+
+        conn, _ = self._connection(
+            retry=Retry(NoBackoff(), 0), redis_connect_func=connect_func
+        )
+        conn.on_connect_check_health.side_effect = AuthenticationError("WRONGPASS")
+
+        with pytest.raises(AuthenticationError):
+            await conn.connect()
+
+        assert not conn.is_connected
+
+    async def test_builtin_connect_func_keeps_the_socket(self):
+        async def connect_func(conn):
+            await conn.on_connect()
+
+        conn, writer = self._connection(
+            retry=Retry(NoBackoff(), 0),
+            redis_connect_func=_builtin_connect_func(connect_func),
+        )
+        conn.on_connect_check_health.side_effect = AuthenticationError("WRONGPASS")
+
+        with pytest.raises(AuthenticationError):
+            await conn.connect()
+
+        assert conn._writer is writer
+        assert conn._needs_auth
+
+    async def test_auth_error_after_on_connect_in_a_user_connect_func_disconnects(
+        self,
+    ):
+        async def connect_func(conn):
+            await conn.on_connect()
+            # The user's own command, after the built-in handshake succeeded
+            raise AuthenticationError("WRONGPASS")
+
+        conn, _ = self._connection(
+            retry=Retry(NoBackoff(), 0), redis_connect_func=connect_func
+        )
+
+        with pytest.raises(AuthenticationError):
+            await conn.connect()
+
+        assert not conn.is_connected
+
+    async def test_disconnected_socket_is_replaced_on_the_retry(self):
+        # A retry after a user connect func auth error opens a new socket
+        calls = []
+
+        async def connect_func(conn):
+            calls.append(conn._writer)
+            if len(calls) == 1:
+                raise AuthenticationError("WRONGPASS")
+
+        conn, _ = self._connection(
+            retry=Retry(NoBackoff(), 1), redis_connect_func=connect_func
+        )
+        writers = iter([self._writer(), self._writer()])
+
+        async def connect():
+            conn._reader = mock.Mock()
+            conn._writer = next(writers)
+
+        conn._connect.side_effect = connect
+
+        await conn.connect()
+
+        assert conn._connect.await_count == 2
+        assert calls[0] is not calls[1]
+        assert conn._writer is calls[1]
+
+    async def test_handshake_on_a_kept_socket_keeps_the_himport_tracking(self):
+        # The kept session still holds its prepared fieldsets, which a later
+        # discard must find
+        conn = self._track(Connection(protocol=2))
+        conn._reader = mock.Mock()
+        conn._writer = self._writer()
+        conn._parser = mock.Mock()
+        conn._himport_prepared = {"fs": 1}
+        conn.send_command = mock.AsyncMock()
+        conn.read_response = mock.AsyncMock(return_value=b"OK")
+
+        await conn.connect()
+
+        assert conn._himport_prepared == {"fs": 1}
+        await conn.disconnect()
+        assert conn._himport_prepared == {}
+
+    async def test_re_auth_skips_a_connection_that_needs_the_handshake(self):
+        conn = self._track(Connection())
+        conn._reader = mock.Mock()
+        conn._writer = self._writer()
+        conn._needs_auth = True
+        token = mock.Mock()
+        conn.set_re_auth_token(token)
+        conn.send_command = mock.AsyncMock()
+
+        await conn.re_auth()
+
+        conn.send_command.assert_not_called()
+        assert conn._re_auth_token is token
+
+
+_ASYNC_PYTHON_PARSERS = [_AsyncRESP2Parser, _AsyncRESP3Parser]
+_ALL_ASYNC_PARSERS = _ASYNC_PYTHON_PARSERS + [
+    pytest.param(
+        _AsyncHiredisParser,
+        marks=pytest.mark.skipif(
+            not HIREDIS_AVAILABLE, reason="hiredis is not installed"
+        ),
+    )
+]
+
+
+@pytest.mark.fixed_client
+class TestConnectionErrorRepliesLeaveTheStreamInSync:
+    """
+    An auth error keeps the socket, so the parser must move past the whole
+    reply that carried it: the next read gets the next reply.
+    """
+
+    @pytest.fixture
+    async def parser_and_stream(self, request):
+        # Created in the test's loop, which the stream binds to
+        stream = asyncio.StreamReader()
+        connection = types.SimpleNamespace(
+            _reader=stream,
+            encoder=redis.asyncio.connection.Encoder("utf-8", "strict", False),
+        )
+        parser = request.param(socket_read_size=65536)
+        parser.on_connect(connection)
+        yield parser, stream, connection
+        parser.on_disconnect()
+
+    @pytest.mark.parametrize("parser_and_stream", _ALL_ASYNC_PARSERS, indirect=True)
+    async def test_top_level_auth_error(self, parser_and_stream):
+        parser, stream, _ = parser_and_stream
+        stream.feed_data(b"-WRONGPASS invalid username-password pair\r\n+PONG\r\n")
+
+        with pytest.raises(AuthenticationError):
+            await parser.read_response()
+        assert await parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_stream", _ASYNC_PYTHON_PARSERS, indirect=True)
+    async def test_external_auth_provider_error_in_an_array(self, parser_and_stream):
+        # It is treated as an auth error, so it is read past too
+        parser, stream, _ = parser_and_stream
+        stream.feed_data(b"*2\r\n+OK\r\n-ERR problem with ENTRAID service\r\n+PONG\r\n")
+
+        with pytest.raises(ExternalAuthProviderError):
+            await parser.read_response()
+        assert await parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_stream", _ALL_ASYNC_PARSERS, indirect=True)
+    async def test_auth_error_first_in_an_array(self, parser_and_stream):
+        parser, stream, _ = parser_and_stream
+        stream.feed_data(b"*2\r\n-WRONGPASS invalid\r\n+OK\r\n+PONG\r\n")
+
+        with pytest.raises(AuthenticationError):
+            await parser.read_response()
+        assert await parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_stream", _ASYNC_PYTHON_PARSERS, indirect=True)
+    async def test_auth_error_later_in_an_array(self, parser_and_stream):
+        # As in the EXEC reply of a transaction that queued an AUTH
+        parser, stream, _ = parser_and_stream
+        stream.feed_data(b"*3\r\n+OK\r\n-WRONGPASS invalid\r\n:1\r\n+PONG\r\n")
+
+        with pytest.raises(AuthenticationError):
+            await parser.read_response()
+        assert await parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_stream", _ASYNC_PYTHON_PARSERS, indirect=True)
+    async def test_interrupted_reply_is_read_again_from_its_start(
+        self, parser_and_stream
+    ):
+        parser, stream, _ = parser_and_stream
+        stream.feed_data(b"*2\r\n-WRONGPASS invalid\r\n")
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(parser.read_response(), 0.05)
+
+        stream.feed_data(b"+OK\r\n+PONG\r\n")
+        with pytest.raises(AuthenticationError):
+            await parser.read_response()
+        assert await parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_stream", _ALL_ASYNC_PARSERS, indirect=True)
+    async def test_on_connect_with_the_same_stream_keeps_the_read_data(
+        self, parser_and_stream
+    ):
+        # The handshake runs again on the same stream after an auth error
+        parser, stream, connection = parser_and_stream
+        stream.feed_data(b"+FIRST\r\n+SECOND\r\n")
+        assert await parser.read_response() == b"FIRST"
+
+        parser.on_connect(connection)
+
+        assert await parser.read_response() == b"SECOND"
+
+    @pytest.mark.parametrize("parser_and_stream", [_AsyncRESP3Parser], indirect=True)
+    async def test_push_before_the_reply_is_handled_once(self, parser_and_stream):
+        # The rest of the reply is read again, but its push frames are not
+        # handled again
+        parser, stream, _ = parser_and_stream
+        handled = []
+
+        async def handler(response):
+            handled.append(response)
+
+        parser.set_invalidation_push_handler(handler)
+        stream.feed_data(
+            b">2\r\n$10\r\ninvalidate\r\n*1\r\n$3\r\nkey\r\n"
+            b"*2\r\n+OK\r\n-WRONGPASS invalid\r\n+PONG\r\n"
+        )
+
+        with pytest.raises(AuthenticationError):
+            await parser.read_response()
+        assert await parser.read_response() == b"PONG"
+        assert len(handled) == 1
+
+    @pytest.mark.parametrize("parser_and_stream", _ASYNC_PYTHON_PARSERS, indirect=True)
+    async def test_another_error_than_the_recorded_auth_error_wins(
+        self, parser_and_stream
+    ):
+        # A cancellation between recording the auth error and raising it must
+        # propagate, and must not leave the auth error for a later read
+        parser, stream, _ = parser_and_stream
+        read_reply = parser._read_response
+
+        async def interrupted(*args, **kwargs):
+            parser._auth_error = AuthenticationError("WRONGPASS")
+            raise asyncio.CancelledError
+
+        parser._read_response = interrupted
+        with pytest.raises(asyncio.CancelledError):
+            await parser.read_response()
+        assert parser._auth_error is None
+
+        parser._read_response = read_reply
+        stream.feed_data(b"+PONG\r\n")
+        assert await parser.read_response() == b"PONG"

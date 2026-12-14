@@ -33,7 +33,11 @@ from redis._defaults import (
 )
 from redis._parsers.encoders import Encoder
 from redis._parsers.helpers import bool_ok, decode_info, get_response_callbacks
-from redis._parsers.response_callbacks import _get_response_callback
+from redis._parsers.response_callbacks import (
+    _COMMAND_NAMES,
+    _get_response_callback,
+    _get_response_callback_name,
+)
 from redis.backoff import ExponentialWithJitterBackoff
 from redis.cache import CacheConfig, CacheInterface
 from redis.commands import (
@@ -66,6 +70,7 @@ from redis.event import (
     EventDispatcher,
 )
 from redis.exceptions import (
+    _AUTH_ERRORS,
     ConnectionError,
     ExecAbortError,
     PubSubError,
@@ -81,6 +86,7 @@ from redis.maint_notifications import (
     OSSMaintNotificationsHandler,
 )
 from redis.observability.attributes import PubSubDirection
+from redis.observability.config import OTelConfig
 from redis.observability.recorder import (
     record_error_count,
     record_operation_duration,
@@ -280,10 +286,16 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         """
         single_connection_client = kwargs.pop("single_connection_client", False)
         connection_pool = ConnectionPool.from_url(url, **kwargs)
-        client = cls(
-            connection_pool=connection_pool,
-            single_connection_client=single_connection_client,
-        )
+        try:
+            client = cls(
+                connection_pool=connection_pool,
+                single_connection_client=single_connection_client,
+            )
+        except BaseException:
+            # The pool was created here, and the caller gets no client to close
+            # it. An auth error keeps the socket of the single connection open.
+            connection_pool.disconnect()
+            raise
         client.auto_close_connection_pool = True
         return client
 
@@ -390,6 +402,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         oss_cluster_maint_notifications_handler: OSSMaintNotificationsHandler
         | None = None,
         metadata_resolver: MetadataResolver | None = None,
+        otel_config: OTelConfig | None = None,
     ) -> None:
         """
         Initialize a new Redis client.
@@ -467,6 +480,13 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             package.
             Argument is ignored when connection_pool is provided - configure it on the pool
             instead.
+        otel_config:
+            per-client OpenTelemetry configuration - see
+            `redis.observability.OTelConfig` for details. Its custom attributes
+            are added to the metrics recorded for this client, after the ones of
+            the configuration passed to `get_observability_instance().init()`.
+            Only `custom_attributes` is read from it.
+            Argument is ignored when connection_pool is provided.
         """
         if event_dispatcher is not None:
             self._event_dispatcher = event_dispatcher
@@ -588,6 +608,12 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                         "metadata_resolver": metadata_resolver,
                     }
                 )
+            if otel_config is not None:
+                kwargs.update(
+                    {
+                        "otel_config": otel_config,
+                    }
+                )
             connection_pool = ConnectionPool(**kwargs)
             self.auto_close_connection_pool = True
         else:
@@ -609,6 +635,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             )
 
         self.connection_pool = connection_pool
+        self.otel_config = getattr(connection_pool, "otel_config", None)
 
         if (cache_config or cache) and not check_protocol_version(
             self.connection_pool.get_protocol(), 3
@@ -619,7 +646,15 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         self.connection = None
         self._single_connection_client = single_connection_client
         if self._single_connection_client:
-            self.connection = self.connection_pool.get_connection()
+            try:
+                self.connection = self.connection_pool.get_connection()
+            except BaseException:
+                # The caller gets no client to close the pool this client
+                # created. An auth error keeps the socket of the connection
+                # open.
+                if self.auto_close_connection_pool:
+                    self.connection_pool.disconnect()
+                raise
             self._event_dispatcher.dispatch(
                 AfterSingleConnectionInstantiationEvent(
                     self.connection, ClientType.SYNC, self.single_connection_lock
@@ -651,6 +686,10 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
     def get_connection_kwargs(self) -> Dict:
         """Get the connection's key-word arguments"""
         return self.connection_pool.connection_kwargs
+
+    #: The per-client OpenTelemetry configuration of the connection pool. Read once
+    #: when the pool is assigned: it is passed with every recorded metric.
+    otel_config: OTelConfig | None = None
 
     @property
     def himport_registry(self) -> HImportRegistry:
@@ -936,22 +975,27 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         """Delegate to the shared sync HIMPORT executor."""
         return _himport_exec.execute_set(self, conn, key, fieldset_name, values)
 
-    def _close_connection(
+    def _on_command_failure(
         self,
         conn,
-        error: Optional[Exception] = None,
-        failure_count: Optional[int] = None,
-        start_time: Optional[float] = None,
-        command_name: Optional[str] = None,
+        error: Exception | None = None,
+        failure_count: int | None = None,
+        start_time: float | None = None,
+        command_name: str | None = None,
     ) -> None:
         """
-        Close the connection before retrying.
+        Handle a failed attempt of a command, before the retry policy decides
+        whether to retry it.
 
-        The supported exceptions are already checked in the
-        retry object so we don't need to do it here.
+        Records the failed attempt, then prepares the connection for the next
+        one:
 
-        After we disconnect the connection, it will try to reconnect and
-        do a health check as part of the send_command logic(on connection level).
+        - After an auth error, the socket is kept. The connection runs the
+          whole handshake again on it before the next command.
+        - After any other error, the connection is closed. The next command
+          opens a new socket and runs the handshake on it.
+
+        The retry object has already checked that the error is supported.
         """
         if error and failure_count <= conn.retry.get_retries():
             record_operation_duration(
@@ -962,9 +1006,11 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 db_namespace=str(conn.db),
                 error=error,
                 retry_attempts=failure_count,
+                otel_config=self.otel_config,
             )
 
-        conn.disconnect()
+        if not isinstance(error, _AUTH_ERRORS):
+            conn.disconnect()
 
     # COMMAND EXECUTION AND PROTOCOL PARSING
     def execute_command(self, *args, **options):
@@ -974,6 +1020,14 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         """Execute a command and return a parsed response"""
         pool = self.connection_pool
         command_name = args[0]
+        if (
+            len(args) > 1
+            and isinstance(command_name, str)
+            and command_name in _COMMAND_NAMES
+        ):
+            callback_name = _get_response_callback_name(args, self.response_callbacks)
+        else:
+            callback_name = command_name
         conn = self.connection or pool.get_connection()
 
         # Start timing for observability
@@ -985,14 +1039,16 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             if is_debug_log_enabled():
                 add_debug_log_for_operation_failure(conn, error, args)
             actual_retry_attempts[0] = failure_count
-            self._close_connection(conn, error, failure_count, start_time, command_name)
+            self._on_command_failure(
+                conn, error, failure_count, start_time, command_name
+            )
 
         if self._single_connection_client:
             self.single_connection_lock.acquire()
         try:
             result = conn.retry.call_with_retry(
                 lambda: self._send_command_parse_response(
-                    conn, command_name, *args, **options
+                    conn, callback_name, *args, **options
                 ),
                 failure_callback,
                 with_failure_count=True,
@@ -1004,6 +1060,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 server_address=getattr(conn, "host", None),
                 server_port=getattr(conn, "port", None),
                 db_namespace=str(conn.db),
+                otel_config=self.otel_config,
             )
             return result
         except Exception as e:
@@ -1015,13 +1072,14 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 error_type=e,
                 retry_attempts=actual_retry_attempts[0],
                 is_internal=False,
+                otel_config=self.otel_config,
             )
             raise
 
         finally:
             try:
                 if conn and conn.should_reconnect():
-                    self._close_connection(conn)
+                    conn.disconnect()
                     conn.connect()
             finally:
                 if self._single_connection_client:
@@ -1253,6 +1311,7 @@ class PubSub:
         event_dispatcher: Optional["EventDispatcher"] = None,
     ):
         self.connection_pool = connection_pool
+        self.otel_config = getattr(connection_pool, "otel_config", None)
         self.shard_hint = shard_hint
         self.ignore_subscribe_messages = ignore_subscribe_messages
         self.connection = None
@@ -1277,6 +1336,10 @@ class PubSub:
         if self.push_handler_func is None:
             _set_info_logger()
         self.reset()
+
+    #: The per-client OpenTelemetry configuration of the connection pool. Read once
+    #: when the pool is assigned: it is passed with every recorded metric.
+    otel_config: OTelConfig | None = None
 
     def __enter__(self) -> Self:
         return self
@@ -1436,7 +1499,12 @@ class PubSub:
                     db_namespace=str(conn.db),
                     error=error,
                     retry_attempts=failure_count,
+                    otel_config=self.otel_config,
                 )
+        # A pubsub connection is closed after an auth error too: the
+        # handshake that must run again cannot run on a subscribed socket.
+        # RESP2 rejects it, and on RESP3 its reads would swallow pubsub
+        # messages.
         conn.disconnect()
         conn.connect()
 
@@ -1489,6 +1557,7 @@ class PubSub:
                     server_address=getattr(conn, "host", None),
                     server_port=getattr(conn, "port", None),
                     db_namespace=str(conn.db),
+                    otel_config=self.otel_config,
                 )
 
             return response
@@ -1501,6 +1570,7 @@ class PubSub:
                 error_type=e,
                 retry_attempts=actual_retry_attempts[0],
                 is_internal=False,
+                otel_config=self.otel_config,
             )
             raise
 
@@ -1855,6 +1925,7 @@ class PubSub:
             record_pubsub_message(
                 direction=PubSubDirection.RECEIVE,
                 channel=channel,
+                otel_config=self.otel_config,
             )
         elif message_type == "smessage":
             channel = str_if_bytes(message["channel"])
@@ -1862,6 +1933,7 @@ class PubSub:
                 direction=PubSubDirection.RECEIVE,
                 channel=channel,
                 sharded=True,
+                otel_config=self.otel_config,
             )
 
         # if this is an unsubscribe message, remove it from memory.
@@ -2034,6 +2106,7 @@ class Pipeline(Redis):
         shard_hint,
     ):
         self.connection_pool = connection_pool
+        self.otel_config = getattr(connection_pool, "otel_config", None)
         self.connection: Optional[Connection] = None
         self.response_callbacks = response_callbacks
         self.transaction = transaction
@@ -2112,23 +2185,32 @@ class Pipeline(Redis):
             return self.immediate_execute_command(*args, **kwargs)
         return self.pipeline_execute_command(*args, **kwargs)
 
-    def _disconnect_reset_raise_on_watching(
+    def _on_immediate_command_failure(
         self,
         conn: AbstractConnection,
         error: Exception,
-        failure_count: Optional[int] = None,
-        start_time: Optional[float] = None,
-        command_name: Optional[str] = None,
+        failure_count: int | None = None,
+        start_time: float | None = None,
+        command_name: str | None = None,
     ) -> None:
         """
-        Close the connection reset watching state and
-        raise an exception if we were watching.
+        Handle a failed attempt of a command that runs immediately, such as
+        WATCH or a command sent after it, before the retry policy decides
+        whether to retry it.
 
-        The supported exceptions are already checked in the
-        retry object so we don't need to do it here.
+        Records the failed attempt, then prepares the connection for the next
+        one:
 
-        After we disconnect the connection, it will try to reconnect and
-        do a health check as part of the send_command logic(on connection level).
+        - After an auth error while no keys are watched, the socket is kept.
+          The connection runs the whole handshake again on it before the next
+          command.
+        - After any other error, or while keys are watched, the connection is
+          closed. The next command opens a new socket.
+
+        While keys are watched, it also resets the pipeline and raises a
+        WatchError, so the caller runs the transaction again.
+
+        The retry object has already checked that the error is supported.
         """
         if error and failure_count <= conn.retry.get_retries():
             record_operation_duration(
@@ -2139,8 +2221,10 @@ class Pipeline(Redis):
                 db_namespace=str(conn.db),
                 error=error,
                 retry_attempts=failure_count,
+                otel_config=self.otel_config,
             )
-        conn.disconnect()
+        if self.watching or not isinstance(error, _AUTH_ERRORS):
+            conn.disconnect()
 
         # if we were already watching a variable, the watch is no longer
         # valid since this connection has died. raise a WatchError, which
@@ -2174,7 +2258,7 @@ class Pipeline(Redis):
             if is_debug_log_enabled():
                 add_debug_log_for_operation_failure(conn, error, args)
             actual_retry_attempts[0] = failure_count
-            self._disconnect_reset_raise_on_watching(
+            self._on_immediate_command_failure(
                 conn, error, failure_count, start_time, command_name
             )
 
@@ -2193,6 +2277,7 @@ class Pipeline(Redis):
                 server_address=getattr(conn, "host", None),
                 server_port=getattr(conn, "port", None),
                 db_namespace=str(conn.db),
+                otel_config=self.otel_config,
             )
 
             return response
@@ -2205,6 +2290,7 @@ class Pipeline(Redis):
                 error_type=e,
                 retry_attempts=actual_retry_attempts[0],
                 is_internal=False,
+                otel_config=self.otel_config,
             )
             raise
 
@@ -2239,6 +2325,9 @@ class Pipeline(Redis):
         )
         connection.send_packed_command(all_cmds)
         errors = []
+        # An auth error keeps the socket, so every reply up to and including
+        # the EXEC is read before it is raised
+        auth_error = None
 
         # parse off the response for MULTI
         # NOTE: we need to handle ResponseErrors here and continue
@@ -2248,6 +2337,8 @@ class Pipeline(Redis):
             self.parse_response(connection, "_")
         except ResponseError as e:
             errors.append((0, e))
+        except _AUTH_ERRORS as e:
+            auth_error = e
 
         # and all the other commands
         for i, command in enumerate(commands):
@@ -2259,14 +2350,23 @@ class Pipeline(Redis):
                 except ResponseError as e:
                     self.annotate_exception(e, i + 1, command[0])
                     errors.append((i, e))
+                except _AUTH_ERRORS as e:
+                    if auth_error is None:
+                        auth_error = e
 
         # parse the EXEC.
         try:
             response = self.parse_response(connection, "_")
         except ExecAbortError:
+            if auth_error is not None:
+                raise auth_error
             if errors:
                 raise errors[0][1]
             raise
+        except _AUTH_ERRORS as e:
+            raise auth_error or e
+        if auth_error is not None:
+            raise auth_error
 
         # EXEC clears any watched keys
         self.watching = False
@@ -2329,6 +2429,9 @@ class Pipeline(Redis):
         prep_error = _himport_exec.drain_pipeline_prepares(self, connection, fieldsets)
 
         responses = []
+        # An auth error keeps the socket, so the rest of the batch is read
+        # before it is raised
+        auth_error = None
         try:
             for args, options in commands:
                 try:
@@ -2337,6 +2440,9 @@ class Pipeline(Redis):
                     )
                 except ResponseError as e:
                     responses.append(e)
+                except _AUTH_ERRORS as e:
+                    if auth_error is None:
+                        auth_error = e
         except BaseException:
             # A response callback raised, so the replies of the rest of the batch
             # are still on the socket. Drop the connection rather than hand them to
@@ -2347,6 +2453,8 @@ class Pipeline(Redis):
         # A PREPARE failure (rare: an invalid fieldset definition) is a hard error,
         # raised regardless of raise_on_error as it was before folding -- only now
         # every reply has already been drained.
+        if auth_error is not None:
+            raise auth_error
         if prep_error is not None:
             raise prep_error
         if raise_on_error:
@@ -2389,22 +2497,31 @@ class Pipeline(Redis):
                 if not exist:
                     s.sha = immediate("SCRIPT LOAD", s.script)
 
-    def _disconnect_raise_on_watching(
+    def _on_execute_failure(
         self,
         conn: AbstractConnection,
         error: Exception,
-        failure_count: Optional[int] = None,
-        start_time: Optional[float] = None,
-        command_name: Optional[str] = None,
+        failure_count: int | None = None,
+        start_time: float | None = None,
+        command_name: str | None = None,
     ) -> None:
         """
-        Close the connection, raise an exception if we were watching.
+        Handle a failed attempt of execute(), before the retry policy decides
+        whether to retry it.
 
-        The supported exceptions are already checked in the
-        retry object so we don't need to do it here.
+        Records the failed attempt, then prepares the connection for the next
+        one:
 
-        After we disconnect the connection, it will try to reconnect and
-        do a health check as part of the send_command logic(on connection level).
+        - After an auth error while no keys are watched, the socket is kept.
+          The connection runs the whole handshake again on it before the next
+          attempt.
+        - After any other error, or while keys are watched, the connection is
+          closed. The next attempt opens a new socket.
+
+        While keys are watched, it also raises a WatchError, so the caller
+        runs the transaction again.
+
+        The retry object has already checked that the error is supported.
         """
         if error and failure_count <= conn.retry.get_retries():
             record_operation_duration(
@@ -2415,8 +2532,10 @@ class Pipeline(Redis):
                 db_namespace=str(conn.db),
                 error=error,
                 retry_attempts=failure_count,
+                otel_config=self.otel_config,
             )
-        conn.disconnect()
+        if self.watching or not isinstance(error, _AUTH_ERRORS):
+            conn.disconnect()
         # if we were watching a variable, the watch is no longer valid
         # since this connection has died. raise a WatchError, which
         # indicates the user should retry this transaction.
@@ -2455,7 +2574,7 @@ class Pipeline(Redis):
             if is_debug_log_enabled():
                 add_debug_log_for_operation_failure(conn, error, (operation_name,))
             actual_retry_attempts[0] = failure_count
-            self._disconnect_raise_on_watching(
+            self._on_execute_failure(
                 conn, error, failure_count, start_time, operation_name
             )
 
@@ -2472,6 +2591,7 @@ class Pipeline(Redis):
                 server_address=getattr(conn, "host", None),
                 server_port=getattr(conn, "port", None),
                 db_namespace=str(conn.db),
+                otel_config=self.otel_config,
             )
             return response
         except Exception as e:
@@ -2483,6 +2603,7 @@ class Pipeline(Redis):
                 error_type=e,
                 retry_attempts=actual_retry_attempts[0],
                 is_internal=False,
+                otel_config=self.otel_config,
             )
             raise
 
