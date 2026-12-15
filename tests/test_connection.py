@@ -25,6 +25,7 @@ import redis
 from packaging.version import Version
 from redis import ConnectionPool, Redis
 from redis._parsers import _HiredisParser, _RESP2Parser, _RESP3Parser
+from redis._parsers.base import MAX_NESTING_DEPTH
 from redis._parsers.hiredis import NOT_ENOUGH_DATA, _socket_can_read, _socket_is_closed
 from redis._parsers.socket import SocketBuffer
 from redis.backoff import NoBackoff
@@ -4617,40 +4618,61 @@ HIREDIS_LIMITS_NESTING_DEPTH = HIREDIS_AVAILABLE and Version(
 @pytest.mark.fixed_client
 class TestDeeplyNestedReplyInvalidatesConnection:
     """Deeply nested aggregate replies fail mid-parse: the pure-Python parsers
-    exhaust the stack (RecursionError) and hiredis >= 3.4.1 hits its own nesting
-    limit (InvalidResponse). Both are unrecoverable by re-parsing, so both must drop
-    the connection even under disconnect_on_error=False. #4144 converts the
-    pure-Python case into a bounded-depth InvalidResponse; catching
-    RecursionError here is what stops the loop until that lands.
+    bound nesting at MAX_NESTING_DEPTH (the same limit hiredis >= 3.4.1
+    enforces in C) and raise InvalidResponse past it, converting any
+    RecursionError from a process whose recursion limit is reached first into
+    the same InvalidResponse. Both are unrecoverable by re-parsing, so both
+    must drop the connection even under disconnect_on_error=False.
     """
 
     PUBSUB_KWARGS = dict(disconnect_on_error=False, push_request=True)
 
-    @pytest.mark.skipif(
-        platform.python_implementation() == "PyPy",
-        reason="PyPy bounds recursion by stack bytes; unwinding the overflow can "
-        "abort the interpreter (#4144 replaces the RecursionError)",
+    @pytest.mark.parametrize(
+        "parser_class",
+        [_RESP2Parser, _RESP3Parser],
+        ids=["RESP2Parser", "RESP3Parser"],
     )
-    def test_python_parser_recursion_error_disconnects(self):
-        # 3000 levels exceed CPython's recursion limit. PyPy, which would need far
-        # more, is skipped: unwinding the RecursionError from a native stack
-        # overflow through its JIT frames intermittently aborts the interpreter.
-        conn = _connection_with_stream(_deeply_nested_reply(3000), _RESP2Parser)
+    def test_python_parser_nesting_limit_disconnects(self, parser_class):
+        # 3000 levels exceed MAX_NESTING_DEPTH. The caller sees the
+        # InvalidResponse a hiredis parser raises for the same reply, never a
+        # RecursionError, on CPython and PyPy alike: the depth bound (or the
+        # RecursionError conversion behind it) fires before the stack does.
+        conn = _connection_with_stream(_deeply_nested_reply(3000), parser_class)
 
-        # A GC pass at the recursion limit would run finalizers of garbage left
-        # by earlier tests with no stack left to report their errors, so collect
-        # first and keep GC off during the deep parse.
-        gc.collect()
-        gc_was_enabled = gc.isenabled()
-        gc.disable()
-        try:
-            with pytest.raises(RecursionError):
-                conn.read_response(**self.PUBSUB_KWARGS)
-        finally:
-            if gc_was_enabled:
-                gc.enable()
+        with pytest.raises(redis.InvalidResponse):
+            conn.read_response(**self.PUBSUB_KWARGS)
 
         assert conn.is_connected is False
+
+    @pytest.mark.parametrize(
+        "parser_class",
+        [_RESP2Parser, _RESP3Parser],
+        ids=["RESP2Parser", "RESP3Parser"],
+    )
+    def test_nesting_at_the_limit_parses_and_past_it_fails(self, parser_class):
+        # _deeply_nested_reply(n) nests n + 1 aggregates (the wrappers plus
+        # the innermost empty array), so MAX_NESTING_DEPTH - 1 wrappers is
+        # the deepest reply that parses -- the same boundary hiredis
+        # enforces. Parsing it needs stack headroom past the default
+        # recursion limit, so raise the limit for this test only.
+        at_limit = _connection_with_stream(
+            _deeply_nested_reply(MAX_NESTING_DEPTH - 1), parser_class
+        )
+        past_limit = _connection_with_stream(
+            _deeply_nested_reply(MAX_NESTING_DEPTH), parser_class
+        )
+
+        old_limit = sys.getrecursionlimit()
+        sys.setrecursionlimit(old_limit + MAX_NESTING_DEPTH + 1000)
+        try:
+            at_limit.read_response(**self.PUBSUB_KWARGS)
+            with pytest.raises(redis.InvalidResponse):
+                past_limit.read_response(**self.PUBSUB_KWARGS)
+        finally:
+            sys.setrecursionlimit(old_limit)
+
+        assert at_limit.is_connected is True
+        assert past_limit.is_connected is False
 
     @pytest.mark.skipif(
         not HIREDIS_LIMITS_NESTING_DEPTH,
