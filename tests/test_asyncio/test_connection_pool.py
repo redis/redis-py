@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
+from redis.maint_notifications import MaintenanceState, MaintNotificationsConfig
 from redis.observability.metrics import CloseReason
 from redis.auth.token import TokenInterface
 from tests.conftest import skip_if_redis_enterprise, skip_if_server_version_lt
@@ -71,7 +72,7 @@ class TestRedisAutoReleaseConnectionPool:
     async def test_do_not_auto_disconnect_redis_created_pool(self, r2: redis.Redis):
         assert r2.auto_close_connection_pool is False, (
             "The connection pool should not be disconnected as a manually created "
-            "connection pool was passed in in conftest.py"
+            "connection pool was passed in conftest.py"
         )
         new_conn = await self.create_two_conn(r2)
         assert self.get_total_connected_connections(r2.connection_pool) == 2
@@ -87,7 +88,7 @@ class TestRedisAutoReleaseConnectionPool:
         await r.aclose()
         assert self.get_total_connected_connections(r.connection_pool) == 2, (
             "The connection pool should not be disconnected as a manually created "
-            "connection pool was passed in in conftest.py"
+            "connection pool was passed in conftest.py"
         )
         assert self.has_no_connected_connections(r.connection_pool)
 
@@ -117,15 +118,18 @@ class DummyConnection(Connection):
     def __init__(self, **kwargs):
         self.kwargs = kwargs
         self._connected = False
+        self._needs_auth = True
 
     def repr_pieces(self):
         return [("id", id(self)), ("kwargs", self.kwargs)]
 
     async def connect(self):
         self._connected = True
+        self._needs_auth = False
 
     async def disconnect(self):
         self._connected = False
+        self._needs_auth = True
 
     @property
     def is_connected(self):
@@ -142,6 +146,12 @@ class DummyConnection(Connection):
 
     def should_reconnect(self):
         return False
+
+    def _force_disconnect(self):
+        self._connected = False
+
+    def extract_connection_details(self) -> str:
+        return "DummyConnection"
 
 
 class TestConnectionPool:
@@ -184,17 +194,15 @@ class TestConnectionPool:
         async with aclosing(pool):
             pass
 
-    async def test_multiple_connections(self, master_host):
-        connection_kwargs = {"host": master_host[0]}
-        async with self.get_pool(connection_kwargs=connection_kwargs) as pool:
+    async def test_multiple_connections(self, master_connection_kwargs):
+        async with self.get_pool(connection_kwargs=master_connection_kwargs) as pool:
             c1 = await pool.get_connection()
             c2 = await pool.get_connection()
             assert c1 != c2
 
-    async def test_max_connections(self, master_host):
-        connection_kwargs = {"host": master_host[0]}
+    async def test_max_connections(self, master_connection_kwargs):
         async with self.get_pool(
-            max_connections=2, connection_kwargs=connection_kwargs
+            max_connections=2, connection_kwargs=master_connection_kwargs
         ) as pool:
             await pool.get_connection()
             await pool.get_connection()
@@ -204,9 +212,13 @@ class TestConnectionPool:
     @pytest.mark.fixed_client
     async def test_failed_re_auth_does_not_stop_the_other_connections(self):
         async with self.get_pool(connection_class=DummyConnection) as pool:
-            failing = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+            failing = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
             failing.send_command.side_effect = redis.ConnectionError("broken")
-            other = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+            other = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
             in_use = mock.Mock(spec=Connection)
             pool._available_connections.extend([failing, other])
             pool._in_use_connections.add(in_use)
@@ -221,11 +233,20 @@ class TestConnectionPool:
             in_use.set_re_auth_token.assert_called_once_with(token)
 
     @pytest.mark.fixed_client
-    async def test_re_auth_stops_at_authentication_error(self):
+    async def test_re_auth_continues_past_authentication_error(self):
+        """
+        One rejected AUTH does not stop the others: a standalone endpoint can
+        front several proxies. The rejected connection keeps the token pending,
+        in-use connections get it, and the rejection is raised at the end.
+        """
         async with self.get_pool(connection_class=DummyConnection) as pool:
-            failing = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 3))
+            failing = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 3), _needs_auth=False
+            )
             failing.read_response.side_effect = redis.AuthenticationError("expired")
-            other = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+            other = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
             in_use = mock.Mock(spec=Connection)
             pool._available_connections.extend([failing, other])
             pool._in_use_connections.add(in_use)
@@ -237,12 +258,95 @@ class TestConnectionPool:
                 await pool.re_auth_callback(token)
 
             failing.read_response.assert_awaited_once()
-            other.send_command.assert_not_awaited()
-            in_use.set_re_auth_token.assert_not_called()
+            failing.set_re_auth_token.assert_called_once_with(token)
+            other.send_command.assert_awaited_once_with("AUTH", "oid", "value")
+            assert other.set_re_auth_token.call_args_list == [
+                mock.call(token),
+                mock.call(None),
+            ]
+            in_use.set_re_auth_token.assert_called_once_with(token)
 
-    async def test_reuse_previously_released_connection(self, master_host):
-        connection_kwargs = {"host": master_host[0]}
-        async with self.get_pool(connection_kwargs=connection_kwargs) as pool:
+    async def test_re_auth_sends_every_auth_before_reading_a_reply(self):
+        """The pool lock is held for about one round trip, not one per connection."""
+        async with self.get_pool(connection_class=DummyConnection) as pool:
+            calls = mock.Mock()
+            first = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
+            second = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
+            calls.attach_mock(first, "first")
+            calls.attach_mock(second, "second")
+            pool._available_connections.extend([first, second])
+            token = mock.Mock()
+            token.try_get.return_value = "oid"
+            token.get_value.return_value = "value"
+
+            await pool.re_auth_callback(token)
+
+            assert [
+                name for name, _, _ in calls.mock_calls if "set_re_auth" not in name
+            ] == [
+                "first.send_command",
+                "second.send_command",
+                "first.read_response",
+                "second.read_response",
+            ]
+
+    async def test_re_auth_does_not_connect_a_disconnected_free_connection(self):
+        """It authenticates when it connects; connecting here would hold the lock."""
+        async with self.get_pool(connection_class=DummyConnection) as pool:
+            disconnected = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+            disconnected.is_connected = False
+            pool._available_connections.append(disconnected)
+
+            await pool.re_auth_callback(mock.Mock())
+
+            disconnected.send_command.assert_not_awaited()
+            disconnected.set_re_auth_token.assert_not_called()
+
+    @pytest.mark.fixed_client
+    async def test_re_auth_skips_a_free_connection_that_needs_the_handshake(self):
+        """It authenticates in the handshake; running it here would hold the lock."""
+        async with self.get_pool(connection_class=DummyConnection) as pool:
+            needs_auth = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=True
+            )
+            needs_auth.is_connected = True
+            pool._available_connections.append(needs_auth)
+
+            await pool.re_auth_callback(mock.Mock())
+
+            needs_auth.send_command.assert_not_awaited()
+            needs_auth.set_re_auth_token.assert_not_called()
+
+    async def test_cancelled_re_auth_disconnects_the_connections_with_unread_replies(
+        self,
+    ):
+        """
+        The AUTH replies not read yet would be read by the next command on
+        those connections, as its own reply.
+        """
+        async with self.get_pool(connection_class=DummyConnection) as pool:
+            first = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
+            first.read_response.side_effect = asyncio.CancelledError()
+            second = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
+            pool._available_connections.extend([first, second])
+
+            with pytest.raises(asyncio.CancelledError):
+                await pool.re_auth_callback(mock.Mock())
+
+            first._force_disconnect.assert_called_once()
+            second._force_disconnect.assert_called_once()
+            second.read_response.assert_not_awaited()
+
+    async def test_reuse_previously_released_connection(self, master_connection_kwargs):
+        async with self.get_pool(connection_kwargs=master_connection_kwargs) as pool:
             c1 = await pool.get_connection()
             await pool.release(c1)
             c2 = await pool.get_connection()
@@ -272,12 +376,8 @@ class TestConnectionPool:
             expected = "path=/abc,db=1,client_name=test-client"
             assert expected in repr(pool)
 
-    async def test_pool_disconnect(self, master_host):
-        connection_kwargs = {
-            "host": master_host[0],
-            "port": master_host[1],
-        }
-        async with self.get_pool(connection_kwargs=connection_kwargs) as pool:
+    async def test_pool_disconnect(self, master_connection_kwargs):
+        async with self.get_pool(connection_kwargs=master_connection_kwargs) as pool:
             conn = await pool.get_connection()
             await pool.disconnect(inuse_connections=True)
             assert not conn.is_connected
@@ -564,6 +664,77 @@ class TestBlockingConnectionPool:
             assert c1 == c2
 
     @pytest.mark.fixed_client
+    async def test_checkout_waits_for_idle_re_auth(self):
+        async with self.get_pool(max_connections=1) as pool:
+            connection = await pool.get_connection()
+            await pool.release(connection)
+            auth_started = asyncio.Event()
+            finish_auth = asyncio.Event()
+            checkout_started = asyncio.Event()
+
+            async def read_auth_response():
+                auth_started.set()
+                await finish_auth.wait()
+                return b"OK"
+
+            async def checkout():
+                checkout_started.set()
+                return await pool.get_connection()
+
+            connection.retry = Retry(NoBackoff(), 0)
+            connection.send_command = AsyncMock()
+            connection.read_response = AsyncMock(side_effect=read_auth_response)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+
+            refresh = asyncio.create_task(pool.re_auth_callback(token))
+            await auth_started.wait()
+            acquire = asyncio.create_task(checkout())
+            try:
+                await checkout_started.wait()
+                assert not acquire.done()
+                assert pool._available_connections == [connection]
+                assert not pool._in_use_connections
+            finally:
+                finish_auth.set()
+                await asyncio.gather(refresh, acquire)
+
+            assert acquire.result() is connection
+            connection.send_command.assert_awaited_once_with("AUTH", "default", "token")
+            await pool.release(connection)
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+    async def test_checkout_interrupted_while_pool_locked(self, cancel):
+        async with self.get_pool(max_connections=1, timeout=0.01) as pool:
+            connection = await pool.get_connection()
+            await pool.release(connection)
+            checkout_started = asyncio.Event()
+
+            async def checkout():
+                checkout_started.set()
+                return await pool.get_connection()
+
+            async with pool._lock:
+                acquire = asyncio.create_task(checkout())
+                await checkout_started.wait()
+                if cancel:
+                    acquire.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await acquire
+                else:
+                    with pytest.raises(
+                        redis.ConnectionError, match="No connection available"
+                    ):
+                        await acquire
+                assert pool._available_connections == [connection]
+                assert not pool._in_use_connections
+
+            assert await pool.get_connection() is connection
+            await pool.release(connection)
+
+    @pytest.mark.fixed_client
     def test_repr_contains_db_info_tcp(self):
         pool = redis.ConnectionPool(
             host="localhost", port=6379, client_name="test-client"
@@ -607,6 +778,264 @@ class TestBlockingConnectionPool:
         assert "host=localhost" in repr_output
         assert "port=6379" in repr_output
         assert "db=0" in repr_output
+
+
+class TestReleaseWhenCancelled:
+    """
+    A connection must go back to the pool even if the caller is cancelled while
+    release() waits for the pool lock (held e.g. by a streaming-credentials
+    re-auth).
+    """
+
+    @staticmethod
+    async def _wait_until_released(pool, connection) -> None:
+        async with asyncio.timeout(2):
+            while connection in pool._in_use_connections:
+                await asyncio.sleep(0.01)
+        assert connection in pool._available_connections
+
+    @staticmethod
+    def _signal_release(pool):
+        """Patch pool.release to set an event once it has been entered."""
+        entered = asyncio.Event()
+        release = pool.release
+
+        async def signalling_release(connection):
+            entered.set()
+            return await release(connection)
+
+        return entered, patch.object(pool, "release", side_effect=signalling_release)
+
+    @pytest.mark.parametrize("pool_class", [ConnectionPool, BlockingConnectionPool])
+    async def test_get_connection_releases_when_cancelled(self, pool_class):
+        pool = pool_class(connection_class=DummyConnection)
+        started = asyncio.Event()
+
+        async def hang(connection):
+            started.set()
+            await asyncio.Event().wait()
+
+        entered, signal_release = self._signal_release(pool)
+        with patch.object(pool, "ensure_connection", side_effect=hang), signal_release:
+            task = asyncio.ensure_future(pool.get_connection())
+            await started.wait()
+            (leased,) = pool._in_use_connections
+            await pool._lock.acquire()
+            try:
+                task.cancel()
+                await entered.wait()  # the cleanup release() waits for the lock
+                task.cancel()  # again, as a level-triggered scope would
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                pool._lock.release()
+        await self._wait_until_released(pool, leased)
+
+    async def test_background_release_failure_is_logged(self, caplog):
+        pool = ConnectionPool(connection_class=DummyConnection)
+        connection = await pool.get_connection()
+        await pool._lock.acquire()
+        task = asyncio.ensure_future(pool.release(connection))
+        await asyncio.sleep(0.01)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        # The listeners run before the lock now, so fail a step that the
+        # background release runs after it
+        with patch.object(pool, "_finish_release", side_effect=RuntimeError("x")):
+            pool._lock.release()
+            await self._wait_until_released(pool, connection)
+            await asyncio.sleep(0.01)  # let the done callback run
+        assert not pool._background_releases
+        assert "A background connection release failed" in caplog.text
+
+    @staticmethod
+    def _hang_disconnect(connection):
+        """Mark connection for reconnect and make its disconnect() block."""
+        started = asyncio.Event()
+
+        async def hang(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        return started, (
+            patch.object(connection, "should_reconnect", return_value=True),
+            patch.object(connection, "disconnect", side_effect=hang),
+        )
+
+    @pytest.mark.parametrize("pool_class", [ConnectionPool, BlockingConnectionPool])
+    @pytest.mark.parametrize("failure", ["cancelled", "raised"])
+    async def test_release_keeps_connection_when_disconnect_fails(
+        self, pool_class, failure
+    ):
+        pool = pool_class(connection_class=DummyConnection)
+        connection = await pool.get_connection()
+        assert connection.is_connected
+        if failure == "cancelled":
+            started, (mark, block) = self._hang_disconnect(connection)
+        else:
+            started = None
+            mark = patch.object(connection, "should_reconnect", return_value=True)
+            block = patch.object(
+                connection, "disconnect", side_effect=RuntimeError("x")
+            )
+        dispatch = AsyncMock()
+        record = AsyncMock()
+        with (
+            mark,
+            block,
+            patch.object(pool._event_dispatcher, "dispatch_async", dispatch),
+            patch("redis.asyncio.connection.record_connection_count", record),
+        ):
+            task = asyncio.ensure_future(pool.release(connection))
+            if started is not None:
+                await started.wait()
+                task.cancel()
+            with pytest.raises(asyncio.CancelledError if started else RuntimeError):
+                await task
+            # The release listeners and metrics still run, in the background.
+            async with asyncio.timeout(2):
+                while pool._background_releases:
+                    await asyncio.sleep(0.01)
+        assert connection not in pool._in_use_connections
+        assert connection in pool._available_connections
+        # It was not closed cleanly, so it must not be reused as it is.
+        assert not connection.is_connected
+        dispatch.assert_awaited_once()
+        assert dispatch.await_args.args[0].connection is connection
+        assert [c.kwargs["counter"] for c in record.await_args_list] == [-1, 1]
+
+    async def test_failed_disconnect_resets_the_connection_state(self):
+        # A connection left marked for reconnect would have its next healthy
+        # socket disconnected again on the following release, and one left in
+        # maintenance would keep its relaxed timeouts.
+        pool = ConnectionPool(
+            host="localhost",
+            protocol=3,
+            maint_notifications_config=MaintNotificationsConfig(enabled=True),
+        )
+        connection = pool.make_connection()  # never connected: no I/O
+        pool._in_use_connections.add(connection)
+        connection.mark_for_reconnect()
+        # What a maintenance start applies: relaxed timeouts.
+        socket_timeout = connection.socket_timeout
+        connection.set_tmp_settings(tmp_relaxed_timeout=30)
+        connection.maintenance_state = MaintenanceState.MAINTENANCE
+        started = asyncio.Event()
+
+        async def hang(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        with patch.object(connection, "disconnect", side_effect=hang):
+            task = asyncio.ensure_future(pool.release(connection))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        async with asyncio.timeout(2):
+            while pool._background_releases:
+                await asyncio.sleep(0.01)
+        assert connection in pool._available_connections
+        assert not connection.should_reconnect()
+        assert connection.maintenance_state == MaintenanceState.NONE
+        assert connection.socket_timeout == socket_timeout
+        assert not connection.is_connected
+
+    async def test_release_records_metrics_when_listener_is_cancelled(self):
+        # A release listener may await I/O (e.g. a re-auth AUTH); cancelling
+        # it must not leave the USED -> IDLE counts unrecorded.
+        pool = ConnectionPool(connection_class=DummyConnection)
+        connection = await pool.get_connection()
+        started = asyncio.Event()
+
+        async def hang(*args, **kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        record = AsyncMock()
+        with (
+            patch.object(pool._event_dispatcher, "dispatch_async", side_effect=hang),
+            patch("redis.asyncio.connection.record_connection_count", record),
+        ):
+            task = asyncio.ensure_future(pool.release(connection))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert connection in pool._available_connections
+        assert [c.kwargs["counter"] for c in record.await_args_list] == [-1, 1]
+
+    async def test_blocking_pool_notifies_when_disconnect_is_cancelled(self):
+        pool = BlockingConnectionPool(
+            connection_class=DummyConnection, max_connections=1
+        )
+        connection = await pool.get_connection()
+        waiter = asyncio.ensure_future(pool.get_connection())
+        await asyncio.sleep(0)  # the waiter now waits for a free connection
+        started, (mark, block) = self._hang_disconnect(connection)
+        with mark, block:
+            task = asyncio.ensure_future(pool.release(connection))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        async with asyncio.timeout(2):
+            assert await waiter is connection
+
+    @pytest.mark.onlynoncluster
+    async def test_pipeline_reset_releases_when_cancelled(self, r):
+        # Pipeline.reset() no longer shields release(); the pool must cope.
+        pool = r.connection_pool
+        pipe = r.pipeline()
+        await pipe.watch("a")
+        leased = pipe.connection
+        entered, signal_release = self._signal_release(pool)
+        await pool._lock.acquire()
+        try:
+            with signal_release:
+                task = asyncio.ensure_future(pipe.reset())
+                await entered.wait()  # release() now waits for the pool lock
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+        finally:
+            pool._lock.release()
+        await self._wait_until_released(pool, leased)
+        assert pipe.connection is None
+
+    @pytest.mark.onlynoncluster
+    async def test_execute_command_releases_when_cancelled(self, r):
+        if r.single_connection_client:
+            pytest.skip("single-connection clients do not release per command")
+        pool = r.connection_pool
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        send_and_parse = r._send_command_parse_response
+
+        async def slow(*args, **kwargs):
+            started.set()
+            await resume.wait()
+            return await send_and_parse(*args, **kwargs)
+
+        entered, signal_release = self._signal_release(pool)
+        with (
+            patch.object(r, "_send_command_parse_response", side_effect=slow),
+            signal_release,
+        ):
+            task = asyncio.ensure_future(r.ping())
+            await started.wait()
+            (leased,) = pool._in_use_connections
+            await pool._lock.acquire()
+            try:
+                resume.set()
+                await entered.wait()  # release() now waits for the pool lock
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                pool._lock.release()
+        await self._wait_until_released(pool, leased)
 
 
 @pytest.mark.fixed_client
@@ -853,6 +1282,18 @@ class TestConnectionPoolURLParsing:
         assert unix_pool.connection_class == redis.UnixDomainSocketConnection
         assert_kwargs_subset(unix_pool.connection_kwargs, {"path": "/tmp/redis.sock"})
 
+    def test_ismaster_querystring(self):
+        pool = redis.ConnectionPool.from_url("redis://localhost/1?is_master=0")
+        assert pool.connection_class == redis.Connection
+        assert_kwargs_subset(
+            pool.connection_kwargs, {"host": "localhost", "db": 1, "is_master": False}
+        )
+        pool = redis.ConnectionPool.from_url("redis://localhost/1?is_master=false")
+        assert pool.connection_class == redis.Connection
+        assert_kwargs_subset(
+            pool.connection_kwargs, {"host": "localhost", "db": 1, "is_master": False}
+        )
+
 
 @pytest.mark.fixed_client
 class TestBlockingConnectionPoolURLParsing:
@@ -1084,6 +1525,9 @@ class TestConnection:
     @skip_if_redis_enterprise()
     async def test_read_only_error(self, r):
         """READONLY errors get turned into ReadOnlyError exceptions"""
+        # A cluster client retries a READONLY reply of a primary: only the
+        # mapping is tested here
+        r.set_retry(Retry(NoBackoff(), 0))
         with pytest.raises(redis.ReadOnlyError):
             await r.execute_command("DEBUG", "ERROR", "READONLY blah blah")
 
@@ -1548,3 +1992,341 @@ class TestAsyncConnectionPoolMetricsRecording:
             mock_record.assert_called_once()
             call_kwargs = mock_record.call_args[1]
             assert call_kwargs["close_reason"] == CloseReason.APPLICATION_CLOSE
+
+    @staticmethod
+    def _connect_with_blocking_close(conn):
+        """Give conn a mock socket whose wait_closed() never finishes."""
+        started = asyncio.Event()
+
+        async def hang():
+            started.set()
+            await asyncio.Event().wait()
+
+        conn._writer = MagicMock()
+        conn._writer.wait_closed = AsyncMock(side_effect=hang)
+        conn._reader = MagicMock()
+        return started
+
+    async def test_connection_disconnect_records_connection_closed_on_timeout(self):
+        conn = Connection(socket_connect_timeout=0.01)
+        self._connect_with_blocking_close(conn)
+
+        with patch(
+            "redis.asyncio.connection.record_connection_closed",
+            new_callable=AsyncMock,
+        ) as mock_record:
+            error = ConnectionError("Connection lost")
+            with pytest.raises(redis.TimeoutError):
+                await conn.disconnect(error=error)
+
+            assert not conn.is_connected
+            mock_record.assert_awaited_once_with(
+                close_reason=CloseReason.ERROR, error_type=error, otel_config=None
+            )
+
+    async def test_connection_disconnect_records_connection_closed_on_cancel(self):
+        conn = Connection()
+        started = self._connect_with_blocking_close(conn)
+
+        with patch(
+            "redis.asyncio.connection.record_connection_closed",
+            new_callable=AsyncMock,
+        ) as mock_record:
+            task = asyncio.ensure_future(conn.disconnect())
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+            assert not conn.is_connected
+            mock_record.assert_awaited_once_with(
+                close_reason=CloseReason.APPLICATION_CLOSE, otel_config=None
+            )
+
+    async def test_concurrent_disconnects_record_connection_closed_once(self):
+        conn = Connection()
+        started = self._connect_with_blocking_close(conn)
+        writer = conn._writer
+
+        with patch(
+            "redis.asyncio.connection.record_connection_closed",
+            new_callable=AsyncMock,
+        ) as mock_record:
+            first = asyncio.ensure_future(conn.disconnect())
+            await started.wait()
+            # Starts while the first close is still waiting in wait_closed()
+            await conn.disconnect(nowait=True)
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+
+            assert not conn.is_connected
+            writer.close.assert_called_once()
+            mock_record.assert_awaited_once_with(
+                close_reason=CloseReason.APPLICATION_CLOSE, otel_config=None
+            )
+
+    async def test_connection_disconnect_records_connection_closed_without_task(
+        self,
+    ):
+        conn = Connection()
+        conn._writer = MagicMock()
+        conn._reader = MagicMock()
+
+        with patch(
+            "redis.asyncio.connection.record_connection_closed",
+            new_callable=AsyncMock,
+        ) as mock_record:
+            # Simulate the no-task context (e.g. GC finalization)
+            with patch("asyncio.current_task", return_value=None):
+                await conn.disconnect()
+
+            assert not conn.is_connected
+            mock_record.assert_awaited_once_with(
+                close_reason=CloseReason.APPLICATION_CLOSE, otel_config=None
+            )
+
+    async def test_connection_disconnect_skips_connection_closed_when_not_connected(
+        self,
+    ):
+        conn = Connection()
+
+        with patch(
+            "redis.asyncio.connection.record_connection_closed",
+            new_callable=AsyncMock,
+        ) as mock_record:
+            await conn.disconnect()
+            with patch("asyncio.current_task", return_value=None):
+                await conn.disconnect()
+
+            mock_record.assert_not_called()
+
+    async def test_release_records_connection_closed_once_when_disconnect_cancelled(
+        self,
+    ):
+        pool = ConnectionPool()
+        conn = pool.make_connection()
+        started = self._connect_with_blocking_close(conn)
+        pool._in_use_connections.add(conn)
+        conn.mark_for_reconnect()
+
+        with patch(
+            "redis.asyncio.connection.record_connection_closed",
+            new_callable=AsyncMock,
+        ) as mock_record:
+            task = asyncio.ensure_future(pool.release(conn))
+            await started.wait()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            async with asyncio.timeout(2):
+                while pool._background_releases:
+                    await asyncio.sleep(0.01)
+
+            assert conn in pool._available_connections
+            assert not conn.is_connected
+            # Recorded by disconnect(), not again by the forced close after it
+            mock_record.assert_awaited_once_with(
+                close_reason=CloseReason.APPLICATION_CLOSE, otel_config=None
+            )
+
+
+@pytest.mark.fixed_client
+class TestDeferredReAuthOnRelease:
+    """A deferred AUTH runs on release and never fails a finished command."""
+
+    @staticmethod
+    def _in_use_connection_with_pending_auth(pool, read_response):
+        connection = Connection()
+        # Connected and through the handshake, as far as re_auth() can tell
+        connection._reader = mock.Mock()
+        connection._writer = mock.Mock()
+        connection._needs_auth = False
+        connection.send_command = AsyncMock()
+        connection.read_response = AsyncMock(side_effect=read_response)
+        token = mock.Mock()
+        token.try_get.return_value = "oid"
+        token.get_value.return_value = "value"
+        connection.set_re_auth_token(token)
+        pool._in_use_connections.add(connection)
+        return connection, token
+
+    @staticmethod
+    def _use_again(pool, connection):
+        pool._available_connections.remove(connection)
+        pool._in_use_connections.add(connection)
+
+    @staticmethod
+    def _disconnected(connection):
+        connection._reader = None
+        connection._writer = None
+
+    @pytest.mark.parametrize(
+        "error",
+        [redis.AuthenticationError("rejected"), redis.ConnectionError("closed")],
+    )
+    async def test_failed_auth_keeps_the_token_pending_and_does_not_fail_the_release(
+        self, error
+    ):
+        pool = redis.ConnectionPool()
+        connection, token = self._in_use_connection_with_pending_auth(pool, error)
+
+        await pool.release(connection)
+
+        assert connection in pool._available_connections
+        assert connection._re_auth_token is token
+
+        # The next release retries it, and clears it once accepted
+        connection.read_response.side_effect = None
+        connection.read_response.return_value = b"OK"
+        self._use_again(pool, connection)
+        await pool.release(connection)
+
+        assert connection.send_command.await_count == 2
+        assert connection._re_auth_token is None
+        self._disconnected(connection)
+
+    async def test_disconnected_connection_is_not_reconnected_to_send_the_auth(
+        self,
+    ):
+        pool = redis.ConnectionPool()
+        connection, token = self._in_use_connection_with_pending_auth(pool, b"OK")
+        self._disconnected(connection)
+
+        await pool.release(connection)
+
+        connection.send_command.assert_not_awaited()
+        assert connection._re_auth_token is token
+
+    async def test_connection_marked_for_reconnect_skips_the_auth(self):
+        """Its socket is about to be replaced, and may be slow or gone."""
+        pool = redis.ConnectionPool()
+        connection, token = self._in_use_connection_with_pending_auth(pool, b"OK")
+        connection.mark_for_reconnect()
+        connection.disconnect = AsyncMock()
+
+        await pool.release(connection)
+
+        connection.send_command.assert_not_awaited()
+        connection.disconnect.assert_awaited_once()
+        assert connection._re_auth_token is token
+        self._disconnected(connection)
+
+    async def test_new_socket_replaces_the_pending_auth(self):
+        """The handshake of a new socket authenticates with current credentials."""
+        connection = Connection()
+        connection.set_re_auth_token(mock.Mock())
+
+        with (
+            patch.object(connection, "_connect"),
+            patch.object(connection, "on_connect_check_health"),
+        ):
+            await connection.connect()
+
+        assert connection._re_auth_token is None
+
+    async def test_auth_runs_before_the_connection_is_free_and_outside_the_lock(
+        self,
+    ):
+        pool = redis.ConnectionPool()
+        observed = []
+
+        async def read_response():
+            observed.append(
+                (connection in pool._available_connections, pool._lock.locked())
+            )
+            return b"OK"
+
+        connection, _ = self._in_use_connection_with_pending_auth(pool, read_response)
+
+        await pool.release(connection)
+
+        assert observed == [(False, False)]
+        assert connection in pool._available_connections
+        self._disconnected(connection)
+
+    async def test_blocking_pool_runs_the_auth_outside_the_condition(self):
+        """Tasks waiting for a connection are not held up by the AUTH."""
+        pool = redis.BlockingConnectionPool()
+        observed = []
+
+        async def read_response():
+            observed.append(
+                (
+                    connection in pool._available_connections,
+                    pool._lock.locked(),
+                    pool._condition.locked(),
+                )
+            )
+            return b"OK"
+
+        connection, _ = self._in_use_connection_with_pending_auth(pool, read_response)
+
+        await pool.release(connection)
+
+        assert observed == [(False, False, False)]
+        assert connection in pool._available_connections
+        self._disconnected(connection)
+
+    async def test_blocking_pool_release_cancelled_on_the_condition_wakes_a_waiter(
+        self,
+    ):
+        pool = redis.BlockingConnectionPool(max_connections=1, timeout=5)
+        connection = pool.make_connection()
+        pool._created_connections = 1
+        pool._in_use_connections.add(connection)
+
+        with patch.object(pool, "ensure_connection", AsyncMock()):
+            waiter = asyncio.create_task(pool.get_connection())
+            await asyncio.sleep(0)
+            # The waiter sleeps on the condition, and the release cannot take it
+            await pool._condition.acquire()
+            release = asyncio.create_task(pool.release(connection))
+
+            async def returned():
+                while connection not in pool._available_connections:
+                    await asyncio.sleep(0)
+
+            try:
+                # It is back in the pool, and the release waits for the
+                # condition only to wake the waiter
+                await asyncio.wait_for(returned(), 1)
+                release.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await release
+            finally:
+                pool._condition.release()
+
+            assert await asyncio.wait_for(waiter, 1) is connection
+
+    async def test_token_set_during_the_auth_stays_pending(self):
+        pool = redis.ConnectionPool()
+        newer = mock.Mock()
+
+        async def read_response():
+            # A token renewal that lands while the AUTH is in flight
+            connection.set_re_auth_token(newer)
+            return b"OK"
+
+        connection, _ = self._in_use_connection_with_pending_auth(pool, read_response)
+
+        await pool.release(connection)
+
+        assert connection._re_auth_token is newer
+        self._disconnected(connection)
+
+    async def test_listener_error_still_returns_the_connection(self):
+        pool = redis.ConnectionPool()
+        connection = pool.make_connection()
+        pool._in_use_connections.add(connection)
+
+        with patch.object(
+            pool._event_dispatcher,
+            "dispatch_async",
+            side_effect=RuntimeError("listener"),
+        ):
+            with pytest.raises(RuntimeError, match="listener"):
+                await pool.release(connection)
+
+        assert connection in pool._available_connections
+        assert connection not in pool._in_use_connections

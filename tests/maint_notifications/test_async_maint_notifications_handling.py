@@ -74,6 +74,9 @@ class DummyAsyncConnection:
     def get_resolved_ip(self):
         return self.peer
 
+    def extract_connection_details(self) -> str:
+        return f"connected to ip {self.peer}, state: {self.maintenance_state}"
+
     def set_tmp_settings(
         self,
         tmp_host_address: str | object | None = SENTINEL,
@@ -321,12 +324,15 @@ async def test_async_parser_routes_maintenance_push_notifications_to_connection_
 
 @pytest.mark.fixed_client
 @pytest.mark.asyncio
-async def test_async_parser_routes_smigrated_to_cluster_handler_only():
+async def test_async_parser_routes_smigrated_to_connection_and_cluster_handlers():
     """
-    SMIGRATED goes to the cluster handler alone: its topology refresh marks the
-    node's connections for reconnect, and the relaxation SMIGRATING applied to
-    a connection ends - and is reported as completed - when the connection is
-    disconnected, not when this connection happens to read the SMIGRATED.
+    SMIGRATED goes to the connection handler and to the cluster handler, as on
+    the sync client.
+
+    The connection that reads the SMIGRATED ends the relaxation SMIGRATING
+    applied to it, and reports it as completed. The topology refresh of the
+    cluster handler keeps the connections of the nodes that stay, so nothing
+    else would end it. A later disconnect reports no second completion.
     """
     listener = _RecordingListener()
     config = _config_with_listener(listener)
@@ -352,9 +358,12 @@ async def test_async_parser_routes_smigrated_to_cluster_handler_only():
             ["SMIGRATED", 1, [["127.0.0.1:6379", "127.0.0.1:6380", "1-100"]]]
         )
         cluster_handler.assert_awaited_once()
-        assert connection.maintenance_state == MaintenanceState.MAINTENANCE
-        assert connection.socket_timeout == RELAXED_TIMEOUT
-        assert [type(e) for e in listener.events] == [MaintenanceStartedEvent]
+        assert connection.maintenance_state == MaintenanceState.NONE
+        assert connection.socket_timeout == DEFAULT_SOCKET_TIMEOUT
+        assert [type(e) for e in listener.events] == [
+            MaintenanceStartedEvent,
+            MaintenanceCompletedEvent,
+        ]
 
         await connection.disconnect()
 
@@ -628,7 +637,7 @@ def _make_async_oss_handler():
     # focuses purely on how src/dest addresses are parsed.
     cluster_client.nodes_manager.get_node.return_value = None
     cluster_client.nodes_manager.nodes_cache.values.return_value = []
-    cluster_client.nodes_manager.initialize = AsyncMock()
+    cluster_client._refresh_topology = AsyncMock()
     config = MaintNotificationsConfig(enabled=True)
     return AsyncOSSMaintNotificationsHandler(cluster_client, config), cluster_client
 
@@ -647,7 +656,7 @@ async def test_async_handle_smigrated_parses_ipv4_addresses():
     cluster_client.nodes_manager.get_node.assert_called_once_with(
         host="127.0.0.1", port=6379
     )
-    cluster_client.nodes_manager.initialize.assert_called_once_with(
+    cluster_client._refresh_topology.assert_called_once_with(
         additional_startup_nodes_info=[("127.0.0.1", 6380)],
     )
 
@@ -668,7 +677,7 @@ async def test_async_handle_smigrated_parses_ipv6_addresses():
     cluster_client.nodes_manager.get_node.assert_called_once_with(
         host="2001:db8::1", port=6379
     )
-    cluster_client.nodes_manager.initialize.assert_called_once_with(
+    cluster_client._refresh_topology.assert_called_once_with(
         additional_startup_nodes_info=[("2001:db8::2", 6380)],
     )
 
@@ -1543,7 +1552,7 @@ async def test_async_pool_handler_schedules_delayed_reconnect_for_unknown_target
 
 @pytest.mark.fixed_client
 @pytest.mark.asyncio
-async def test_blocking_pool_locks_get_only_during_maintenance():
+async def test_blocking_pool_locks_get_and_release_regardless_of_maintenance():
     pool = BlockingConnectionPool(
         host=DEFAULT_HOST,
         port=DEFAULT_PORT,
@@ -1563,20 +1572,19 @@ async def test_blocking_pool_locks_get_only_during_maintenance():
     fake_conn.re_auth = AsyncMock()
     pool._available_connections.append(fake_conn)
 
-    # Outside maintenance: get_connection does not acquire _lock,
-    # but release() still does (it goes through ConnectionPool.release).
+    # Both checkout and release acquire _lock outside maintenance.
     conn = await pool.get_connection()
     await pool.release(conn)
-    assert pool._lock.__aenter__.call_count == 1
+    assert pool._lock.__aenter__.call_count == 2
 
-    # Inside maintenance: get_connection now also acquires _lock.
+    # Maintenance does not change the locking behavior.
     pool.set_in_maintenance(True)
     try:
         conn = await pool.get_connection()
         await pool.release(conn)
     finally:
         pool.set_in_maintenance(False)
-    assert pool._lock.__aenter__.call_count == 3
+    assert pool._lock.__aenter__.call_count == 4
 
 
 @pytest.mark.fixed_client
@@ -2389,7 +2397,7 @@ async def test_single_connection_client_reconnects_marked_connection():
     client._send_command_parse_response = mock_send
 
     assert await client.execute_command("PING") == b"PONG"
-    connection.disconnect.assert_awaited_once_with(error=None, failure_count=None)
+    connection.disconnect.assert_awaited_once_with()
     connection.connect.assert_awaited_once()
     pool.release.assert_not_awaited()
 

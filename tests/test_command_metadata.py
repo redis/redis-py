@@ -15,7 +15,10 @@ from redis.cluster import RedisCluster
 from redis.commands.metadata import (
     _DEFAULT_KEYED_METADATA,
     _DEFAULT_KEYLESS_METADATA,
+    _BLOCK_TIME_ARGUMENTS,
+    _BLOCK_TIME_SPECS,
     _MEMO_MAX_ENTRIES,
+    _block_time_seconds,
     _is_replica_safe,
     _is_trackable_read,
     _METADATA_BY_REQUEST_POLICY,
@@ -45,11 +48,12 @@ from redis.utils import str_if_bytes
 from tests.conftest import skip_if_server_version_lt
 
 # The server the static table was generated from.
-# 8.11 is the first release that reports every command the
-# table carries (FT.ALIASLIST from 8.10, the BLESS container from 8.11); 8.10 is the first
-# that reports the ``script_runner`` flag. The guards that compare the whole table against
-# the live reply cannot run below it.
-STATIC_TABLE_SERVER_VERSION = "8.11.0"
+# 8.12 build, is the first that reports every command the
+# table carries (FT.ALIASLIST from 8.10, the BLESS container from 8.11, the set member
+# expiration reads and BITRANGEINTARRAY from 8.12); 8.10 is the first that reports the
+# ``script_runner`` flag. The guards that compare the whole table against the live reply
+# cannot run below it.
+STATIC_TABLE_SERVER_VERSION = "8.11.240"
 
 # Shape of a plain cacheable keyed read, used to stand in for live metadata in the
 # resolver unit tests below.
@@ -64,10 +68,11 @@ CACHEABLE_KEYED = CommandMetadata(
 
 KEYED_POLICIES = (RequestPolicy.DEFAULT_KEYED, ResponsePolicy.DEFAULT_KEYED)
 
-# The ``movablekeys`` reads whose records withhold their routing policies. Asserted as one set
-# rather than command by command, because a table edit that gives any of them a routing policy
-# sends it to an arbitrary node instead of the one holding its keys.
-WITHHELD_ROUTING_COMMANDS = (
+# The ``movablekeys`` reads. Their keys live only in the key specs, so ``first_key_pos`` is 0,
+# and their records carry the keyed defaults the parsers derive from those specs. Asserted as
+# one set rather than command by command, because a table edit that records any of them
+# keyless sends it to an arbitrary node instead of the one holding its keys.
+MOVABLE_KEYS_READS = (
     "sdiffcard",
     "sintercard",
     "sunioncard",
@@ -78,16 +83,42 @@ WITHHELD_ROUTING_COMMANDS = (
     "zunion",
 )
 
-# The records that carry the metadata making a command ineligible for client-side caching on
-# a server that does not report it - or does not report it yet. They withhold their routing
-# policies too, which is what makes adding them a no-op for cluster routing.
-INELIGIBLE_RECORD_COMMANDS = (
+# The read-only script runners. ``movablekeys`` too - their keys are counted by ``numkeys`` - so
+# they are recorded keyed like the reads above.
+SCRIPT_RUNNER_READS = (
     "eval_ro",
     "evalsha_ro",
     "fcall_ro",
-    "touch",
-    "vrandmember",
 )
+
+# The records that carry the metadata making a command ineligible for client-side caching on
+# a server that does not report it - or does not report it yet. VRANDMEMBER withholds its
+# routing policies too, which is what makes adding it a no-op for cluster routing; TOUCH
+# carries the ``multi_shard`` tip the server gives it.
+WITHHELD_INELIGIBLE_RECORD_COMMANDS = ("vrandmember",)
+INELIGIBLE_RECORD_COMMANDS = (
+    *SCRIPT_RUNNER_READS,
+    "touch",
+    *WITHHELD_INELIGIBLE_RECORD_COMMANDS,
+)
+
+# The keyed reads recorded with the server's ``multi_shard`` / ``agg_sum`` tips.
+MULTI_SHARD_SUMMED_POLICIES = (RequestPolicy.MULTI_SHARD, ResponsePolicy.AGG_SUM)
+
+# The commands that stop a running script or function, recorded with the server's
+# ``all_shards`` / ``one_succeeded`` tips: only the shard running it can stop it.
+KILL_COMMANDS = ("function kill", "script kill")
+ONE_SUCCEEDED_POLICIES = (RequestPolicy.ALL_SHARDS, ResponsePolicy.ONE_SUCCEEDED)
+
+# The diagnostics commands each node answers about itself, recorded with the server's tips:
+# ``special`` responses the cluster client keeps keyed by node.
+PER_NODE_DIAGNOSTICS = {
+    "function stats": (RequestPolicy.ALL_SHARDS, ResponsePolicy.SPECIAL),
+    "memory doctor": (RequestPolicy.ALL_SHARDS, ResponsePolicy.SPECIAL),
+    "latency doctor": (RequestPolicy.ALL_NODES, ResponsePolicy.SPECIAL),
+    "latency graph": (RequestPolicy.ALL_NODES, ResponsePolicy.SPECIAL),
+    "latency histogram": (RequestPolicy.ALL_NODES, ResponsePolicy.SPECIAL),
+}
 
 # The records whose cacheability inputs contradict the live reply on purpose, and the one field
 # each diverges on. TOUCH reports readonly and keyed with no ``dont_cache`` tip; VRANDMEMBER
@@ -108,6 +139,7 @@ LIVE_CACHEABILITY_DIVERGENCE = {
 # of them is exactly how they drifted apart before.
 NEWLY_ELIGIBLE_VS_LEGACY_ALLOW_LIST = frozenset(
     {
+        "BITRANGEINTARRAY",
         "DIGEST",
         "EXPIRETIME",
         "FT.SUGGET",
@@ -116,6 +148,8 @@ NEWLY_ELIGIBLE_VS_LEGACY_ALLOW_LIST = frozenset(
         "HPEXPIRETIME",
         "PEXPIRETIME",
         "SDIFFCARD",
+        "SEXPIRETIME",
+        "SPEXPIRETIME",
         "SUNIONCARD",
     }
 )
@@ -125,16 +159,28 @@ NEWLY_ELIGIBLE_VS_LEGACY_ALLOW_LIST = frozenset(
 WITHHELD_KEYLESS_READS = (
     "dbsize",
     "keys",
-    "randomkey",
     "scan",
 )
 
-# Every entry of the static table whose routing view is None. BLESS SCAN and COMMAND are
-# keyless and withhold their routing like the reads above, but neither is flagged readonly.
+# The ``COMMAND_FLAGS`` commands whose static entry records the server's routing tips
+# instead of withholding them, with the policies it records. The table answers first, so the
+# flag only routes them for a resolver that does not know them.
+TABLE_ROUTED_FLAG_COMMANDS = {
+    "randomkey": (RequestPolicy.ALL_SHARDS, ResponsePolicy.SPECIAL),
+}
+
+# Every entry of the static table whose routing view is None. The BACKUP subcommands, BLESS
+# SCAN and COMMAND are keyless and withhold their routing like the reads above, but none is
+# flagged readonly.
 ALL_WITHHELD_ROUTING_COMMANDS = (
-    *WITHHELD_ROUTING_COMMANDS,
-    *INELIGIBLE_RECORD_COMMANDS,
+    *WITHHELD_INELIGIBLE_RECORD_COMMANDS,
     *WITHHELD_KEYLESS_READS,
+    "backup abort",
+    "backup cleanup",
+    "backup list",
+    "backup seal",
+    "backup start",
+    "backup status",
     "bless scan",
     "command",
 )
@@ -234,9 +280,10 @@ def slot_routed_static_commands() -> Iterator[str]:
     """
     The names of every static-table entry the cluster client must route by its keys.
 
-    That is the entries recorded ``DEFAULT_KEYED`` plus the keyed entries that withhold their
-    routing policies: the first route by slot directly, the second send the client down its own
-    slot resolution, and both must land on the node holding the key. Derived from the table so the
+    That is the entries recorded ``DEFAULT_KEYED`` or ``MULTI_SHARD`` plus the keyed entries that
+    withhold their routing policies: the first route by slot directly - a MULTI_SHARD command
+    whose keys share a slot is not split - the second send the client down its own slot
+    resolution, and all must land on the node holding the key. Derived from the table so the
     routing tests in ``tests/test_cluster.py`` and its async mirror cannot drift from it.
     """
     for _, _, name in static_table_names():
@@ -246,8 +293,23 @@ def slot_routed_static_commands() -> Iterator[str]:
         if (
             metadata.request_policy is None
             or metadata.request_policy is RequestPolicy.DEFAULT_KEYED
+            or metadata.request_policy is RequestPolicy.MULTI_SHARD
         ) and metadata.has_key_argument:
             yield name
+
+
+def slot_routed_args(name: str) -> tuple[Any, ...]:
+    """
+    Arguments that put the key ``{foo}a`` where ``name`` reads its keys from.
+
+    The read-only EVAL variants count their keys after the script, and the cluster client
+    reads them from there itself; every other command is resolved through its key specs
+    (or ``COMMAND GETKEYS``), which the routing tests stub.
+    """
+    if name in ("eval_ro", "evalsha_ro"):
+        return "return 1", 1, "{foo}a"
+
+    return ("{foo}a",)
 
 
 def live_command_details(commands: dict[str, Any]) -> dict[str, Any]:
@@ -493,11 +555,11 @@ class TestWithheldRoutingPolicies:
     """
     A record may carry its cacheability inputs while withholding its routing policies.
 
-    The ``movablekeys`` reads need that. Their keys live only in the key specs, so the policies
-    derived from ``first_key_pos`` come out keyless, and recording them would send the command
-    to an arbitrary node. Withholding them makes a policy resolver report the command the way it
-    reports one the records do not carry, which is what sends the cluster client back to
-    ``determine_slot`` -> ``COMMAND GETKEYS`` - the only path that finds those keys.
+    The ``COMMAND_FLAGS`` commands need that, SCAN and DBSIZE among them, and so do the
+    records that exist only for their cacheability inputs. Withholding makes a policy resolver
+    report the command the way it reports one the records do not carry, which is what sends the
+    cluster client back to its own target resolution. The ``movablekeys`` reads do not withhold:
+    they are recorded keyed, and ``determine_slot`` finds their keys from the key specs.
 
     Only the sync suite covers the projection function and the shipped table: both are
     module-level and shared by the two stacks. The resolver behaviour is mirrored in the async
@@ -521,34 +583,57 @@ class TestWithheldRoutingPolicies:
         # A record that carries both still projects to them.
         assert policy_pair(_to_command_policies(CACHEABLE_KEYED)) == KEYED_POLICIES
 
-    def test_the_movablekeys_reads_withhold_their_policies(self):
+    def test_the_movablekeys_reads_record_the_keyed_policies(self):
         static_resolver = StaticMetadataResolver()
 
-        for name in WITHHELD_ROUTING_COMMANDS:
+        for name in (*MOVABLE_KEYS_READS, *SCRIPT_RUNNER_READS):
             metadata = static_resolver.resolve(name)
 
             assert metadata is not None, name
-            assert metadata.request_policy is None, name
-            assert metadata.response_policy is None, name
-            # Withholding the routing view leaves the cacheability inputs untouched.
+            assert policy_pair(metadata) == KEYED_POLICIES, name
             assert metadata.is_readonly is True, name
             assert metadata.has_key_argument is True, name
             assert metadata.has_complete_metadata is True, name
 
-    def test_cacheability_is_unaffected_by_the_withheld_routing(self):
+    def test_the_kill_commands_ask_every_shard_for_one_success(self):
         static_resolver = StaticMetadataResolver()
 
-        for name in WITHHELD_ROUTING_COMMANDS:
+        for name in KILL_COMMANDS:
+            metadata = static_resolver.resolve(name)
+
+            assert metadata is not None, name
+            assert policy_pair(metadata) == ONE_SUCCEEDED_POLICIES, name
+            assert metadata.has_key_argument is False, name
+            assert static_resolver.is_cacheable(name) is False, name
+
+    def test_the_diagnostics_commands_record_the_server_tips(self):
+        static_resolver = StaticMetadataResolver()
+
+        for name, policies in PER_NODE_DIAGNOSTICS.items():
+            metadata = static_resolver.resolve(name)
+
+            assert metadata is not None, name
+            assert policy_pair(metadata) == policies, name
+            assert metadata.has_nondeterministic_output is True, name
+            assert static_resolver.is_cacheable(name) is False, name
+
+    def test_the_movablekeys_reads_keep_their_cacheability(self):
+        static_resolver = StaticMetadataResolver()
+
+        for name in MOVABLE_KEYS_READS:
             # XREAD is the one exclusion here, and the blocking flag is what excludes it.
             assert static_resolver.is_cacheable(name) is (name != "xread"), name
 
-    def test_the_ineligible_records_withhold_their_policies(self):
+    def test_the_ineligible_records_state_only_the_server_s_policies(self):
         """
-        The four records that state their own ineligibility must not state a routing policy.
+        The records that state their own ineligibility state only the routing policies the
+        server gives them.
 
         The table backs both the metadata resolver and ``StaticPolicyResolver``, so a record
         added for its cacheability inputs alone would otherwise start routing a command the
-        cluster client resolves for itself today.
+        cluster client resolves for itself today. The script runners are ``movablekeys``
+        reads, recorded keyed like the others, TOUCH carries the ``multi_shard`` tip the
+        server gives it, and VRANDMEMBER withholds its policies.
         """
         static_resolver = StaticMetadataResolver()
 
@@ -556,8 +641,13 @@ class TestWithheldRoutingPolicies:
             metadata = static_resolver.resolve(name)
 
             assert metadata is not None, name
-            assert metadata.request_policy is None, name
-            assert metadata.response_policy is None, name
+            if name in SCRIPT_RUNNER_READS:
+                assert policy_pair(metadata) == KEYED_POLICIES, name
+            elif name == "touch":
+                assert policy_pair(metadata) == MULTI_SHARD_SUMMED_POLICIES, name
+            else:
+                assert metadata.request_policy is None, name
+                assert metadata.response_policy is None, name
             # Ineligible for the reason the record states, not for want of metadata.
             assert metadata.is_readonly is True, name
             assert metadata.has_key_argument is True, name
@@ -640,7 +730,8 @@ class TestWithheldRoutingPolicies:
         """
         Verify that every command appearing in RedisCluster.command_flags that is present
         in _STATIC_COMMAND_METADATA has its routing view withheld (request_policy=None and
-        response_policy=None).
+        response_policy=None), except the ``TABLE_ROUTED_FLAG_COMMANDS``, which record the
+        server's tips.
 
         _determine_nodes gives precedence to resolved metadata request_policy over COMMAND_FLAGS,
         so any static table record for a COMMAND_FLAGS command must withhold its routing policies
@@ -658,6 +749,11 @@ class TestWithheldRoutingPolicies:
                     continue
                 metadata = static_resolver.resolve(table_cmd)
                 assert metadata is not None
+                if table_cmd in TABLE_ROUTED_FLAG_COMMANDS:
+                    assert (
+                        policy_pair(metadata) == TABLE_ROUTED_FLAG_COMMANDS[table_cmd]
+                    ), table_cmd
+                    continue
                 assert metadata.request_policy is None, (
                     f"Command '{table_cmd}' (from COMMAND_FLAGS '{flag_cmd}') must withhold request_policy in _STATIC_COMMAND_METADATA"
                 )
@@ -719,9 +815,11 @@ class TestWithheldRoutingPolicies:
         for name in ALL_WITHHELD_ROUTING_COMMANDS:
             assert static_resolver.resolve(name) is None, name
 
-        # A keyed read that is not movablekeys still resolves, so the None above is the withheld
-        # record rather than a table-wide miss.
+        # Keyed reads still resolve - the movablekeys ones included - so the None above is the
+        # withheld record rather than a table-wide miss.
         assert policy_pair(static_resolver.resolve("get")) == KEYED_POLICIES
+        for name in (*MOVABLE_KEYS_READS, *SCRIPT_RUNNER_READS):
+            assert policy_pair(static_resolver.resolve(name)) == KEYED_POLICIES, name
 
     def test_no_entry_that_takes_a_key_is_routed_keyless(self):
         """
@@ -729,8 +827,8 @@ class TestWithheldRoutingPolicies:
 
         A command that takes a key name argument must be routed to the node holding that key.
         Recording ``DEFAULT_KEYLESS`` for one sends it to an arbitrary node, which only a MOVED
-        redirection repairs - so a keyed entry may say ``DEFAULT_KEYED`` or say nothing, and
-        nothing else. This is what generalizes beyond the ``movablekeys`` reads: it fails for any
+        redirection repairs - so a keyed entry may say ``DEFAULT_KEYED``, ``MULTI_SHARD`` - which
+        routes each slot's keys to their node - or say nothing, and nothing else. This is what generalizes beyond the ``movablekeys`` reads: it fails for any
         future entry whose policies are taken from a ``COMMAND`` reply without checking whether
         the derived keyed/keyless answer is right.
         """
@@ -742,6 +840,7 @@ class TestWithheldRoutingPolicies:
                 name = command if module == "core" else f"{module}.{command}"
                 assert metadata.request_policy in (
                     RequestPolicy.DEFAULT_KEYED,
+                    RequestPolicy.MULTI_SHARD,
                     None,
                 ), name
 
@@ -751,11 +850,11 @@ class TestWithheldRoutingPolicies:
         answer with the very policies the record withholds.
         """
         resolver = StaticMetadataResolver().with_fallback(
-            DynamicMetadataResolver({"core": {"zdiff": CACHEABLE_KEYED}})
+            DynamicMetadataResolver({"core": {"vrandmember": CACHEABLE_KEYED}})
         )
 
-        assert resolver.resolve("zdiff").request_policy is None
-        assert resolver.resolve_policies("zdiff") is None
+        assert resolver.resolve("vrandmember").request_policy is None
+        assert resolver.resolve_policies("vrandmember") is None
 
     def test_a_policy_level_fallback_still_gets_its_turn(self):
         """
@@ -764,11 +863,11 @@ class TestWithheldRoutingPolicies:
         """
         resolver = StaticPolicyResolver(
             fallback=DynamicPolicyResolver(
-                metadata_parser({"core": {"zdiff": CACHEABLE_KEYED}})
+                metadata_parser({"core": {"vrandmember": CACHEABLE_KEYED}})
             )
         )
 
-        assert policy_pair(resolver.resolve("zdiff")) == KEYED_POLICIES
+        assert policy_pair(resolver.resolve("vrandmember")) == KEYED_POLICIES
 
 
 @pytest.mark.fixed_client
@@ -1902,12 +2001,13 @@ class TestStaticMetadataAgainstServer:
 
             # The routing invariant, decided from the live reply rather than from the table:
             # a command the server says takes a key name argument must be routed to the node
-            # holding that key, so its entry either says DEFAULT_KEYED or says nothing. This
+            # holding that key, so its entry says DEFAULT_KEYED, MULTI_SHARD or nothing. This
             # catches a server-side metadata change that a table-only assertion cannot - a
             # command that gains a key argument, or one whose key specs start reporting one.
             if live_has_key_argument(details):
                 assert metadata.request_policy in (
                     RequestPolicy.DEFAULT_KEYED,
+                    RequestPolicy.MULTI_SHARD,
                     None,
                 ), name
 
@@ -1981,14 +2081,17 @@ class TestStaticMetadataAgainstServer:
         The routing policies are compared apart from the cacheability inputs because the
         table diverges from the server on purpose for four reasons:
 
-        - EXISTS and MGET are tipped ``request_policy:multi_shard``, which neither client
-          stack implements; the table records the keyed defaults instead.
+        - MGET is tipped ``request_policy:multi_shard``, but the table records the keyed
+          defaults: ``mget`` documents that keys in different slots raise on a cluster.
         - FT.CURSOR is SPECIAL, a client-side routing decision the server does not tip.
-        - The ``movablekeys`` reads withhold their policies entirely. The derived policies come
-          out keyless because their keys are only in the key specs, so recording them would
-          route the command to an arbitrary node instead of the one holding its keys.
-        - The records that state their own ineligibility withhold theirs for the same reason:
-          adding one must not start routing a command the cluster client resolves itself.
+        - The ``COMMAND_FLAGS`` reads - DBSIZE, KEYS, SCAN - and BLESS SCAN and
+          COMMAND withhold their policies entirely, so the cluster client keeps resolving
+          their targets itself.
+        - VRANDMEMBER, which states its own ineligibility, withholds its policies for the
+          same reason: adding it must not start routing a command the client resolves itself.
+
+        The ``movablekeys`` reads agree with the live reply: the parser derives their keyed
+        defaults from the key specs.
 
         ``LIVE_CACHEABILITY_DIVERGENCE`` is the one place the *cacheability* inputs are allowed
         to disagree, and the disagreement is pinned rather than skipped.
@@ -2034,7 +2137,6 @@ class TestStaticMetadataAgainstServer:
                 diverged.add(name)
 
         assert diverged == {
-            "exists",
             "mget",
             "ft.cursor",
             *ALL_WITHHELD_ROUTING_COMMANDS,
@@ -2117,12 +2219,11 @@ class TestStaticMetadataAgainstServer:
 
         A command the table carries must keep the table's verdict, so a server that starts
         reporting something the table contradicts cannot silently change what is cached. The
-        broadening is pinned by size rather than command by command, because it is dominated by
-        module surfaces whose metadata moves with the module version rather than with this
-        client - a count still moves when the image does, but it moves visibly, which is the
-        point. Regenerate it by printing ``sorted(eligible - allow_list)`` here.
+        commands the fallback adds are not pinned: they come from the server's own metadata,
+        which changes with every server and module build, released or not.
         """
-        chain = StaticMetadataResolver().with_fallback(
+        static_resolver = StaticMetadataResolver()
+        chain = static_resolver.with_fallback(
             DynamicMetadataResolver(
                 _load_commands_metadata_cache(CommandsParser(stack_r))
             )
@@ -2130,11 +2231,8 @@ class TestStaticMetadataAgainstServer:
         table_names = {resolver_name for _, _, resolver_name in static_table_names()}
         allow_list = {name.lower() for name in CacheConfig.DEFAULT_ALLOW_LIST}
 
-        eligible = {
-            name.lower()
-            for name in stack_r.command()
-            if chain.is_cacheable(name.lower())
-        }
+        command_names = {name.lower() for name in stack_r.command()}
+        eligible = {name for name in command_names if chain.is_cacheable(name)}
 
         # Nothing the allow-list carried is dropped beyond the three the server itself reports
         # as not cacheable.
@@ -2146,12 +2244,13 @@ class TestStaticMetadataAgainstServer:
         assert (eligible - allow_list) & table_names == {
             name.lower() for name in NEWLY_ELIGIBLE_VS_LEGACY_ALLOW_LIST
         }
-        # And it is exactly this large, so a server or module version that starts reporting a
-        # command as cacheable when it should not be surfaces here rather than silently
-        # broadening what an opt-in user caches. Measured against the pinned
-        # ``redislabs/client-libs-test`` stack image (Redis 8.9.241): 53 core reads, the
-        # probabilistic and t-digest read surfaces, and the vectorset reads.
-        assert len(eligible - allow_list) == 53
+        # Every command the table carries keeps the table's verdict, whatever the server
+        # reports for it.
+        for name in command_names & table_names:
+            assert chain.is_cacheable(name) is static_resolver.is_cacheable(name), name
+        # The fallback does broaden the surface: a core read and a module read the table does
+        # not carry are cacheable through it.
+        assert {"pfcount", "bf.exists"} <= eligible
         # And the commands the specification names stay out, whichever layer answers.
         for name in (
             "keys",
@@ -2187,3 +2286,71 @@ class TestStaticMetadataAgainstServer:
 
         # Unknown to the table and to the server.
         assert resolver.resolve("nosuchmodule.nosuchcommand") is None
+
+
+class TestBlockTime:
+    @pytest.mark.parametrize(
+        "args, expected",
+        [
+            (("BLPOP", "a", "b", 5), 5),
+            (("blpop", "a", 0), 0),
+            (("BRPOP", b"a", b"1.5"), 1.5),
+            (("brpop", b"a", 1), 1),
+            (("BRPOPLPUSH", "a", "b", 2), 2),
+            (("BLMOVE", "a", "b", "LEFT", "RIGHT", 2), 2),
+            (("BLMOVEM", "a", "b", "LEFT", "RIGHT", 3, "COUNT", 2, "OBO"), 3),
+            (("BZPOPMIN", "z", 0.5), 0.5),
+            (("BZPOPMAX", "z", 4), 4),
+            (("BLMPOP", 2, 2, "a", "b", "LEFT", "COUNT", 7), 2),
+            (("BZMPOP", 0.5, 1, "z", "MIN"), 0.5),
+            (("XREAD", "COUNT", 1, b"BLOCK", "2000", "STREAMS", "s", "$"), 2),
+            (("xread", b"block", b"500", b"STREAMS", b"s", b"$"), 0.5),
+            (("XREAD", "block", 0, "STREAMS", "s", "$"), 0),
+            (("XREADGROUP", "GROUP", "g", "c", "BLOCK", 1500, "STREAMS", "s"), 1.5),
+            (("WAIT", 1, 1500), 1.5),
+            (("WAITAOF", 0, 1, 250), 0.25),
+        ],
+    )
+    def test_block_time_seconds(self, args, expected):
+        assert _block_time_seconds(args) == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ("GET", "k"),
+            ("LPOP", "a"),
+            ("BLPOP",),
+            ("BLMOVEM", "a", "b"),
+            ("BLPOP", "a", "soon"),
+            ("BLPOP", "a", -1),
+            ("BLPOP", "a", "inf"),
+            ("BLPOP", "a", None),
+            # float() raises OverflowError for this one.
+            ("BLPOP", "a", 10**400),
+            # Only the upper and lower case spellings are looked up.
+            ("BLpop", "a", 1),
+            # XREAD carries a block time only with BLOCK, and only before STREAMS.
+            ("XREAD", "COUNT", 1, "STREAMS", "s", "$"),
+            ("XREAD", "STREAMS", "BLOCK", "0"),
+            ("XREAD", "BLOCK"),
+            # Group and consumer names are not options, even when they read BLOCK.
+            ("XREADGROUP", "GROUP", "BLOCK", "5", "STREAMS", "s", ">"),
+        ],
+    )
+    def test_no_block_time(self, args):
+        assert _block_time_seconds(args) is None
+
+    def test_group_name_block_does_not_hide_the_option(self):
+        args = ("XREADGROUP", "GROUP", "BLOCK", "5", "BLOCK", 100, "STREAMS", "s")
+        assert _block_time_seconds(args) == pytest.approx(0.1)
+
+    @pytest.mark.parametrize("name", sorted(_BLOCK_TIME_SPECS))
+    def test_every_spelling_is_a_key(self, name):
+        spec = _BLOCK_TIME_SPECS[name]
+        for spelling in (name, name.lower()):
+            assert _BLOCK_TIME_ARGUMENTS[spelling] == spec
+
+    def test_only_str_keys(self):
+        # An ASCII str and its bytes hash alike, so mixing them would make every
+        # lookup of a bytes name a BytesWarning under ``python -b``.
+        assert all(isinstance(key, str) for key in _BLOCK_TIME_ARGUMENTS)

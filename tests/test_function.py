@@ -1,7 +1,11 @@
 import pytest
 from redis.exceptions import ResponseError
 
-from .conftest import assert_resp_response, skip_if_server_version_lt
+from .conftest import (
+    assert_resp_response,
+    skip_if_redis_enterprise,
+    skip_if_server_version_lt,
+)
 
 engine = "lua"
 lib = "mylib"
@@ -51,6 +55,7 @@ class TestFunction:
             r.function_flush("ABC")
 
     @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
     def test_function_list(self, r):
         r.function_load(f"#!{engine} name={lib} \n {function}")
         res = [
@@ -81,6 +86,7 @@ class TestFunction:
         assert_resp_response(r, r.function_list(withcode=True), res, resp3_res)
 
     @pytest.mark.onlycluster
+    @skip_if_redis_enterprise()
     def test_function_list_on_cluster(self, r):
         r.function_load(f"#!{engine} name={lib} \n {function}")
         function_list = [
@@ -117,6 +123,18 @@ class TestFunction:
         assert_resp_response(r, r.function_list(withcode=True), res, resp3_res)
 
     @pytest.mark.onlynoncluster
+    @pytest.mark.parametrize("withcode", [False, True])
+    def test_function_list_without_library_filter(self, r, withcode):
+        r.function_load(f"#!{engine} name={lib} \n {function}")
+        r.function_load(f"#!{engine} name={lib2} \n {function2}")
+        libraries = r.function_list(withcode=withcode)
+        assert len(libraries) == 2
+        assert r.function_list(library=None, withcode=withcode) == libraries
+        assert len(r.function_list(library=lib, withcode=withcode)) == 1
+        assert r.function_list(library="", withcode=withcode) == []
+
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
     def test_function_stats(self, r):
         r.function_load(f"#!{engine} name={lib} \n {function}")
         res = [
@@ -161,3 +179,7 @@ class TestFunction:
         assert r.function_restore(payload, "FLUSH")
         with pytest.raises(ResponseError):
             r.fcall("get", 1, "foo")
+        # policy=None omits the policy, so the server appends like the default
+        r.function_delete("mylib")
+        assert r.function_restore(payload, None)
+        assert r.fcall("set", 1, "foo", "bar") == b"OK"

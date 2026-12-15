@@ -29,7 +29,10 @@ from redis.observability.attributes import (
     PubSubDirection,
 )
 from redis.observability.metrics import CloseReason, RedisMetricsCollector
-from redis.observability.providers import get_observability_instance
+from redis.observability.providers import (
+    _register_reset_hook,
+    get_observability_instance,
+)
 from redis.observability.registry import get_observables_registry_instance
 from redis.utils import deprecated_function, str_if_bytes
 
@@ -40,6 +43,18 @@ if TYPE_CHECKING:
 
 # Global metrics collector instance (lazy-initialized)
 _async_metrics_collector: Optional[RedisMetricsCollector] = None
+# Whether the collector above has been looked up already. A *miss* is cached
+# too: resolving it walks the observability singleton, and while observability
+# is disabled each recording call would run that lookup again.
+# ObservabilityInstance.init() clears both this flag and the collector, so
+# enabling observability after a recording call still starts collecting.
+_async_collector_resolved = False
+# Bumped by reset_collector() every time the caches below are dropped. A
+# resolution that spans a reset can see the fields it owns cleared underneath
+# it, so it records the generation it started from and hands the cache back
+# rather than publishing an answer that belongs to the configuration the
+# reset replaced.
+_async_collector_generation = 0
 
 CONNECTION_COUNT_REGISTRY_KEY = "connection_count"
 
@@ -51,10 +66,17 @@ def _get_or_create_collector() -> Optional[RedisMetricsCollector]:
     Returns:
         RedisMetricsCollector instance if observability is enabled, None otherwise
     """
-    global _async_metrics_collector
+    global _async_metrics_collector, _async_collector_resolved
+    global _async_collector_generation
 
     if _async_metrics_collector is not None:
         return _async_metrics_collector
+    if _async_collector_resolved:
+        # A previous lookup found observability disabled; keep the miss cached
+        return None
+
+    generation = _async_collector_generation
+    _async_collector_resolved = True
 
     try:
         manager = get_observability_instance().get_provider_manager()
@@ -67,6 +89,12 @@ def _get_or_create_collector() -> Optional[RedisMetricsCollector]:
         )
 
         _async_metrics_collector = RedisMetricsCollector(meter, manager.config)
+        if _async_collector_generation != generation:
+            # A reset landed while this resolution was in flight: the value
+            # above describes the configuration that was just replaced, so
+            # hand the cache back instead of publishing it.
+            _async_metrics_collector = None
+            _async_collector_resolved = False
         return _async_metrics_collector
 
     except ImportError:
@@ -102,6 +130,7 @@ async def record_operation_duration(
     error: Optional[Exception] = None,
     is_blocking: Optional[bool] = None,
     retry_attempts: Optional[int] = None,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record a Redis command execution duration.
@@ -118,15 +147,20 @@ async def record_operation_duration(
         error: Exception if command failed, None if successful
         is_blocking: Whether the operation is a blocking command
         retry_attempts: Number of retry attempts made
+        otel_config: Per-client configuration supplying custom attributes
 
     Example:
         >>> start = time.monotonic()
         >>> # ... execute command ...
         >>> await record_operation_duration('SET', time.monotonic() - start, 'localhost', 6379, '0')
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_operation_duration(
@@ -140,6 +174,7 @@ async def record_operation_duration(
             network_peer_port=server_port,
             is_blocking=is_blocking,
             retry_attempts=retry_attempts,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -148,6 +183,7 @@ async def record_operation_duration(
 async def record_connection_create_time(
     connection_pool: "ConnectionPool",
     duration_seconds: float,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record connection creation time.
@@ -155,15 +191,21 @@ async def record_connection_create_time(
     Args:
         connection_pool: Connection pool implementation
         duration_seconds: Time taken to create connection in seconds
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_connection_create_time(
             connection_pool=connection_pool,
             duration_seconds=duration_seconds,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -173,6 +215,7 @@ async def record_connection_count(
     pool_name: str,
     connection_state: ConnectionState,
     counter: int = 1,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record a connection count change for a single state.
@@ -181,16 +224,22 @@ async def record_connection_count(
         pool_name: Connection pool identifier
         connection_state: State to update (IDLE or USED)
         counter: Number to add (positive) or subtract (negative)
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_connection_count(
             pool_name=pool_name,
             connection_state=connection_state,
             counter=counter,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -205,9 +254,13 @@ async def init_connection_count() -> None:
     """
     Initialize observable gauge for connection count metric.
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     def observable_callback(__):
         observables_registry = get_observables_registry_instance()
@@ -238,9 +291,13 @@ async def register_pools_connection_count(
     """
     Add connection pools to connection count observable registry.
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         # Lazy import
@@ -263,20 +320,27 @@ async def register_pools_connection_count(
 
 async def record_connection_timeout(
     pool_name: str,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record a connection timeout event.
 
     Args:
         pool_name: Connection pool identifier
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_connection_timeout(
             pool_name=pool_name,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -285,6 +349,7 @@ async def record_connection_timeout(
 async def record_connection_wait_time(
     pool_name: str,
     duration_seconds: float,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record time taken to obtain a connection from the pool.
@@ -292,15 +357,21 @@ async def record_connection_wait_time(
     Args:
         pool_name: Connection pool identifier
         duration_seconds: Wait time in seconds
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_connection_wait_time(
             pool_name=pool_name,
             duration_seconds=duration_seconds,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -309,6 +380,7 @@ async def record_connection_wait_time(
 async def record_connection_closed(
     close_reason: Optional[CloseReason] = None,
     error_type: Optional[Exception] = None,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record a connection closed event.
@@ -316,15 +388,21 @@ async def record_connection_closed(
     Args:
         close_reason: Reason for closing (e.g. 'error', 'application_close')
         error_type: Error type if closed due to error
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_connection_closed(
             close_reason=close_reason,
             error_type=error_type,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -334,6 +412,7 @@ async def record_connection_relaxed_timeout(
     connection_name: str,
     maint_notification: str,
     relaxed: bool,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record a connection timeout relaxation event.
@@ -342,16 +421,22 @@ async def record_connection_relaxed_timeout(
         connection_name: Connection identifier (pool name)
         maint_notification: Maintenance notification type
         relaxed: True to count up (relaxed), False to count down (unrelaxed)
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_connection_relaxed_timeout(
             connection_name=connection_name,
             maint_notification=maint_notification,
             relaxed=relaxed,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -359,20 +444,27 @@ async def record_connection_relaxed_timeout(
 
 async def record_connection_handoff(
     pool_name: str,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record a connection handoff event (e.g., after MOVING notification).
 
     Args:
         pool_name: Connection pool identifier
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_connection_handoff(
             pool_name=pool_name,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -386,6 +478,7 @@ async def record_error_count(
     error_type: Exception,
     retry_attempts: int,
     is_internal: bool = True,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record error count.
@@ -398,10 +491,15 @@ async def record_error_count(
         error_type: Error type (Exception)
         retry_attempts: Retry attempts
         is_internal: Whether the error is internal (e.g., timeout, network error)
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_error_count(
@@ -412,6 +510,7 @@ async def record_error_count(
             error_type=error_type,
             retry_attempts=retry_attempts,
             is_internal=is_internal,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -421,6 +520,7 @@ async def record_pubsub_message(
     direction: PubSubDirection,
     channel: Optional[str] = None,
     sharded: Optional[bool] = None,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record a PubSub message (published or received).
@@ -429,10 +529,15 @@ async def record_pubsub_message(
         direction: Message direction ('publish' or 'receive')
         channel: Pub/Sub channel name
         sharded: True if sharded Pub/Sub channel
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     # Check if channel names should be hidden
     effective_channel = channel
@@ -449,6 +554,7 @@ async def record_pubsub_message(
             direction=direction,
             channel=effective_channel,
             sharded=sharded,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -458,6 +564,7 @@ async def record_streaming_lag(
     lag_seconds: float,
     stream_name: Optional[str] = None,
     consumer_group: Optional[str] = None,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record the lag of a streaming message.
@@ -466,10 +573,15 @@ async def record_streaming_lag(
         lag_seconds: Lag in seconds
         stream_name: Stream name
         consumer_group: Consumer group name
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     # Check if stream names should be hidden
     effective_stream_name = stream_name
@@ -483,6 +595,7 @@ async def record_streaming_lag(
             lag_seconds=lag_seconds,
             stream_name=effective_stream_name,
             consumer_group=consumer_group,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -491,6 +604,7 @@ async def record_streaming_lag(
 async def record_streaming_lag_from_response(
     response,
     consumer_group: Optional[str] = None,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record streaming lag from XREAD/XREADGROUP response.
@@ -500,10 +614,15 @@ async def record_streaming_lag_from_response(
     Args:
         response: Response from XREAD/XREADGROUP command
         consumer_group: Consumer group name (for XREADGROUP)
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     if not response:
         return
@@ -526,9 +645,7 @@ async def record_streaming_lag_from_response(
                     stream_messages = [stream_messages]
                 for messages in stream_messages:
                     for message in messages:
-                        message_id, _ = message
-                        message_id = str_if_bytes(message_id)
-                        timestamp, _ = message_id.split("-")
+                        timestamp, _ = str_if_bytes(message[0]).split("-")
                         # Ensure lag is non-negative (clock skew can cause negative values)
                         lag_seconds = max(0.0, now - int(timestamp) / 1000)
 
@@ -536,6 +653,7 @@ async def record_streaming_lag_from_response(
                             lag_seconds=lag_seconds,
                             stream_name=effective_stream_name,
                             consumer_group=consumer_group,
+                            otel_config=otel_config,
                         )
         else:
             # RESP2 format: list
@@ -544,9 +662,7 @@ async def record_streaming_lag_from_response(
                 effective_stream_name = None if hide_stream_names else stream_name
 
                 for message in stream_entry[1]:
-                    message_id, _ = message
-                    message_id = str_if_bytes(message_id)
-                    timestamp, _ = message_id.split("-")
+                    timestamp, _ = str_if_bytes(message[0]).split("-")
                     # Ensure lag is non-negative (clock skew can cause negative values)
                     lag_seconds = max(0.0, now - int(timestamp) / 1000)
 
@@ -554,6 +670,7 @@ async def record_streaming_lag_from_response(
                         lag_seconds=lag_seconds,
                         stream_name=effective_stream_name,
                         consumer_group=consumer_group,
+                        otel_config=otel_config,
                     )
     except Exception:
         pass
@@ -565,6 +682,7 @@ async def record_maint_notification_count(
     network_peer_address: str,
     network_peer_port: int,
     maint_notification: str,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record a maintenance notification count.
@@ -575,10 +693,15 @@ async def record_maint_notification_count(
         network_peer_address: Network peer address
         network_peer_port: Network peer port
         maint_notification: Maintenance notification type (e.g., 'MOVING', 'MIGRATING')
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_maint_notification_count(
@@ -587,6 +710,7 @@ async def record_maint_notification_count(
             network_peer_address=network_peer_address,
             network_peer_port=network_peer_port,
             maint_notification=maint_notification,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -596,6 +720,7 @@ async def record_geo_failover(
     fail_from: "AsyncDatabase",
     fail_to: "AsyncDatabase",
     reason: GeoFailoverReason,
+    otel_config: "OTelConfig | None" = None,
 ) -> None:
     """
     Record a geo failover.
@@ -604,16 +729,22 @@ async def record_geo_failover(
         fail_from: Database failed from
         fail_to: Database failed to
         reason: Reason for the failover
+        otel_config: Per-client configuration supplying custom attributes
     """
-    collector = _get_or_create_collector()
+    collector = _async_metrics_collector
     if collector is None:
-        return
+        if _async_collector_resolved:
+            return
+        collector = _get_or_create_collector()
+        if collector is None:
+            return
 
     try:
         collector.record_geo_failover(
             fail_from=fail_from,
             fail_to=fail_to,
             reason=reason,
+            otel_config=otel_config,
         )
     except Exception:
         pass
@@ -623,8 +754,12 @@ def reset_collector() -> None:
     """
     Reset the global async collector (used for testing or re-initialization).
     """
-    global _async_metrics_collector
+    global _async_metrics_collector, _async_collector_resolved
+    global _async_collector_generation
+
     _async_metrics_collector = None
+    _async_collector_resolved = False
+    _async_collector_generation += 1
 
 
 async def is_enabled() -> bool:
@@ -636,3 +771,8 @@ async def is_enabled() -> bool:
     """
     collector = _get_or_create_collector()
     return collector is not None
+
+
+# Register this module's cache invalidation with the observability singleton, so
+# ObservabilityInstance.init() drops the cached collector (see providers.py).
+_register_reset_hook(reset_collector)

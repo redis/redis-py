@@ -1,8 +1,11 @@
 import json
 import random
+from unittest.mock import patch
 import numpy as np
 import pytest
 import redis
+from redis._parsers import CommandsParser
+from redis.cluster import NodesManager
 from redis.commands.vectorset.commands import QuantizationOptions
 
 from .conftest import (
@@ -42,6 +45,26 @@ def test_add_elem_with_values(d_client):
 
     with pytest.raises(redis.DataError):
         d_client.vset().vadd("myset_invalid_data", [12, 45], None, reduce_dim=3)
+
+
+@skip_if_server_version_lt("7.9.0")
+@pytest.mark.parametrize("element", ["", b""])
+def test_add_elem_with_empty_name(d_client, r, element):
+    assert d_client.vset().vadd("myset", [1.0, 0.0], element) == 1
+    assert d_client.vset().vcard("myset") == 1
+    assert d_client.vset().vemb("myset", element) == [1.0, 0.0]
+
+    name = r.vset().vrandmember("myset")
+    assert name == b""
+    assert r.vset().vadd("myset_copy", [1.0, 0.0], name) == 1
+    assert r.vset().vemb("myset_copy", name) == [1.0, 0.0]
+
+
+@skip_if_server_version_lt("7.9.0")
+def test_vsim_with_empty_element_name(d_client):
+    d_client.execute_command("VADD", "myset", "VALUES", 2, 1.0, 0.0, "")
+
+    assert d_client.vset().vsim("myset", "") == [""]
 
 
 @skip_if_server_version_lt("7.9.0")
@@ -402,8 +425,9 @@ def test_vsim_with_different_vector_input_types(d_client):
     assert isinstance(sim_to_fp32_vector, list)
     assert sim_to_float_array == sim_to_fp32_vector
 
-    with pytest.raises(redis.DataError):
-        d_client.vset().vsim("myset", input=None)
+    for invalid_input in (None, [], b""):
+        with pytest.raises(redis.DataError):
+            d_client.vset().vsim("myset", input=invalid_input)
 
 
 @skip_if_server_version_lt("7.9.0")
@@ -604,6 +628,35 @@ def test_vrem(d_client):
     assert resp == 0
 
 
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("client_factory", ["direct", "from_url", "pool", "cluster"])
+def test_vemb_raw_default_decode_responses(client_factory):
+    if client_factory == "direct":
+        r = redis.Redis()
+    elif client_factory == "from_url":
+        r = redis.Redis.from_url("redis://localhost:6379")
+    elif client_factory == "pool":
+        r = redis.Redis(connection_pool=redis.ConnectionPool())
+    else:
+        with (
+            patch.object(NodesManager, "initialize", autospec=True),
+            patch.object(CommandsParser, "initialize", autospec=True),
+        ):
+            r = redis.RedisCluster(host="localhost")
+
+    response = [b"embedding"]
+    try:
+        with patch.object(
+            r, "execute_command", return_value=response
+        ) as execute_command:
+            assert r.vset().vemb("vectors", "item", raw=True) is response
+        execute_command.assert_called_once_with(
+            "VEMB", "vectors", "item", "RAW", RESP3=True, NEVER_DECODE=True, RAW=True
+        )
+    finally:
+        r.close()
+
+
 @skip_if_server_version_lt("7.9.0")
 def test_vemb_bin_quantization(d_client):
     e = [1, 4.32, 0.0, 0.05, -2.9]
@@ -714,6 +767,36 @@ def test_vemb_unified_responses_return_floats_on_both_protocols(request):
 
     assert all(isinstance(value, float) for value in embs[2] + embs[3])
     assert embs[2] == embs[3] == [1.0, 0.5, 0.0]
+
+
+@pytest.mark.fixed_client
+@skip_if_server_version_lt("7.9.0")
+@pytest.mark.parametrize(
+    "client_kwargs, expected_type",
+    [
+        ({}, int),
+        ({"protocol": 2}, int),
+        ({"protocol": 3}, bool),
+        ({"protocol": 2, "legacy_responses": False}, bool),
+        ({"protocol": 3, "legacy_responses": False}, bool),
+    ],
+    ids=["default", "resp2", "resp3", "resp2-unified", "resp3-unified"],
+)
+def test_vadd_vrem_vsetattr_reply_types(request, client_kwargs, expected_type):
+    r = _get_client(redis.Redis, request, **client_kwargs)
+    r.delete("myset")
+    v = r.vset()
+    results = [
+        v.vadd("myset", [1, 0.5], "elem"),
+        v.vadd("myset", [1, 0.5], "elem"),
+        v.vsetattr("myset", "elem", {"a": 1}),
+        v.vsetattr("myset", "missing", {"a": 1}),
+        v.vrem("myset", "elem"),
+        v.vrem("myset", "elem"),
+    ]
+
+    assert [type(value) for value in results] == [expected_type] * 6
+    assert results == [1, 0, 1, 0, 1, 0]
 
 
 @skip_if_server_version_lt("7.9.0")

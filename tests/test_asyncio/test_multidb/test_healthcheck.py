@@ -8,6 +8,9 @@ from redis.asyncio import Redis
 from redis.asyncio.cluster import ClusterNode as AsyncClusterNode
 from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
 from redis.asyncio.connection import SSLConnection as AsyncSSLConnection
+from redis.asyncio.connection import (
+    UnixDomainSocketConnection as AsyncUnixDomainSocketConnection,
+)
 from redis.asyncio.multidb.database import Database
 from redis.asyncio.multidb.healthcheck import (
     PingHealthCheck,
@@ -895,6 +898,13 @@ class TestPingHealthCheck:
 @pytest.mark.fixed_client
 class TestLagAwareHealthCheck:
     @pytest.mark.asyncio
+    async def test_close_shuts_down_http_client(self):
+        hc = LagAwareHealthCheck("https://healthcheck.example.com")
+        hc._http_client = AsyncMock()
+        await hc.close()
+        hc._http_client.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_database_is_healthy_when_bdb_matches_by_dns_name(
         self, mock_client, mock_cb
     ):
@@ -921,19 +931,22 @@ class TestLagAwareHealthCheck:
             None,
         ]
 
-        hc = LagAwareHealthCheck(rest_api_port=1234, lag_aware_tolerance=150)
+        hc = LagAwareHealthCheck(
+            "https://healthcheck.example.com",
+            rest_api_port=1234,
+            lag_aware_tolerance=150,
+        )
         # Inject our mocked http client
         hc._http_client = mock_http
 
-        db = Database(mock_client, mock_cb, 1.0, "https://healthcheck.example.com")
+        db = Database(mock_client, mock_cb, 1.0)
         mock_hc_client = (
             AsyncMock()
         )  # Not used by LagAwareHealthCheck but required by signature
 
         assert await hc.check_health(db, mock_hc_client) is True
-        # Calls: first to list bdbs, then to availability. Both carry the database's
-        # own base URL, so a concurrent check on another database cannot redirect
-        # them at the wrong cluster.
+        # Calls: first to list bdbs, then to availability. Both carry the REST API
+        # URL and port the health check was configured with.
         assert mock_http.get.call_count == 2
         first_call = mock_http.get.call_args_list[0]
         second_call = mock_http.get.call_args_list[1]
@@ -968,10 +981,10 @@ class TestLagAwareHealthCheck:
             None,
         ]
 
-        hc = LagAwareHealthCheck()
+        hc = LagAwareHealthCheck("https://healthcheck.example.com")
         hc._http_client = mock_http
 
-        db = Database(mock_client, mock_cb, 1.0, "https://healthcheck.example.com")
+        db = Database(mock_client, mock_cb, 1.0)
         mock_hc_client = (
             AsyncMock()
         )  # Not used by LagAwareHealthCheck but required by signature
@@ -1007,10 +1020,10 @@ class TestLagAwareHealthCheck:
             },
         ]
 
-        hc = LagAwareHealthCheck()
+        hc = LagAwareHealthCheck("https://healthcheck.example.com")
         hc._http_client = mock_http
 
-        db = Database(mock_client, mock_cb, 1.0, "https://healthcheck.example.com")
+        db = Database(mock_client, mock_cb, 1.0)
         mock_hc_client = (
             AsyncMock()
         )  # Not used by LagAwareHealthCheck but required by signature
@@ -1044,10 +1057,10 @@ class TestLagAwareHealthCheck:
             ),
         ]
 
-        hc = LagAwareHealthCheck()
+        hc = LagAwareHealthCheck("https://healthcheck.example.com")
         hc._http_client = mock_http
 
-        db = Database(mock_client, mock_cb, 1.0, "https://healthcheck.example.com")
+        db = Database(mock_client, mock_cb, 1.0)
         mock_hc_client = (
             AsyncMock()
         )  # Not used by LagAwareHealthCheck but required by signature
@@ -1085,10 +1098,10 @@ class TestLagAwareHealthCheck:
             None,
         ]
 
-        hc = LagAwareHealthCheck()
+        hc = LagAwareHealthCheck("https://healthcheck.example.com")
         hc._http_client = mock_http
 
-        db = Database(client, mock_cb, 1.0, "https://healthcheck.example.com")
+        db = Database(client, mock_cb, 1.0)
 
         assert await hc.check_health(db, AsyncMock()) is True
         assert (
@@ -1125,10 +1138,10 @@ class TestLagAwareHealthCheck:
             None,
         ]
 
-        hc = LagAwareHealthCheck()
+        hc = LagAwareHealthCheck("https://healthcheck.example.com")
         hc._http_client = mock_http
 
-        db = Database(mock_client, mock_cb, 1.0, "https://healthcheck.example.com")
+        db = Database(mock_client, mock_cb, 1.0)
 
         assert await hc.check_health(db, AsyncMock()) is True
         assert (
@@ -1138,18 +1151,15 @@ class TestLagAwareHealthCheck:
         )
 
     @pytest.mark.asyncio
-    async def test_concurrent_checks_do_not_share_one_base_url(self, mock_cb):
+    async def test_concurrent_checks_target_their_own_cluster(self, mock_cb):
         """
-        Ensures two databases checked concurrently by the same health check instance each
-        talk to their own cluster's REST API. MultiDBClient checks every database at once
-        through a single shared LagAwareHealthCheck, so the target must travel with the
-        request instead of being stashed on the shared HTTP client - otherwise one
-        database's check overwrites the other's while it awaits a response, and the bdb
-        listing comes back from the wrong cluster.
+        Ensures two databases checked concurrently each talk to the REST API of their
+        own cluster. Every database owns its LagAwareHealthCheck, so the clusters may
+        expose the REST API on different URLs and on different ports.
         """
         clusters = {
-            "https://cluster-a.example.com": ("db-a.example.com", "bdb-a"),
-            "https://cluster-b.example.com": ("db-b.example.com", "bdb-b"),
+            "https://cluster-a.example.com:9443": ("db-a.example.com", "bdb-a"),
+            "https://cluster-b.example.com:8443": ("db-b.example.com", "bdb-b"),
         }
         requested = []
 
@@ -1158,27 +1168,26 @@ class TestLagAwareHealthCheck:
             # Hand control back mid-check so the two checks interleave, the way the
             # thread-pool-backed HTTP client does on every request.
             await asyncio.sleep(0)
-            base_url = path.rsplit("/v1/bdbs", 1)[0]
-            dns_name, uid = clusters[base_url.rsplit(":", 1)[0]]
+            dns_name, uid = clusters[path.rsplit("/v1/bdbs", 1)[0]]
             if path.endswith("/v1/bdbs"):
                 # A cluster's REST API only lists the bdbs that cluster hosts.
                 return [{"uid": uid, "endpoints": [{"dns_name": dns_name, "addr": []}]}]
             return None
 
-        mock_http = AsyncMock()
-        mock_http.get = fake_get
-
-        hc = LagAwareHealthCheck()
-        hc._http_client = mock_http
-
-        databases = []
+        checks = []
         for base_url, (dns_name, _) in clusters.items():
+            rest_api_url, rest_api_port = base_url.rsplit(":", 1)
+            hc = LagAwareHealthCheck(
+                rest_api_url=rest_api_url, rest_api_port=int(rest_api_port)
+            )
+            hc._http_client = AsyncMock()
+            hc._http_client.get = fake_get
             client = Mock(spec=Redis)
             client.get_connection_kwargs.return_value = {"host": dns_name}
-            databases.append(Database(client, mock_cb, 1.0, base_url))
+            checks.append((hc, Database(client, mock_cb, 1.0, [hc])))
 
         results = await asyncio.gather(
-            *(hc.check_health(db, AsyncMock()) for db in databases)
+            *(hc.check_health(db, AsyncMock()) for hc, db in checks)
         )
 
         assert results == [True, True]
@@ -1186,8 +1195,8 @@ class TestLagAwareHealthCheck:
             "https://cluster-a.example.com:9443/v1/bdbs",
             "https://cluster-a.example.com:9443/v1/bdbs/bdb-a/availability"
             "?extend_check=lag&availability_lag_tolerance_ms=5000",
-            "https://cluster-b.example.com:9443/v1/bdbs",
-            "https://cluster-b.example.com:9443/v1/bdbs/bdb-b/availability"
+            "https://cluster-b.example.com:8443/v1/bdbs",
+            "https://cluster-b.example.com:8443/v1/bdbs/bdb-b/availability"
             "?extend_check=lag&availability_lag_tolerance_ms=5000",
         ]
 
@@ -1294,6 +1303,29 @@ class TestAbstractHealthCheckPolicy:
             await policy.close()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("interval", [None, 0, 2.5])
+    async def test_get_client_keeps_the_cluster_topology_refresh_interval(
+        self, interval
+    ):
+        """
+        The health-check cluster client refreshes its topology no more often
+        than the database's own cluster client does.
+        """
+        underlying = AsyncRedisCluster(
+            startup_nodes=[AsyncClusterNode("node1.example.com", 7000)],
+            topology_refresh_min_interval=interval,
+        )
+        mock_db = Mock(spec=Database)
+        mock_db.client = underlying
+
+        policy = HealthyAllPolicy()
+        try:
+            client = await policy.get_client(mock_db)
+            assert client.nodes_manager._topology_refresh_min_interval == interval
+        finally:
+            await policy.close()
+
+    @pytest.mark.asyncio
     async def test_get_client_preserves_tls_for_standalone(self):
         """
         Verify the health-check client keeps the underlying client's TLS
@@ -1314,6 +1346,34 @@ class TestAbstractHealthCheckPolicy:
             assert client.connection_pool.connection_class is AsyncSSLConnection
         finally:
             await policy.close()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("client_cls", ["sync", "async"])
+    async def test_get_client_preserves_unix_socket_for_standalone(self, client_cls):
+        """
+        Verify the health-check client connects through the underlying
+        client's unix socket: the source connection kwargs carry the socket
+        as path=... with connection_class=UnixDomainSocketConnection, neither
+        of which survives the kwargs filter, so without re-expressing it as
+        unix_socket_path the probe would connect to localhost:6379 instead.
+        """
+        from redis import Redis as SyncRedis
+
+        redis_cls = SyncRedis if client_cls == "sync" else Redis
+        underlying = redis_cls(unix_socket_path="/tmp/redis.sock")
+        mock_db = Mock(spec=Database)
+        mock_db.client = underlying
+
+        policy = HealthyAllPolicy()
+        try:
+            client = await policy.get_client(mock_db)
+            pool = client.connection_pool
+            assert pool.connection_class is AsyncUnixDomainSocketConnection
+            assert pool.connection_kwargs["path"] == "/tmp/redis.sock"
+        finally:
+            await policy.close()
+            if client_cls == "async":
+                await underlying.aclose()
 
     @pytest.mark.asyncio
     async def test_get_client_preserves_tls_for_cluster(self):
@@ -1462,6 +1522,24 @@ class TestAbstractHealthCheckPolicy:
             assert client.maint_notifications_config.enabled is False
         finally:
             await policy.close()
+
+    @pytest.mark.asyncio
+    async def test_close_client_closes_only_the_given_database_client(self):
+        """close_client() releases the client of one database and keeps the others."""
+        policy = HealthyAllPolicy()
+        mock_db1, mock_db2 = Mock(), Mock()
+        mock_redis1 = AsyncMock()
+        mock_redis2 = AsyncMock()
+        policy._clients[id(mock_db1)] = mock_redis1
+        policy._clients[id(mock_db2)] = mock_redis2
+
+        await policy.close_client(mock_db1)
+        # A database without a client is a no-op
+        await policy.close_client(mock_db1)
+
+        mock_redis1.aclose.assert_awaited_once()
+        mock_redis2.aclose.assert_not_awaited()
+        assert policy._clients == {id(mock_db2): mock_redis2}
 
     @pytest.mark.asyncio
     async def test_close_closes_all_clients(self):

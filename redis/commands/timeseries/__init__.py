@@ -3,11 +3,11 @@ from typing import Literal
 import redis
 from redis._parsers.helpers import bool_ok
 
+from ...asyncio.client import Pipeline as AsyncioPipeline
 from ..helpers import (
     apply_module_callbacks,
     get_legacy_responses,
     get_protocol_version,
-    parse_to_list,
 )
 from .commands import (
     ALTER_CMD,
@@ -29,7 +29,7 @@ from .commands import (
     REVRANGE_CMD,
     TimeSeriesCommands,
 )
-from .info import TSInfo
+from .info import TSInfo, parse_info_unified
 from .utils import (
     parse_get,
     parse_get_unified,
@@ -41,6 +41,7 @@ from .utils import (
     parse_m_range_unified,
     parse_n_range,
     parse_query_labels,
+    parse_queryindex,
     parse_range,
     parse_range_unified,
 )
@@ -75,7 +76,7 @@ class _TimeSeriesBase(TimeSeriesCommands):
             MGET_CMD: parse_m_get,
             MRANGE_CMD: parse_m_range,
             MREVRANGE_CMD: parse_m_range,
-            QUERYINDEX_CMD: parse_to_list,
+            QUERYINDEX_CMD: parse_queryindex,
             RANGE_CMD: parse_range,
             REVRANGE_CMD: parse_range,
         }
@@ -83,7 +84,7 @@ class _TimeSeriesBase(TimeSeriesCommands):
         _RESP2_UNIFIED_MODULE_CALLBACKS = {
             DEL_CMD: int,
             GET_CMD: parse_get_unified,
-            INFO_CMD: TSInfo,
+            INFO_CMD: parse_info_unified,
             MGET_CMD: parse_m_get_unified,
             MRANGE_CMD: parse_m_range_unified,
             MREVRANGE_CMD: parse_m_range_unified,
@@ -94,7 +95,7 @@ class _TimeSeriesBase(TimeSeriesCommands):
         _RESP3_UNIFIED_MODULE_CALLBACKS = {
             DEL_CMD: int,
             GET_CMD: parse_get_unified,
-            INFO_CMD: TSInfo,
+            INFO_CMD: parse_info_unified,
             MGET_CMD: parse_m_get_unified,
             MRANGE_CMD: parse_m_range_unified,
             MREVRANGE_CMD: parse_m_range_unified,
@@ -108,7 +109,7 @@ class _TimeSeriesBase(TimeSeriesCommands):
             MGET_CMD: parse_m_get_resp3_to_resp2_legacy,
             MRANGE_CMD: parse_m_range_resp3_to_resp2_legacy,
             MREVRANGE_CMD: parse_m_range_resp3_to_resp2_legacy,
-            QUERYINDEX_CMD: parse_to_list,
+            QUERYINDEX_CMD: parse_queryindex,
             RANGE_CMD: parse_range,
             REVRANGE_CMD: parse_range,
         }
@@ -174,9 +175,25 @@ class Pipeline(TimeSeriesCommands, redis.client.Pipeline):
     """Pipeline for the module."""
 
 
+class AsyncPipeline(TimeSeriesCommands, AsyncioPipeline):
+    """Asyncio pipeline for the module."""
+
+
 class TimeSeries(_TimeSeriesBase):
     _is_async_client: Literal[False] = False
 
 
 class AsyncTimeSeries(_TimeSeriesBase):
     _is_async_client: Literal[True] = True
+
+    def pipeline(self, transaction=True, shard_hint=None):
+        """Creates an asyncio pipeline for the TimeSeries module, that can be
+        used for executing TimeSeries commands and core commands.
+        """
+        p = AsyncPipeline(
+            connection_pool=self.client.connection_pool,
+            response_callbacks=self._MODULE_CALLBACKS,
+            transaction=transaction,
+            shard_hint=shard_hint,
+        )
+        return p

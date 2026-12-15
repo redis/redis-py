@@ -7,6 +7,7 @@ import binascii
 import datetime
 import re
 import sys
+import time
 import warnings
 from collections import ChainMap, UserDict
 from string import ascii_letters
@@ -30,6 +31,7 @@ from redis.commands.core import (
     ArrayPredicateType,
     DataPersistOptions,
     HotkeysMetricsTypes,
+    SetDataPersistOptions,
 )
 from redis.commands.json.path import Path
 from redis.commands.search.field import TextField
@@ -151,6 +153,12 @@ class TestRedisCommands:
         with pytest.raises(redis.ResponseError):
             await r.get("a")
 
+    async def test_unmapped_error_keeps_its_status_code(self, r: redis.Redis):
+        await r.lpush("a", "1")
+        with pytest.raises(redis.ResponseError) as e:
+            await r.get("a")
+        assert e.value.status_code == "WRONGTYPE"
+
     # SERVER INFORMATION
     @skip_if_server_version_lt(REDIS_6_VERSION)
     async def test_acl_cat_no_category(self, r: redis.Redis):
@@ -218,6 +226,7 @@ class TestRedisCommands:
         assert "ts.range" in timeseries_commands or b"ts.range" in timeseries_commands
 
     @skip_if_server_version_lt(REDIS_6_VERSION)
+    @skip_if_redis_enterprise()
     async def test_acl_deluser(self, r_teardown):
         username = "redis-py-user"
         r = r_teardown(username)
@@ -227,11 +236,13 @@ class TestRedisCommands:
         assert await r.acl_deluser(username) == 1
 
     @skip_if_server_version_lt(REDIS_6_VERSION)
+    @skip_if_redis_enterprise()
     async def test_acl_genpass(self, r: redis.Redis):
         password = await r.acl_genpass()
         assert isinstance(password, (str, bytes))
 
     @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
     async def test_acl_getuser_setuser(self, r_teardown):
         username = "redis-py-user"
         r = r_teardown(username)
@@ -332,6 +343,7 @@ class TestRedisCommands:
         assert len((await r.acl_getuser(username))["passwords"]) == 1
 
     @skip_if_server_version_lt(REDIS_6_VERSION)
+    @skip_if_redis_enterprise()
     async def test_acl_list(self, r_teardown):
         username = "redis-py-user"
         r = r_teardown(username)
@@ -342,6 +354,7 @@ class TestRedisCommands:
 
     @skip_if_server_version_lt(REDIS_6_VERSION)
     @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
     async def test_acl_log(self, r_teardown, create_redis):
         username = "redis-py-user"
         r = r_teardown(username)
@@ -378,6 +391,7 @@ class TestRedisCommands:
         assert await r.acl_log_reset()
 
     @skip_if_server_version_lt(REDIS_6_VERSION)
+    @skip_if_redis_enterprise()
     async def test_acl_setuser_categories_without_prefix_fails(self, r_teardown):
         username = "redis-py-user"
         r = r_teardown(username)
@@ -386,6 +400,7 @@ class TestRedisCommands:
             await r.acl_setuser(username, categories=["list"])
 
     @skip_if_server_version_lt(REDIS_6_VERSION)
+    @skip_if_redis_enterprise()
     async def test_acl_setuser_commands_without_prefix_fails(self, r_teardown):
         username = "redis-py-user"
         r = r_teardown(username)
@@ -394,6 +409,7 @@ class TestRedisCommands:
             await r.acl_setuser(username, commands=["get"])
 
     @skip_if_server_version_lt(REDIS_6_VERSION)
+    @skip_if_redis_enterprise()
     async def test_acl_setuser_add_passwords_and_nopass_fails(self, r_teardown):
         username = "redis-py-user"
         r = r_teardown(username)
@@ -414,6 +430,7 @@ class TestRedisCommands:
 
     @pytest.mark.redismod
     @skip_if_server_version_lt("7.9.0")
+    @skip_if_redis_enterprise()
     async def test_acl_modules_commands(self, r_teardown):
         username = "redis-py-user"
         password = "pass-for-test-user"
@@ -474,6 +491,7 @@ class TestRedisCommands:
 
     @pytest.mark.redismod
     @skip_if_server_version_lt("7.9.0")
+    @skip_if_redis_enterprise()
     async def test_acl_modules_category_commands(self, r_teardown):
         username = "redis-py-user"
         password = "pass-for-test-user"
@@ -535,6 +553,7 @@ class TestRedisCommands:
         assert "addr" in clients[0]
 
     @skip_if_server_version_lt("5.0.0")
+    @skip_if_redis_enterprise()
     async def test_client_list_type(self, r: redis.Redis):
         with pytest.raises(exceptions.RedisError):
             await r.client_list(_type="not a client type")
@@ -583,6 +602,7 @@ class TestRedisCommands:
         assert info["name"] == "test=name"
 
     @skip_if_server_version_lt("7.2.0")
+    @skip_if_redis_enterprise()
     async def test_client_setinfo(self, r: redis.Redis):
         from redis.utils import get_lib_version
 
@@ -727,6 +747,7 @@ class TestRedisCommands:
 
     @skip_if_server_version_lt("2.9.50")
     @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
     async def test_client_pause(self, r: redis.Redis):
         assert await r.client_pause(1)
         assert await r.client_pause(timeout=1)
@@ -741,12 +762,14 @@ class TestRedisCommands:
         with pytest.raises(TypeError):
             await r.client_no_touch()
 
+    @skip_if_redis_enterprise()
     async def test_config_get(self, r: redis.Redis):
         data = await r.config_get()
         assert "maxmemory" in data
         assert data["maxmemory"].isdigit()
 
     @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
     async def test_config_resetstat(self, r: redis.Redis):
         await r.ping()
         prior_commands_processed = int((await r.info())["total_commands_processed"])
@@ -755,6 +778,7 @@ class TestRedisCommands:
         reset_commands_processed = int((await r.info())["total_commands_processed"])
         assert reset_commands_processed < prior_commands_processed
 
+    @skip_if_redis_enterprise()
     async def test_config_set(self, r: redis.Redis):
         await r.config_set("timeout", 70)
         assert (await r.config_get())["timeout"] == "70"
@@ -763,6 +787,7 @@ class TestRedisCommands:
 
     @pytest.mark.redismod
     @skip_if_server_version_lt("7.9.0")
+    @skip_if_redis_enterprise()
     async def test_config_get_for_modules(self, r: redis.Redis):
         search_module_configs = await r.config_get("search-*")
         assert "search-timeout" in search_module_configs
@@ -778,6 +803,7 @@ class TestRedisCommands:
 
     @pytest.mark.redismod
     @skip_if_server_version_lt("7.9.0")
+    @skip_if_redis_enterprise()
     async def test_config_set_for_search_module(self, r: redis.Redis):
         config = await r.config_get("*")
         initial_default_search_dialect = config["search-default-dialect"]
@@ -822,6 +848,36 @@ class TestRedisCommands:
         assert "redis_version" in info.keys()
 
     @pytest.mark.onlynoncluster
+    async def test_info_with_custom_callback(self, decoded_r):
+        decoded_r.set_response_callback("INFO", lambda response: response)
+        assert "redis_version:" in await decoded_r.info("server")
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("6.2.0")
+    @skip_if_redis_enterprise()
+    async def test_info_with_non_utf8_errorstat(
+        self, create_redis, r: redis.Redis, decoded_r: redis.Redis
+    ):
+        await r.config_resetstat()
+        with pytest.raises(redis.ResponseError):
+            await r.eval(b"return redis.error_reply('\xff\xfeBAD oops')", 0)
+        try:
+            info = await decoded_r.info("errorstats")
+            assert info["errorstat_\ufffd\ufffdBAD"] == {"count": 1}
+            assert "redis_version" in await decoded_r.info()
+
+            client = await create_redis(
+                flushdb=False,
+                decode_responses=True,
+                encoding_errors="backslashreplace",
+            )
+            info = await client.info("errorstats")
+            assert info["errorstat_\\xff\\xfeBAD"] == {"count": 1}
+        finally:
+            await r.config_resetstat()
+
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
     async def test_lastsave(self, r: redis.Redis):
         assert isinstance(await r.lastsave(), datetime.datetime)
 
@@ -833,6 +889,63 @@ class TestRedisCommands:
         assert await r.object("idletime", "invalid-key") is None
 
     async def test_ping(self, r: redis.Redis):
+        assert await r.ping()
+
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    async def test_command_getkeysandflags(self, r: redis.Redis):
+        res = await r.command_getkeysandflags(
+            "LMOVE", "mylist1", "mylist2", "left", "left"
+        )
+        assert res == [
+            [b"mylist1", [b"RW", b"access", b"delete"]],
+            [b"mylist2", [b"RW", b"insert"]],
+        ]
+
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ("COMMAND", "COUNT"),
+            ("command", "getkeys", "set", "a", "b"),
+            ("COMMAND", "GETKEYS", "SET", "a", "b"),
+            ("COMMAND", "GETKEYSANDFLAGS", "SET", "a", "b"),
+        ],
+    )
+    async def test_command_subcommand_as_separate_argument(self, r: redis.Redis, args):
+        joined = f"{args[0]} {args[1]}"
+        assert await r.execute_command(*args) == await r.execute_command(
+            joined, *args[2:]
+        )
+
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    async def test_command_docs_and_info_as_separate_argument(self, r: redis.Redis):
+        assert b"get" in await r.execute_command("COMMAND", "DOCS", "get")
+        assert await r.execute_command("COMMAND", "INFO", "get") == {
+            "get": (await r.command())["get"]
+        }
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    async def test_command_subcommand_as_separate_argument_custom_callback(
+        self, r: redis.Redis
+    ):
+        r.set_response_callback(
+            "COMMAND", lambda response, **options: ("custom", response)
+        )
+        assert await r.execute_command("COMMAND", "GETKEYS", "SET", "a", "b") == (
+            "custom",
+            [b"a"],
+        )
+
+    @pytest.mark.onlynoncluster
+    async def test_command_name_not_a_string_releases_connection(self, create_redis):
+        r = await create_redis(max_connections=1)
+        with pytest.raises(TypeError):
+            await r.execute_command(None, "x")
         assert await r.ping()
 
     @pytest.mark.onlynoncluster
@@ -1215,6 +1328,89 @@ class TestRedisCommands:
                     f"Field '{field}' is missing from HOTKEYS GET response"
                 )
 
+    async def _wait_for_backup_state(self, r, state, timeout=10):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while (await r.backup_status())[b"state"] != state:
+            if loop.time() > deadline:
+                raise AssertionError(f"backup did not reach the {state!r} state")
+            await asyncio.sleep(0.05)
+
+    async def _reset_backup(self, r):
+        try:
+            await r.backup_abort()
+        except ResponseError:
+            pass
+        await r.backup_cleanup()
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.10.0")
+    @skip_if_redis_enterprise()
+    async def test_backup_lifecycle(self, r):
+        await self._reset_backup(r)
+        status = await r.backup_status()
+        assert status[b"state"] == b"idle"
+        assert status[b"start_time"] == 0
+        await r.set("a", "1")
+        try:
+            assert await r.backup_start() == b"OK"
+            await self._wait_for_backup_state(r, b"incrementing")
+            files = await r.backup_list()
+            assert len(files) == 1
+            assert files[0].endswith(b".base.rdb")
+
+            assert await r.backup_seal() == b"OK"
+            status = await r.backup_status()
+            assert status[b"state"] == b"sealed"
+            assert status[b"error"] == b""
+            assert 0 < status[b"start_time"] <= status[b"end_time"]
+            files = await r.backup_list()
+            assert len(files) == 3
+            assert files[2].endswith(b"appendonly.aof.manifest")
+
+            assert await r.backup_cleanup() == b"OK"
+            assert (await r.backup_status())[b"state"] == b"idle"
+        finally:
+            await self._reset_backup(r)
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.10.0")
+    @skip_if_redis_enterprise()
+    async def test_backup_abort(self, r):
+        await self._reset_backup(r)
+        try:
+            assert await r.backup_start() == b"OK"
+            await self._wait_for_backup_state(r, b"incrementing")
+            assert await r.backup_abort() == b"OK"
+            status = await r.backup_status()
+            assert status[b"state"] == b"failed"
+            assert status[b"error"] == b"aborted by user"
+        finally:
+            await self._reset_backup(r)
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.10.0")
+    @skip_if_redis_enterprise()
+    async def test_backup_invalid_state_transitions(self, r):
+        await self._reset_backup(r)
+        with pytest.raises(ResponseError, match="No backup in progress"):
+            await r.backup_abort()
+        with pytest.raises(ResponseError, match="No backup ready to seal"):
+            await r.backup_seal()
+        assert await r.backup_list() == []
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.10.0")
+    @skip_if_redis_enterprise()
+    async def test_backup_status_decoded(self, decoded_r: redis.Redis):
+        await self._reset_backup(decoded_r)
+        assert await decoded_r.backup_status() == {
+            "state": "idle",
+            "error": "",
+            "start_time": 0,
+            "end_time": 0,
+        }
+
     async def test_never_decode_option(self, r: redis.Redis):
         opts = {NEVER_DECODE: []}
         await r.delete("a")
@@ -1419,6 +1615,115 @@ class TestRedisCommands:
             await r.bitpos(key, 0, end=1) == 12
         with pytest.raises(exceptions.RedisError):
             await r.bitpos(key, 7) == 12
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_bitrangeintarray(self, r: redis.Redis):
+        # The first and the last bit of each of four bytes are set.
+        await r.set("a", b"\x81\x81\x81\x81")
+        assert await r.bitrangeintarray("a", 0, -1) == [0, 7, 8, 15, 16, 23, 24, 31]
+        assert await r.bitrangeintarray("a", 1, 1) == [8, 15]
+        assert await r.bitrangeintarray("a", 1, 2) == [8, 15, 16, 23]
+        assert await r.bitrangeintarray("a", -1, -1) == [24, 31]
+        assert await r.bitrangeintarray("a", -2, -1) == [16, 23, 24, 31]
+        assert await r.bitrangeintarray("a", 2, 99) == [16, 23, 24, 31]
+        assert await r.bitrangeintarray("a", -99, 0) == [0, 7]
+        assert await r.bitrangeintarray("a", 3, 1) == []
+        assert await r.bitrangeintarray("a", 4, 9) == []
+        assert await r.bitrangeintarray("a", -1, -2) == []
+        for start, end in ((0, -1), (1, 2), (-2, -1), (3, 1)):
+            assert len(await r.bitrangeintarray("a", start, end)) == await r.bitcount(
+                "a", start, end
+            )
+        assert await r.bitrangeintarray("missing", 0, -1) == []
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_bitrangeintarray_mode(self, r: redis.Redis):
+        await r.set("a", b"\x81\x81\x81\x81")
+        assert await r.bitrangeintarray("a", 0, 0, "bit") == [0]
+        assert await r.bitrangeintarray("a", 7, 8, "BIT") == [7, 8]
+        assert await r.bitrangeintarray("a", 1, 6, "bit") == []
+        assert await r.bitrangeintarray("a", 9, 15, "bit") == [15]
+        assert await r.bitrangeintarray("a", -8, -1, "bit") == [24, 31]
+        assert await r.bitrangeintarray("a", 30, 1000, "bit") == [31]
+        assert await r.bitrangeintarray("a", 32, 40, "bit") == []
+        assert await r.bitrangeintarray("a", 1, 1, "byte") == [8, 15]
+        with pytest.raises(redis.ResponseError):
+            await r.bitrangeintarray("a", 0, -1, "bite")
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_bitrangeintarray_limit(self, r: redis.Redis):
+        # Bytes 0, 7 and 8 are full, byte 1 has bits 8 and 15, byte 9 has bit 73.
+        await r.set("a", b"\xff\x81\x00\x00\x00\x00\x00\xff\xff\x40")
+        # A page in byte units completes the byte that holds the last offset.
+        assert await r.bitrangeintarray("a", 0, -1, limit=1) == list(range(8))
+        assert await r.bitrangeintarray("a", 0, -1, limit=9) == [*range(9), 15]
+        assert await r.bitrangeintarray("a", 1, -1, limit=1) == [8, 15]
+        assert await r.bitrangeintarray("a", 0, -1, "bit", limit=9) == list(range(9))
+        assert await r.bitrangeintarray("a", 57, -1, "bit", limit=2) == [57, 58]
+        assert await r.bitrangeintarray("a", 0, -1, limit=0) == []
+        with pytest.raises(redis.ResponseError):
+            await r.bitrangeintarray("a", 0, -1, limit=-1)
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_bitrangeintarray_paging(self, r: redis.Redis):
+        await r.set("a", b"\xff\x81\x00\x00\x00\x00\x00\xff\xff\x40")
+        expected = await r.bitrangeintarray("a", 0, -1)
+        assert len(expected) == 27
+        offsets, pages, start = [], [], 0
+        while True:
+            page = await r.bitrangeintarray("a", start, -1, "bit", limit=9)
+            pages.append(page)
+            offsets.extend(page)
+            if len(page) < 9:
+                break
+            start = page[-1] + 1
+        assert [len(page) for page in pages] == [9, 9, 9, 0]
+        assert offsets == expected
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_bitrangeintarray_zeros(self, r: redis.Redis):
+        await r.set("a", b"\x81\x81\x81\x81")
+        assert await r.bitrangeintarray("a", 0, 0, "bit", zeros=True) == []
+        assert await r.bitrangeintarray("a", 1, 6, "bit", zeros=True) == list(
+            range(1, 7)
+        )
+        assert await r.bitrangeintarray("a", 0, -1, limit=1, zeros=True) == list(
+            range(1, 7)
+        )
+        await r.set("a", b"\xff\x7e")
+        assert await r.bitrangeintarray("a", 0, -1, zeros=True) == [8, 15]
+        assert await r.bitrangeintarray("a", 0, 99, zeros=True) == [8, 15]
+        # Unlike BITPOS, no clear bits are assumed past the end of the value.
+        await r.set("a", b"\xff\xff")
+        assert await r.bitpos("a", 0) == 16
+        assert await r.bitrangeintarray("a", 0, -1, zeros=True) == []
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_bitrangeintarray_wrong_type(self, r: redis.Redis):
+        await r.rpush("a", "a1")
+        with pytest.raises(redis.ResponseError):
+            await r.bitrangeintarray("a", 0, -1)
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.240")
+    async def test_bitrangeintarray_native_bitmap(self, r: redis.Redis):
+        old_value = (await r.config_get("bitmap-default-roaring"))[
+            "bitmap-default-roaring"
+        ]
+        await r.config_set("bitmap-default-roaring", "yes")
+        try:
+            for offset in (0, 7, 8, 15, 16, 23, 24, 31):
+                await r.setbit("a", offset, 1)
+        finally:
+            await r.config_set("bitmap-default-roaring", old_value)
+        assert await r.type("a") == b"bitmap"
+        assert await r.bitrangeintarray("a", 0, -1) == [0, 7, 8, 15, 16, 23, 24, 31]
+        assert await r.bitrangeintarray("a", 1, 2) == [8, 15, 16, 23]
+        assert await r.bitrangeintarray("a", 7, 8, "bit") == [7, 8]
+        assert await r.bitrangeintarray("a", 0, -1, "bit", limit=3) == [0, 7, 8]
+        assert await r.bitrangeintarray("a", 1, 6, "bit", zeros=True) == list(
+            range(1, 7)
+        )
 
     async def test_decr(self, r: redis.Redis):
         assert await r.decr("a") == -1
@@ -1804,6 +2109,23 @@ class TestRedisCommands:
         result = await r.increx(key, byfloat=0.25, lbound=0, ubound=2)
         assert [float(value) for value in result] == pytest.approx([1.75, 0.25])
         assert float(await r.get(key)) == pytest.approx(1.75)
+
+    @pytest.mark.fixed_client
+    @skip_if_server_version_lt("8.7.0")
+    @pytest.mark.parametrize("protocol", [2, 3])
+    async def test_increx_unified_responses(self, create_redis, protocol):
+        r = await create_redis(protocol=protocol, legacy_responses=False)
+        key = "increx:unified"
+        assert await r.set(key, "1.5")
+        assert await r.increx(key, byfloat=0.25) == [1.75, 0.25]
+        # A rejected increment returns the current value and a zero increment.
+        result = await r.increx(key, byfloat=0.75, ubound=2)
+        assert result == [1.75, 0.0]
+        assert all(type(value) is float for value in result)
+        assert await r.set(key, 20)
+        result = await r.increx(key, byint=4)
+        assert result == [24, 4]
+        assert all(type(value) is int for value in result)
 
     @skip_if_server_version_lt("8.7.0")
     async def test_increx_saturating_bounds(self, r: redis.Redis):
@@ -2246,11 +2568,33 @@ class TestRedisCommands:
         assert await r.pttl("a") == -1
 
     @skip_if_server_version_lt("2.6.0")
+    async def test_pexpire_timedelta_is_exact(self, r: redis.Redis):
+        await r.set("a", "foo")
+        with patch.object(r, "execute_command", AsyncMock(return_value=True)) as cmd:
+            await r.pexpire("a", datetime.timedelta(milliseconds=1001))
+        assert cmd.call_args.args == ("PEXPIRE", "a", 1001)
+        assert await r.pexpire("a", datetime.timedelta(milliseconds=1001))
+        assert 0 < await r.pttl("a") <= 1001
+
+    @skip_if_server_version_lt("2.6.0")
     async def test_pexpireat_datetime(self, r: redis.Redis):
         expire_at = await redis_server_time(r) + datetime.timedelta(minutes=1)
         await r.set("a", "foo")
         assert await r.pexpireat("a", expire_at)
         assert 0 < await r.pttl("a") <= 61000
+
+    async def test_pexpireat_datetime_ms_is_exact(self):
+        # Argument level only: constructs its own client, so it needs no
+        # server. int(when.timestamp() * 1000) can land 1 ms low for instants
+        # whose seconds part sits just above a power of two (2**31 seconds
+        # is 2038-01-19T03:14:08Z).
+        r = redis.Redis()
+        when = datetime.datetime(
+            2038, 1, 19, 3, 14, 8, 2000, tzinfo=datetime.timezone.utc
+        )
+        with patch.object(r, "execute_command", AsyncMock(return_value=True)) as cmd:
+            assert await r.pexpireat("a", when) is True
+        assert cmd.call_args.args == ("PEXPIREAT", "a", 2147483648002)
 
     @skip_if_server_version_lt("2.6.0")
     async def test_pexpireat_no_key(self, r: redis.Redis):
@@ -2277,6 +2621,14 @@ class TestRedisCommands:
         assert await r.psetex("a", expire_at, "value")
         assert await r.get("a") == b"value"
         assert 0 < await r.pttl("a") <= 1000
+
+    @skip_if_server_version_lt("2.6.0")
+    async def test_psetex_timedelta_is_exact(self, r: redis.Redis):
+        with patch.object(r, "execute_command", AsyncMock(return_value=True)) as cmd:
+            await r.psetex("a", datetime.timedelta(milliseconds=1001), "value")
+        assert cmd.call_args.args == ("PSETEX", "a", 1001, "value")
+        assert await r.psetex("a", datetime.timedelta(milliseconds=1001), "value")
+        assert 0 < await r.pttl("a") <= 1001
 
     @skip_if_server_version_lt("2.6.0")
     async def test_pttl(self, r: redis.Redis):
@@ -2507,6 +2859,7 @@ class TestRedisCommands:
         await r.set("a", "foo")
         assert await r.strlen("a") == 3
 
+    @skip_if_redis_enterprise()
     async def test_substr(self, r: redis.Redis):
         await r.set("a", "0123456789")
         assert await r.substr("a", 0) == b"0123456789"
@@ -3669,6 +4022,523 @@ class TestRedisCommands:
         assert await r.sunionstore("c", "a", "b") == 3
         assert set(await r.smembers("c")) == {b"1", b"2", b"3"}
 
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpire_basic(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        assert await r.sexpire("test:set", 1, "member1") == [1]
+        # test_spexpire_basic waits for a real expiry; here the stored TTL is enough
+        assert await r.sttl("test:set", "member1", "member2") == [1, -1]
+        assert 0 < (await r.spttl("test:set", "member1"))[0] <= 1000
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpire_with_timedelta(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        assert await r.sexpire(
+            "test:set", datetime.timedelta(seconds=10), "member1"
+        ) == [1]
+        # test_sexpire_basic waits for a real expiry; here the stored TTL is enough
+        assert 0 < (await r.spttl("test:set", "member1"))[0] <= 10000
+        assert await r.sttl("test:set", "member2") == [-1]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpire_conditions(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1")
+        assert await r.sexpire("test:set", 20, "member1", xx=True) == [0]
+        assert await r.sexpire("test:set", 20, "member1", nx=True) == [1]
+        assert await r.sexpire("test:set", 10, "member1", xx=True) == [1]
+        assert await r.sexpire("test:set", 20, "member1", nx=True) == [0]
+        # the xx call lowered the TTL and the last nx call left it alone
+        assert 0 < (await r.spttl("test:set", "member1"))[0] <= 10000
+        await r.sexpire("test:set", 20, "member1")
+        assert await r.sexpire("test:set", 10, "member1", gt=True) == [0]
+        assert await r.sexpire("test:set", 10, "member1", lt=True) == [1]
+        assert 0 < (await r.spttl("test:set", "member1"))[0] <= 10000
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpire_no_expiration_counts_as_infinite(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        # a member without an expiration never passes GT and always passes LT
+        assert await r.sexpire("test:set", 100, "member1", gt=True) == [0]
+        assert await r.sttl("test:set", "member1") == [-1]
+        assert await r.sexpire("test:set", 100, "member2", lt=True) == [1]
+        assert 0 < (await r.sttl("test:set", "member2"))[0] <= 100
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpire_nonexistent_key_or_member(self, r: redis.Redis):
+        await r.delete("test:set")
+        assert await r.sexpire("test:set", 1, "member1", "member2") == [-2, -2]
+        assert await r.exists("test:set") == 0
+        await r.sadd("test:set", "member1")
+        assert await r.sexpire("test:set", 1, "nonexistent_member") == [-2]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpire_multiple_members(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2", "member3")
+        await r.sexpire("test:set", 100, "member1")
+        # the condition is evaluated per member, in the order of the request
+        assert await r.sexpire(
+            "test:set", 50, "member1", "member2", "nonexistent", nx=True
+        ) == [0, 1, -2]
+        ttls = await r.sttl("test:set", "member1", "member2", "member3")
+        assert 50 < ttls[0] <= 100
+        assert 0 < ttls[1] <= 50
+        assert ttls[2] == -1
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpire_multiple_condition_flags_error(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1")
+        with pytest.raises(ValueError) as e:
+            await r.sexpire("test:set", 1, "member1", nx=True, xx=True)
+        assert "Only one of" in str(e)
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpire_past_time_deletes_members_and_key(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2", "member3")
+        assert await r.sexpire("test:set", 0, "member1") == [2]
+        assert await r.smembers("test:set") == {b"member2", b"member3"}
+        # when the last members go, the key goes with them
+        assert await r.spexpireat("test:set", 1, "member2", "member3") == [2, 2]
+        assert await r.exists("test:set") == 0
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_spexpire_basic(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        assert await r.spexpire("test:set", 100, "member1") == [1]
+        # poll rather than sleep for the full TTL
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 3.0
+        while await r.sismember("test:set", "member1"):
+            assert loop.time() < deadline, "member1 did not expire"
+            await asyncio.sleep(0.01)
+        assert await r.smembers("test:set") == {b"member2"}
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_spexpire_with_timedelta(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        assert await r.spexpire(
+            "test:set", datetime.timedelta(milliseconds=5000), "member1"
+        ) == [1]
+        assert 0 < (await r.spttl("test:set", "member1"))[0] <= 5000
+        assert await r.spttl("test:set", "member2") == [-1]
+
+    async def test_spexpire_timedelta_is_exact(self, r: redis.Redis):
+        # argument level only, so it needs no SPEXPIRE support on the server
+        with patch.object(r, "execute_command", AsyncMock(return_value=[1])) as cmd:
+            await r.spexpire(
+                "test:set", datetime.timedelta(milliseconds=1001), "member1"
+            )
+        assert cmd.call_args.args == (
+            "SPEXPIRE",
+            "test:set",
+            1001,
+            "MEMBERS",
+            1,
+            "member1",
+        )
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_spexpire_conditions(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1")
+        assert await r.spexpire("test:set", 20000, "member1", xx=True) == [0]
+        assert await r.spexpire("test:set", 20000, "member1", nx=True) == [1]
+        assert await r.spexpire("test:set", 10000, "member1", gt=True) == [0]
+        assert await r.spexpire("test:set", 10000, "member1", lt=True) == [1]
+        assert 0 < (await r.spttl("test:set", "member1"))[0] <= 10000
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_spexpire_multiple_condition_flags_error(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1")
+        with pytest.raises(ValueError) as e:
+            await r.spexpire("test:set", 1000, "member1", gt=True, lt=True)
+        assert "Only one of" in str(e)
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpireat_basic(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        exp_time = int(
+            (datetime.datetime.now() + datetime.timedelta(seconds=10)).timestamp()
+        )
+        assert await r.sexpireat("test:set", exp_time, "member1") == [1]
+        assert await r.sexpiretime("test:set", "member1", "member2") == [exp_time, -1]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpireat_with_datetime(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        exp_time = (datetime.datetime.now() + datetime.timedelta(seconds=10)).replace(
+            microsecond=0
+        )
+        assert await r.sexpireat("test:set", exp_time, "member1") == [1]
+        assert await r.sexpiretime("test:set", "member1", "member2") == [
+            int(exp_time.timestamp()),
+            -1,
+        ]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpireat_conditions(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1")
+        future_exp_time = int(
+            (datetime.datetime.now() + datetime.timedelta(seconds=10)).timestamp()
+        )
+        past_exp_time = int(
+            (datetime.datetime.now() - datetime.timedelta(seconds=10)).timestamp()
+        )
+        assert await r.sexpireat("test:set", future_exp_time, "member1", xx=True) == [0]
+        assert await r.sexpireat("test:set", future_exp_time, "member1", nx=True) == [1]
+        assert await r.sexpireat("test:set", past_exp_time, "member1", gt=True) == [0]
+        assert await r.sexpireat("test:set", past_exp_time, "member1", lt=True) == [2]
+        assert await r.exists("test:set") == 0
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_spexpireat_basic(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        exp_time = int(
+            (datetime.datetime.now() + datetime.timedelta(seconds=10)).timestamp()
+            * 1000
+        )
+        assert await r.spexpireat("test:set", exp_time, "member1") == [1]
+        # the stored expire time is exact
+        assert await r.spexpiretime("test:set", "member1", "member2") == [exp_time, -1]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_spexpireat_with_datetime(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        exp_time = datetime.datetime.now() + datetime.timedelta(seconds=10)
+        assert await r.spexpireat("test:set", exp_time, "member1") == [1]
+        assert await r.spexpiretime("test:set", "member1", "member2") == [
+            int(exp_time.timestamp() * 1000),
+            -1,
+        ]
+
+    async def test_spexpireat_datetime_ms_is_exact(self):
+        # Argument level only: constructs its own client, so it needs no
+        # server. int(when.timestamp() * 1000) can land 1 ms low for instants
+        # whose seconds part sits just above a power of two (2**31 seconds
+        # is 2038-01-19T03:14:08Z).
+        r = redis.Redis()
+        when = datetime.datetime(
+            2038, 1, 19, 3, 14, 8, 2000, tzinfo=datetime.timezone.utc
+        )
+        with patch.object(r, "execute_command", AsyncMock(return_value=[1])) as cmd:
+            assert await r.spexpireat("test:set", when, "member1") == [1]
+        assert cmd.call_args.args == (
+            "SPEXPIREAT",
+            "test:set",
+            2147483648002,
+            "MEMBERS",
+            1,
+            "member1",
+        )
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpireat_multiple_condition_flags_error(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1")
+        exp_time = int(
+            (datetime.datetime.now() + datetime.timedelta(seconds=10)).timestamp()
+        )
+        with pytest.raises(ValueError) as e:
+            await r.sexpireat("test:set", exp_time, "member1", xx=True, gt=True)
+        assert "Only one of" in str(e)
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_spexpireat_conditions(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1")
+        future_exp_time = int(
+            (datetime.datetime.now() + datetime.timedelta(seconds=10)).timestamp()
+            * 1000
+        )
+        past_exp_time = int(
+            (datetime.datetime.now() - datetime.timedelta(seconds=10)).timestamp()
+            * 1000
+        )
+        assert await r.spexpireat("test:set", future_exp_time, "member1", xx=True) == [
+            0
+        ]
+        assert await r.spexpireat("test:set", future_exp_time, "member1", nx=True) == [
+            1
+        ]
+        assert await r.spexpireat("test:set", past_exp_time, "member1", gt=True) == [0]
+        assert await r.spexpireat("test:set", past_exp_time, "member1", lt=True) == [2]
+        assert await r.exists("test:set") == 0
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_spexpireat_multiple_condition_flags_error(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1")
+        exp_time = int(
+            (datetime.datetime.now() + datetime.timedelta(seconds=10)).timestamp()
+            * 1000
+        )
+        with pytest.raises(ValueError) as e:
+            await r.spexpireat("test:set", exp_time, "member1", nx=True, lt=True)
+        assert "Only one of" in str(e)
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_spersist_multiple_members(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        await r.sexpire("test:set", 5000, "member1")
+        assert await r.spersist("test:set", "member1", "member2", "member3") == [
+            1,
+            -1,
+            -2,
+        ]
+        assert await r.sttl("test:set", "member1") == [-1]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_spersist_nonexistent_key(self, r: redis.Redis):
+        await r.delete("test:set")
+        assert await r.spersist("test:set", "member1", "member2") == [-2, -2]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sttl_and_spttl_multiple_members(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        await r.spexpire("test:set", 1800, "member1")
+        ttl = await r.sttl("test:set", "member1", "member2", "member3")
+        # STTL rounds up, so a live member never reports 0; the exact rounding is
+        # pinned by test_sexpiretime_and_spexpiretime_multiple_members
+        assert ttl[0] in (1, 2)
+        assert ttl[1:] == [-1, -2]
+        pttl = await r.spttl("test:set", "member1", "member2", "member3")
+        assert 0 < pttl[0] <= 1800
+        assert pttl[1:] == [-1, -2]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sttl_and_spttl_nonexistent_key(self, r: redis.Redis):
+        await r.delete("test:set")
+        assert await r.sttl("test:set", "member1", "member2") == [-2, -2]
+        assert await r.spttl("test:set", "member1", "member2") == [-2, -2]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpiretime_and_spexpiretime_multiple_members(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        exp_time_ms = int(
+            (datetime.datetime.now() + datetime.timedelta(minutes=30)).timestamp()
+            * 1000
+        )
+        await r.spexpireat("test:set", exp_time_ms, "member1")
+        assert await r.spexpiretime("test:set", "member1", "member2", "member3") == [
+            exp_time_ms,
+            -1,
+            -2,
+        ]
+        # SEXPIRETIME rounds up to the next second
+        assert await r.sexpiretime("test:set", "member1", "member2", "member3") == [
+            (exp_time_ms + 999) // 1000,
+            -1,
+            -2,
+        ]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_sexpiretime_and_spexpiretime_nonexistent_key(self, r: redis.Redis):
+        await r.delete("test:set")
+        assert await r.sexpiretime("test:set", "member1", "member2") == [-2, -2]
+        assert await r.spexpiretime("test:set", "member1", "member2") == [-2, -2]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_no_expiration(self, r: redis.Redis):
+        await r.delete("test:set")
+        assert await r.saddex("test:set", "member1", "member2") == 1
+        assert await r.smembers("test:set") == {b"member1", b"member2"}
+        assert await r.sttl("test:set", "member1", "member2") == [-1, -1]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_nothing_changed(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1")
+        # 0 when no member was added, updated or deleted
+        assert await r.saddex("test:set", "member1") == 0
+        assert await r.saddex("test:set", "member1", keepttl=True) == 0
+        assert await r.smembers("test:set") == {b"member1"}
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_without_expiration_discards_existing_one(
+        self, r: redis.Redis
+    ):
+        await r.delete("test:set")
+        assert await r.saddex("test:set", "member1", ex=100) == 1
+        assert await r.saddex("test:set", "member1", "member2") == 1
+        assert await r.sttl("test:set", "member1", "member2") == [-1, -1]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_expiration_ex_and_keepttl(self, r: redis.Redis):
+        await r.delete("test:set")
+        assert await r.saddex("test:set", "member1", "member2", ex=10) == 1
+        ttls = await r.sttl("test:set", "member1", "member2")
+        for ttl in ttls:
+            assert 0 < ttl <= 10
+        # keepttl keeps the existing expiration; a new member gets none
+        assert await r.saddex("test:set", "member1", "member3", keepttl=True) == 1
+        assert 0 < (await r.spttl("test:set", "member1"))[0] <= 10000
+        assert await r.sttl("test:set", "member3") == [-1]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_expiration_px(self, r: redis.Redis):
+        await r.delete("test:set")
+        assert await r.saddex("test:set", "member1", "member2", px=60000) == 1
+        pttls = await r.spttl("test:set", "member1", "member2")
+        for pttl in pttls:
+            assert 0 < pttl <= 60000
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_expiration_digit_strings(self, r: redis.Redis):
+        await r.delete("test:set")
+        assert await r.saddex("test:set", "member1", ex="60") == 1
+        assert 0 < (await r.sttl("test:set", "member1"))[0] <= 60
+        assert await r.saddex("test:set", "member2", px="500") == 1
+        assert 0 < (await r.spttl("test:set", "member2"))[0] <= 500
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_expiration_exat_and_pxat(self, r: redis.Redis):
+        await r.delete("test:set")
+        exat = datetime.datetime.now() + datetime.timedelta(seconds=30)
+        assert await r.saddex("test:set", "member1", exat=exat) == 1
+        assert await r.sexpiretime("test:set", "member1") == [int(exat.timestamp())]
+        pxat = int(
+            (datetime.datetime.now() + datetime.timedelta(seconds=30)).timestamp()
+            * 1000
+        )
+        assert await r.saddex("test:set", "member2", pxat=pxat) == 1
+        assert await r.spexpiretime("test:set", "member2") == [pxat]
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_mnx(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1")
+        # MNX fails as a whole when any member exists
+        assert (
+            await r.saddex(
+                "test:set",
+                "member1",
+                "member2",
+                ex=10,
+                data_persist_option=SetDataPersistOptions.MNX,
+            )
+            == 0
+        )
+        assert await r.smembers("test:set") == {b"member1"}
+        assert await r.sttl("test:set", "member1") == [-1]
+        assert (
+            await r.saddex(
+                "test:set",
+                "member2",
+                "member3",
+                ex=10,
+                data_persist_option=SetDataPersistOptions.MNX,
+            )
+            == 1
+        )
+        assert await r.smembers("test:set") == {b"member1", b"member2", b"member3"}
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_mxx(self, r: redis.Redis):
+        await r.delete("test:set")
+        # MXX on a key that does not exist creates nothing
+        assert (
+            await r.saddex(
+                "test:set", "member1", data_persist_option=SetDataPersistOptions.MXX
+            )
+            == 0
+        )
+        assert await r.exists("test:set") == 0
+        await r.sadd("test:set", "member1", "member2")
+        assert (
+            await r.saddex(
+                "test:set",
+                "member1",
+                "member3",
+                ex=10,
+                data_persist_option=SetDataPersistOptions.MXX,
+            )
+            == 0
+        )
+        assert await r.smembers("test:set") == {b"member1", b"member2"}
+        assert (
+            await r.saddex(
+                "test:set",
+                "member1",
+                "member2",
+                ex=10,
+                data_persist_option=SetDataPersistOptions.MXX,
+            )
+            == 1
+        )
+        ttls = await r.sttl("test:set", "member1", "member2")
+        for ttl in ttls:
+            assert 0 < ttl <= 10
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_past_expiration_removes_members(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.sadd("test:set", "member1", "member2")
+        # 1 because member1 was deleted, even though nothing was added
+        assert await r.saddex("test:set", "member1", "member3", pxat=1) == 1
+        assert await r.smembers("test:set") == {b"member2"}
+        # 0 when there is nothing to delete; the key is not created
+        await r.delete("test:set")
+        assert await r.saddex("test:set", "member1", exat=1) == 0
+        assert await r.exists("test:set") == 0
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_saddex_invalid_inputs(self, r: redis.Redis):
+        with pytest.raises(exceptions.DataError):
+            await r.saddex("test:set", "member1", ex=10.0)
+
+        with pytest.raises(exceptions.DataError):
+            await r.saddex("test:set", "member1", ex=10, px=1000)
+
+        with pytest.raises(exceptions.DataError):
+            await r.saddex("test:set", "member1", ex=10, keepttl=True)
+
+        # the server rejects an empty member list
+        with pytest.raises(exceptions.ResponseError):
+            await r.saddex("test:set")
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_set_member_expiration_wrong_type(self, r: redis.Redis):
+        await r.delete("test:set")
+        await r.set("test:set", "value")
+        with pytest.raises(exceptions.ResponseError, match="WRONGTYPE"):
+            await r.sexpire("test:set", 10, "member1")
+        with pytest.raises(exceptions.ResponseError, match="WRONGTYPE"):
+            await r.sttl("test:set", "member1")
+        with pytest.raises(exceptions.ResponseError, match="WRONGTYPE"):
+            await r.saddex("test:set", "member1")
+
+    @skip_if_server_version_lt("8.11.240")
+    async def test_set_member_expiration_pipeline(self, r: redis.Redis):
+        await r.delete("test:set")
+        async with r.pipeline() as pipe:
+            pipe.saddex("test:set", "member1", "member2", ex=100)
+            pipe.sexpire("test:set", 50, "member1", "member3", lt=True)
+            pipe.spersist("test:set", "member2")
+            pipe.sttl("test:set", "member1", "member2", "member3")
+            saddex, sexpire, spersist, sttl = await pipe.execute()
+        assert saddex == 1
+        assert sexpire == [1, -2]
+        assert spersist == [1]
+        assert 0 < sttl[0] <= 50
+        assert sttl[1:] == [-1, -2]
+
     # SORTED SET COMMANDS
     async def test_zadd(self, r: redis.Redis):
         mapping = {"a1": 1.0, "a2": 2.0, "a3": 3.0}
@@ -3973,6 +4843,192 @@ class TestRedisCommands:
             r, await r.bzpopmin("c", timeout=1), (b"c", b"c1", 100), [b"c", b"c1", 100]
         )
 
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.242")
+    async def test_zmove(self, r: redis.Redis):
+        await r.zadd("a", {"a1": 1, "a2": 2, "a3": 3, "a4": 4, "a5": 5})
+        # without count, min moves one member, still as a list of one pair
+        assert await r.zmove("a", "b", min=True) == [[b"a1", 1.0]]
+        assert await r.zmove("a", "b", max=True, count=2) == [
+            [b"a5", 5.0],
+            [b"a4", 4.0],
+        ]
+        # count larger than the source moves what is there
+        await r.zadd("c", {"c1": 1})
+        assert await r.zmove("c", "b", min=True, count=10) == [[b"c1", 1.0]]
+        # the emptied source is deleted
+        assert await r.exists("c") == 0
+        # scores are kept in the destination
+        assert await r.zrange("b", 0, -1) == [b"a1", b"c1", b"a4", b"a5"]
+        assert await r.zscore("b", "a5") == 5.0
+        assert await r.zrange("a", 0, -1) == [b"a2", b"a3"]
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.242")
+    async def test_zmove_byscore(self, r: redis.Redis):
+        await r.zadd("a", {"a1": 1, "a2": 2, "a3": 3, "a4": 4, "a5": 5, "inf": "inf"})
+        # exclusive bound, lowest scores first
+        assert await r.zmove("a", "b", byscore=("(1", 3)) == [
+            [b"a2", 2.0],
+            [b"a3", 3.0],
+        ]
+        # with count, the lowest members of the range
+        assert await r.zmove("a", "b", byscore=("-inf", "+inf"), count=1) == [
+            [b"a1", 1.0]
+        ]
+        # without count, the whole range moves
+        assert await r.zmove("a", "b", byscore=(4, "+inf")) == [
+            [b"a4", 4.0],
+            [b"a5", 5.0],
+            [b"inf", float("inf")],
+        ]
+        assert await r.exists("a") == 0
+        assert await r.zscore("b", "inf") == float("inf")
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.242")
+    async def test_zmove_nothing_moved(self, r: redis.Redis):
+        # missing source; a None flag counts as unset, as in zmpop
+        assert await r.zmove("a", "b", min=True, max=None) is None
+        await r.zadd("a", {"a1": 1})
+        # same key for source and destination
+        assert await r.zmove("a", "a", min=True) is None
+        # empty score range
+        assert await r.zmove("a", "b", byscore=(5, 10), count=2) is None
+        assert await r.exists("b") == 0
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.242")
+    async def test_zmove_errors(self, r: redis.Redis):
+        await r.zadd("a", {"a1": 1})
+        # the count passes through unchanged, so the server rejects 0
+        with pytest.raises(ResponseError, match="count should be greater than 0"):
+            await r.zmove("a", "b", min=True, count=0)
+        with pytest.raises(ResponseError, match="min or max is not a float"):
+            await r.zmove("a", "b", byscore=("nan", 2))
+        await r.set("s", "x")
+        with pytest.raises(ResponseError, match="WRONGTYPE"):
+            await r.zmove("a", "s", min=True)
+        with pytest.raises(DataError, match="exactly one of"):
+            await r.zmove("a", "b")
+        with pytest.raises(DataError, match="exactly one of"):
+            await r.zmove("a", "b", min=True, max=True)
+        with pytest.raises(DataError, match="exactly one of"):
+            await r.zmove("a", "b", min=True, byscore=(1, 2))
+        assert await r.zrange("a", 0, -1) == [b"a1"]
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.242")
+    async def test_bzmove(self, r: redis.Redis):
+        await r.zadd("a", {"a1": 1, "a2": 2, "a3": 3})
+        assert await r.bzmove("a", "b", 1, min=True) == [[b"a1", 1.0]]
+        assert await r.bzmove("a", "b", 1, max=True, count=5) == [
+            [b"a3", 3.0],
+            [b"a2", 2.0],
+        ]
+        # the source is gone; a fractional timeout reaches the server
+        assert await r.bzmove("a", "b", 0.1, min=True) is None
+        with pytest.raises(ResponseError, match="count should be greater than 0"):
+            await r.bzmove("a", "b", 0, min=True, count=0)
+        with pytest.raises(DataError, match="exactly one of"):
+            await r.bzmove("a", "b", 1)
+        with pytest.raises(DataError, match="exactly one of"):
+            await r.bzmove("a", "b", 1, min=True, max=True)
+        with pytest.raises(DataError, match="exactly one of"):
+            await r.bzmove("a", "b", 1, min=None, max=False)
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.242")
+    async def test_zmovemember(self, r: redis.Redis):
+        await r.zadd("a", {"a1": 1, "a2": 2, "a3": 3, "NX": 4, "MEMBERS": 5})
+        # argument order, a missing member skipped, a duplicate moved once
+        assert await r.zmovemember("a", "b", ["a3", "missing", "a1", "a3"]) == [
+            [b"a3", 3.0],
+            [b"a1", 1.0],
+        ]
+        # members named like keywords are data
+        assert await r.zmovemember("a", "b", ["NX", "MEMBERS"]) == [
+            [b"NX", 4.0],
+            [b"MEMBERS", 5.0],
+        ]
+        assert await r.zmovemember("a", "b", ["missing"]) is None
+        # a single member may be given without a list
+        await r.zadd("a", {"a": 6})
+        assert await r.zmovemember("a", "b", "a2") == [[b"a2", 2.0]]
+        assert await r.zrange("a", 0, -1) == [b"a"]
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.242")
+    async def test_zmovemember_nx_xx(self, r: redis.Redis):
+        await r.zadd("a", {"a1": 1, "a2": 2})
+        await r.zadd("b", {"a1": 10})
+        # nx: a member the destination has stays in the source
+        assert await r.zmovemember("a", "b", ["a1", "a2"], nx=True) == [[b"a2", 2.0]]
+        assert await r.zscore("a", "a1") == 1.0
+        assert await r.zscore("b", "a1") == 10.0
+        await r.zadd("a", {"a3": 3})
+        # xx: a member the destination does not have stays in the source
+        assert await r.zmovemember("a", "b", ["a1", "a3"], xx=True) == [[b"a1", 1.0]]
+        assert await r.zscore("b", "a1") == 1.0
+        assert await r.zrange("a", 0, -1) == [b"a3"]
+        # xx on a missing destination moves nothing and creates nothing
+        assert await r.zmovemember("a", "c", ["a3"], xx=True) is None
+        assert await r.exists("c") == 0
+        with pytest.raises(DataError, match="either 'nx' or 'xx'"):
+            await r.zmovemember("a", "b", ["a3"], nx=True, xx=True)
+        # an empty member list goes to the server, which rejects it
+        with pytest.raises(ResponseError, match="wrong number of arguments"):
+            await r.zmovemember("a", "b", [])
+        with pytest.raises(ResponseError, match="Number of members must be a positive"):
+            await r.zmovemember("a", "b", [], nx=True)
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.242")
+    async def test_zmove_pipeline(self, r: redis.Redis):
+        await r.zadd("a", {"a1": 1, "a2": 2, "a3": 3})
+        async with r.pipeline() as pipe:
+            pipe.zmove("a", "b", min=True)
+            pipe.bzmove("a", "b", 1, max=True)
+            pipe.zmovemember("a", "b", ["a2"])
+            pipe.zmove("a", "b", min=True)
+            assert await pipe.execute() == [
+                [[b"a1", 1.0]],
+                [[b"a3", 3.0]],
+                [[b"a2", 2.0]],
+                None,
+            ]
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.242")
+    async def test_bzmove_in_transaction_does_not_block(self, r: redis.Redis):
+        async with r.pipeline(transaction=True) as pipe:
+            pipe.bzmove("a", "b", 0, min=True)
+            assert await pipe.execute() == [None]
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.11.242")
+    async def test_bzmove_wakes_on_new_member(self, r: redis.Redis):
+        other = redis.Redis(connection_pool=r.connection_pool)
+        blocked_before = (await other.info("clients"))["blocked_clients"]
+
+        async def add_members():
+            # wait until BZMOVE is blocked, so the test covers the wake-up path
+            deadline = time.monotonic() + 5
+            while (await other.info("clients"))["blocked_clients"] <= blocked_before:
+                assert time.monotonic() < deadline, "BZMOVE never blocked"
+                await asyncio.sleep(0.01)
+            await other.zadd("a", {"a1": 1, "a2": 2})
+
+        task = asyncio.create_task(add_members())
+        try:
+            assert await r.bzmove("a", "b", 5, min=True, count=10) == [
+                [b"a1", 1.0],
+                [b"a2", 2.0],
+            ]
+        finally:
+            await task
+            await other.aclose()
+
     async def test_zrange(self, r: redis.Redis):
         await r.zadd("a", {"a1": 1, "a2": 2, "a3": 3})
         assert await r.zrange("a", 0, 1) == [b"a1", b"a2"]
@@ -3995,6 +5051,66 @@ class TestRedisCommands:
             response,
             [(b"a1", "1"), (b"a2", "2")],
             [[b"a1", "1.0"], [b"a2", "2.0"]],
+        )
+
+    @pytest.mark.fixed_client
+    async def test_zrange_desc_sends_zrevrange_by_default(self):
+        """Rank-only desc=True keeps ZREVRANGE unless use_rev is set."""
+        r = redis.Redis()
+        with patch.object(
+            r, "execute_command", new=AsyncMock(return_value=[])
+        ) as execute:
+            await r.zrange("a", 0, -1, desc=True)
+        execute.assert_called_once_with(
+            "ZREVRANGE", "a", 0, -1, withscores=False, score_cast_func=float, keys=["a"]
+        )
+
+    @pytest.mark.fixed_client
+    async def test_zrange_desc_use_rev_sends_zrange_rev(self):
+        r = redis.Redis()
+        with patch.object(
+            r, "execute_command", new=AsyncMock(return_value=[])
+        ) as execute:
+            await r.zrange("a", 0, -1, desc=True, use_rev=True)
+        execute.assert_called_once_with(
+            "ZRANGE",
+            "a",
+            0,
+            -1,
+            "REV",
+            withscores=False,
+            score_cast_func=float,
+            keys=["a"],
+        )
+
+    @pytest.mark.fixed_client
+    async def test_zrange_desc_use_rev_withscores_and_score_cast(self):
+        def cast_score(value):
+            return value
+
+        r = redis.Redis()
+        with patch.object(
+            r, "execute_command", new=AsyncMock(return_value=[])
+        ) as execute:
+            await r.zrange(
+                "a",
+                0,
+                -1,
+                desc=True,
+                withscores=True,
+                score_cast_func=cast_score,
+                use_rev=True,
+            )
+        execute.assert_called_once_with(
+            "ZRANGE",
+            "a",
+            0,
+            -1,
+            "REV",
+            "WITHSCORES",
+            withscores=True,
+            score_cast_func=cast_score,
+            keys=["a"],
         )
 
     @pytest.mark.onlynoncluster
@@ -5099,6 +6215,18 @@ class TestRedisCommands:
         await r.xadd(stream, {"foo": "bar"}, maxlen=2, approximate=False)
         assert await r.xlen(stream) == 2
 
+    @skip_if_server_version_lt("6.2.0")
+    async def test_xautoclaim_negative(self, r: redis.Redis):
+        stream = "stream"
+        group = "group"
+        consumer = "consumer"
+        with pytest.raises(redis.DataError):
+            await r.xautoclaim(stream, group, consumer, min_idle_time=-1)
+        with pytest.raises(ValueError):
+            await r.xautoclaim(stream, group, consumer, min_idle_time="wrong")
+        with pytest.raises(redis.DataError, match="XAUTOCLAIM count"):
+            await r.xautoclaim(stream, group, consumer, min_idle_time=0, count=-1)
+
     @skip_if_server_version_lt("5.0.0")
     async def test_xclaim(self, r: redis.Redis):
         stream = "stream"
@@ -5920,8 +7048,8 @@ class TestRedisCommands:
         # read all the messages - this will save the msgs in PEL
         await r.xreadgroup(group, consumer_1, streams={stream: ">"})
 
-        # wait for 100ms - so that the messages would have been in the PEL for long enough
-        await asyncio.sleep(0.1)
+        # wait for 200ms - so that the messages would have been in the PEL for long enough
+        await asyncio.sleep(0.2)
 
         m3 = await r.xadd(stream, {"key_m3": "val_m3"})
         m4 = await r.xadd(stream, {"key_m4": "val_m4"})
@@ -6016,8 +7144,8 @@ class TestRedisCommands:
         # read all the messages - this will save the msgs in PEL
         await r.xreadgroup(group, consumer_1, streams={stream_1: ">", stream_2: ">"})
 
-        # wait for 100ms - so that the messages would have been in the PEL for long enough
-        await asyncio.sleep(0.1)
+        # wait for 200ms - so that the messages would have been in the PEL for long enough
+        await asyncio.sleep(0.2)
 
         m3_s1 = await r.xadd(stream_1, {"key_m3_s1": "val_m3"})
         m4_s2 = await r.xadd(stream_2, {"key_m4_s2": "val_m4"})
@@ -6132,8 +7260,8 @@ class TestRedisCommands:
         # read all the messages - this will save the msgs in PEL
         await r.xreadgroup(group, consumer_1, streams={stream_1: ">", stream_2: ">"})
 
-        # wait for 100ms - so that the messages would have been in the PEL for long enough
-        await asyncio.sleep(0.1)
+        # wait for 200ms - so that the messages would have been in the PEL for long enough
+        await asyncio.sleep(0.2)
 
         m3_s1 = await r.xadd(stream_1, {"key_m3_s1": "val_m3"})
         m4_s2 = await r.xadd(stream_2, {"key_m4_s2": "val_m4"})
@@ -6578,6 +7706,7 @@ class TestRedisCommands:
             await r.xcfgset(stream, idmp_maxsize="invalid")
 
     @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
     async def test_bitfield_operations(self, r: redis.Redis):
         # comments show affected bits
         await r.execute_command("SELECT", 10)
@@ -6661,6 +7790,7 @@ class TestRedisCommands:
         assert resp == [0, 15, 15, 14]
 
     @skip_if_server_version_lt("4.0.0")
+    @skip_if_redis_enterprise()
     async def test_memory_stats(self, r: redis.Redis):
         # put a key into the current db to make sure that "db.<current-db>"
         # has data
@@ -6670,6 +7800,22 @@ class TestRedisCommands:
         for key, value in stats.items():
             if key.startswith("db."):
                 assert not isinstance(value, list)
+
+    @pytest.mark.fixed_client
+    @skip_if_server_version_lt("4.0.0")
+    @skip_if_redis_enterprise()
+    @pytest.mark.parametrize("protocol", [2, 3])
+    async def test_memory_stats_unified_responses(self, create_redis, protocol):
+        r = await create_redis(protocol=protocol, legacy_responses=False)
+        await r.set("foo", "bar")
+        stats = await r.memory_stats()
+        # Redis replies with doubles for these, which RESP2 sends as bulk strings.
+        for key in ("dataset.percentage", "peak.percentage", "fragmentation"):
+            assert type(stats[key]) is float
+        assert type(stats["peak.allocated"]) is int
+        for key, value in stats.items():
+            if key.startswith("db.") and isinstance(value, dict):
+                assert all(type(v) is int for v in value.values())
 
     @skip_if_server_version_lt("4.0.0")
     async def test_memory_usage(self, r: redis.Redis):
@@ -6699,8 +7845,7 @@ class TestRedisCommands:
             # If the following is not done, further Timout operations will fail,
             # because the timeout won't catch its Cancelled Error if the task
             # has a pending cancel.  Python documentation probably should reflect this.
-            if sys.version_info >= (3, 11):
-                asyncio.current_task().uncancel()
+            asyncio.current_task().uncancel()
             # if all is well, we can continue.  The following should not hang.
             await r.set("status", "down")
 

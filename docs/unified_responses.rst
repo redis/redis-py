@@ -221,6 +221,10 @@ Core Commands
      - Flat stats become nested dictionaries.
      - ``[b"running_script", None, b"engines", [b"LUA", [...]]]``
      - ``{b"running_script": None, b"engines": {b"LUA": {...}}}``
+   * - ``INCREX`` with ``BYFLOAT``
+     - The new value and the increment are floats.
+     - ``[b"1.75", b"0.25"]``
+     - ``[1.75, 0.25]``
    * - ``MEMORY STATS``
      - Structural keys are decoded and numeric values use native types.
      - ``{b"peak.allocated": b"1024"}``
@@ -277,6 +281,10 @@ TimeSeries
      - Sorted list of dicts becomes a dict with metadata slot.
      - ``[{b"k": [labels, samples]}]``
      - ``{b"k": [labels, metadata, samples]}``
+   * - ``TS.INFO``
+     - ``rules`` list becomes a dict keyed by destination key.
+     - ``[[b"dst", 100, b"AVG", 0]]``
+     - ``{b"dst": [100, b"AVG", 0]}``
    * - ``TS.QUERYINDEX``
      - Key strings are preserved instead of coerced to numbers.
      - ``2``
@@ -333,6 +341,14 @@ Probabilistic
      - Item names are preserved instead of coerced through numeric parsing.
      - ``"42"`` could become ``42``
      - ``"42"`` stays ``"42"``
+   * - ``TDIGEST.BYRANK``, ``TDIGEST.BYREVRANK``, ``TDIGEST.CDF``, ``TDIGEST.QUANTILE``
+     - Values are always floats, as on RESP3, including ``nan``.
+     - ``[3, "nan"]``
+     - ``[3.0, nan]``
+   * - ``TOPK.INFO``
+     - The decay is a float, as on RESP3.
+     - ``info.decay == "0.9"``
+     - ``info.decay == 0.9``
 
 Vector Sets
 ^^^^^^^^^^^
@@ -349,6 +365,10 @@ Vector Sets
      - Vector components are always floats, as on RESP3.
      - ``[1, 0.5, 0]``
      - ``[1.0, 0.5, 0.0]``
+   * - ``VADD``, ``VREM``, ``VSETATTR``
+     - The integer reply becomes a boolean, as on RESP3.
+     - ``1``
+     - ``True``
 
 
 RESP3 Legacy to Unified

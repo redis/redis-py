@@ -42,12 +42,7 @@ class TestPipeline:
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
 
-        with (
-            patch.object(mock_multi_db_config, "databases", return_value=databases),
-            patch.object(
-                mock_multi_db_config, "default_health_checks", return_value=[mock_hc]
-            ),
-        ):
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
             pipe = mock_pipe()
             pipe.execute.return_value = ["OK1", "value1"]
             mock_db1.client.pipeline.return_value = pipe
@@ -87,12 +82,7 @@ class TestPipeline:
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
 
-        with (
-            patch.object(mock_multi_db_config, "databases", return_value=databases),
-            patch.object(
-                mock_multi_db_config, "default_health_checks", return_value=[mock_hc]
-            ),
-        ):
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
             pipe = mock_pipe()
             pipe.execute.return_value = ["OK1", "value1"]
             mock_db1.client.pipeline.return_value = pipe
@@ -161,11 +151,14 @@ class TestPipeline:
         db2_became_unhealthy = threading.Event()
         db_became_unhealthy = threading.Event()
         counter_lock = threading.Lock()
+        # Keep every database in round 0 until the first call has run, so a
+        # slow runner can't start round 1 (mock_db1 unhealthy) before it.
+        first_call_done = threading.Event()
 
         async def mock_check_health(database, connection=None):
             with counter_lock:
                 db_probes_in_round[id(database)] += 1
-                if db_probes_in_round[id(database)] > 3:
+                if db_probes_in_round[id(database)] > 3 and first_call_done.is_set():
                     db_rounds[id(database)] += 1
                     db_probes_in_round[id(database)] = 1
                 current_round = db_rounds[id(database)]
@@ -206,14 +199,7 @@ class TestPipeline:
 
         mock_hc.check_health.side_effect = mock_check_health
 
-        with (
-            patch.object(mock_multi_db_config, "databases", return_value=databases),
-            patch.object(
-                mock_multi_db_config,
-                "default_health_checks",
-                return_value=[mock_hc],
-            ),
-        ):
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
             pipe = mock_pipe()
             pipe.execute.return_value = ["OK", "value"]
             mock_db.client.pipeline.return_value = pipe
@@ -237,6 +223,7 @@ class TestPipeline:
 
                     # Run 1: All databases healthy - should use mock_db1 (highest weight 0.7)
                     assert pipe.execute() == ["OK1", "value"]
+                    first_call_done.set()
 
                     # Wait for mock_db1 to become unhealthy
                     assert db1_became_unhealthy.wait(timeout=1.0), (
@@ -310,12 +297,7 @@ class TestPipeline:
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
 
-        with (
-            patch.object(mock_multi_db_config, "databases", return_value=databases),
-            patch.object(
-                mock_multi_db_config, "default_health_checks", return_value=[mock_hc]
-            ),
-        ):
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
             pipe = mock_pipe()
             pipe.execute.return_value = [[]]
             mock_db1.client.pipeline.return_value = pipe
@@ -357,12 +339,7 @@ class TestTransaction:
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
 
-        with (
-            patch.object(mock_multi_db_config, "databases", return_value=databases),
-            patch.object(
-                mock_multi_db_config, "default_health_checks", return_value=[mock_hc]
-            ),
-        ):
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.transaction.return_value = ["OK1", "value1"]
 
             mock_hc.check_health.return_value = True
@@ -400,12 +377,7 @@ class TestTransaction:
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
 
-        with (
-            patch.object(mock_multi_db_config, "databases", return_value=databases),
-            patch.object(
-                mock_multi_db_config, "default_health_checks", return_value=[mock_hc]
-            ),
-        ):
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.transaction.return_value = ["OK1", "value1"]
 
             mock_hc.check_health.return_value = True
@@ -451,12 +423,7 @@ class TestTransaction:
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
 
-        with (
-            patch.object(mock_multi_db_config, "databases", return_value=databases),
-            patch.object(
-                mock_multi_db_config, "default_health_checks", return_value=[mock_hc]
-            ),
-        ):
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.transaction.return_value = ["OK1", "value1"]
 
             async def mock_check_health(database, connection=None):
@@ -525,11 +492,14 @@ class TestTransaction:
         db2_became_unhealthy = threading.Event()
         db_became_unhealthy = threading.Event()
         counter_lock = threading.Lock()
+        # Keep every database in round 0 until the first call has run, so a
+        # slow runner can't start round 1 (mock_db1 unhealthy) before it.
+        first_call_done = threading.Event()
 
         async def mock_check_health(database, connection=None):
             with counter_lock:
                 db_probes_in_round[id(database)] += 1
-                if db_probes_in_round[id(database)] > 3:
+                if db_probes_in_round[id(database)] > 3 and first_call_done.is_set():
                     db_rounds[id(database)] += 1
                     db_probes_in_round[id(database)] = 1
                 current_round = db_rounds[id(database)]
@@ -570,14 +540,7 @@ class TestTransaction:
 
         mock_hc.check_health.side_effect = mock_check_health
 
-        with (
-            patch.object(mock_multi_db_config, "databases", return_value=databases),
-            patch.object(
-                mock_multi_db_config,
-                "default_health_checks",
-                return_value=[mock_hc],
-            ),
-        ):
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db.client.transaction.return_value = ["OK", "value"]
             mock_db1.client.transaction.return_value = ["OK1", "value"]
             mock_db2.client.transaction.return_value = ["OK2", "value"]
@@ -594,6 +557,7 @@ class TestTransaction:
 
                 # Run 1: All databases healthy - should use mock_db1 (highest weight 0.7)
                 assert client.transaction(callback) == ["OK1", "value"]
+                first_call_done.set()
 
                 # Wait for mock_db1 to become unhealthy
                 assert db1_became_unhealthy.wait(timeout=1.0), (

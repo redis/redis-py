@@ -379,46 +379,37 @@ class TestTokenManager:
     @pytest.mark.asyncio
     async def test_async_success_token_renewal(self, exp_refresh_ratio):
         tokens = []
+        errors = []
+
+        # Use a function to generate fresh tokens at request time
+        # to avoid timing issues on slow CI runners
+        def generate_token():
+            now = datetime.now(timezone.utc).timestamp() * 1000
+            return SimpleToken("value", now + 10000, now, {"oid": "test"})
+
         mock_provider = Mock(spec=IdentityProviderInterface)
-        mock_provider.request_token.side_effect = [
-            SimpleToken(
-                "value",
-                (datetime.now(timezone.utc).timestamp() * 1000) + 100,
-                (datetime.now(timezone.utc).timestamp() * 1000),
-                {"oid": "test"},
-            ),
-            SimpleToken(
-                "value",
-                (datetime.now(timezone.utc).timestamp() * 1000) + 130,
-                (datetime.now(timezone.utc).timestamp() * 1000) + 30,
-                {"oid": "test"},
-            ),
-            SimpleToken(
-                "value",
-                (datetime.now(timezone.utc).timestamp() * 1000) + 160,
-                (datetime.now(timezone.utc).timestamp() * 1000) + 60,
-                {"oid": "test"},
-            ),
-            SimpleToken(
-                "value",
-                (datetime.now(timezone.utc).timestamp() * 1000) + 190,
-                (datetime.now(timezone.utc).timestamp() * 1000) + 90,
-                {"oid": "test"},
-            ),
-        ]
+        mock_provider.request_token.side_effect = (
+            lambda *args, **kwargs: generate_token()
+        )
 
         async def on_next(token):
             nonlocal tokens
             tokens.append(token)
 
+        async def on_error(err):
+            nonlocal errors
+            errors.append(err)
+
         mock_listener = Mock(spec=CredentialsListener)
         mock_listener.on_next = on_next
+        mock_listener.on_error = on_error
 
         retry_policy = RetryPolicy(1, 10)
         config = TokenManagerConfig(exp_refresh_ratio, 0, 1000, retry_policy)
         mgr = TokenManager(mock_provider, config)
         await mgr.start_async(mock_listener, block_for_initial=True)
 
+        assert len(errors) == 0, f"Unexpected errors: {errors}"
         assert len(tokens) > 0
 
     @pytest.mark.parametrize(
@@ -979,3 +970,191 @@ class TestTokenManager:
 
         assert timers == [None]
         assert mgr._next_timer is not None
+
+    def test_acquire_token_resets_retry_budget_after_failure(self):
+        now = datetime.now(timezone.utc).timestamp() * 1000
+        token = SimpleToken("value", now + 60000, now, {"oid": "test"})
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = [
+            RequestTokenErr("fail 1"),
+            RequestTokenErr("fail 2"),
+            RequestTokenErr("fail 3"),
+            RequestTokenErr("transient 1"),
+            RequestTokenErr("transient 2"),
+            token,
+        ]
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(2, 0))
+        mgr = TokenManager(mock_provider, config)
+
+        with pytest.raises(RequestTokenErr, match="fail 3"):
+            mgr.acquire_token()
+        assert mock_provider.request_token.call_count == 3
+
+        res = mgr.acquire_token(force_refresh=True)
+        assert res.get_token() is token
+        assert mock_provider.request_token.call_count == 6
+        assert mock_provider.request_token.call_args.args == (True,)
+
+    @pytest.mark.asyncio
+    async def test_async_acquire_token_resets_retry_budget_after_failure(self):
+        now = datetime.now(timezone.utc).timestamp() * 1000
+        token = SimpleToken("value", now + 60000, now, {"oid": "test"})
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = [
+            RequestTokenErr("fail 1"),
+            RequestTokenErr("fail 2"),
+            RequestTokenErr("fail 3"),
+            RequestTokenErr("transient 1"),
+            RequestTokenErr("transient 2"),
+            token,
+        ]
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(2, 0))
+        mgr = TokenManager(mock_provider, config)
+
+        with pytest.raises(RequestTokenErr, match="fail 3"):
+            await mgr.acquire_token_async()
+        assert mock_provider.request_token.call_count == 3
+
+        res = await mgr.acquire_token_async(force_refresh=True)
+        assert res.get_token() is token
+        assert mock_provider.request_token.call_count == 6
+        assert mock_provider.request_token.call_args.args == (True,)
+
+    def test_acquire_token_non_retryable_error_does_not_leak_retry_count(self):
+        now = datetime.now(timezone.utc).timestamp() * 1000
+        token = SimpleToken("value", now + 60000, now, {"oid": "test"})
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = [
+            RequestTokenErr("transient"),
+            RuntimeError("unexpected"),
+            RequestTokenErr("retry 1"),
+            RequestTokenErr("retry 2"),
+            token,
+        ]
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(2, 0))
+        mgr = TokenManager(mock_provider, config)
+
+        with pytest.raises(RuntimeError, match="unexpected"):
+            mgr.acquire_token()
+        assert mock_provider.request_token.call_count == 2
+
+        res = mgr.acquire_token()
+        assert res.get_token() is token
+        assert mock_provider.request_token.call_count == 5
+
+    @pytest.mark.asyncio
+    async def test_async_acquire_token_cancellation_does_not_leak_retry_count(
+        self, monkeypatch
+    ):
+        now = datetime.now(timezone.utc).timestamp() * 1000
+        token = SimpleToken("value", now + 60000, now, {"oid": "test"})
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = [
+            RequestTokenErr("before cancel"),
+            RequestTokenErr("retry 1"),
+            RequestTokenErr("retry 2"),
+            token,
+        ]
+        real_sleep = asyncio.sleep
+        sleep_calls = 0
+
+        async def cancel_first_sleep(delay):
+            nonlocal sleep_calls
+            sleep_calls += 1
+            if sleep_calls == 1:
+                raise asyncio.CancelledError()
+            await real_sleep(0)
+
+        monkeypatch.setattr(
+            "redis.auth.token_manager.asyncio.sleep", cancel_first_sleep
+        )
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(2, 0))
+        mgr = TokenManager(mock_provider, config)
+
+        with pytest.raises(asyncio.CancelledError):
+            await mgr.acquire_token_async()
+        assert mock_provider.request_token.call_count == 1
+
+        res = await mgr.acquire_token_async()
+        assert res.get_token() is token
+        assert mock_provider.request_token.call_count == 4
+
+    @pytest.mark.asyncio
+    async def test_async_concurrent_acquire_token_uses_independent_retry_budgets(self):
+        now = datetime.now(timezone.utc).timestamp() * 1000
+        token = SimpleToken("value", now + 60000, now, {"oid": "test"})
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = [
+            RequestTokenErr("t1 attempt 1"),
+            RequestTokenErr("t2 attempt 1"),
+            RequestTokenErr("t1 attempt 2"),
+            RequestTokenErr("t2 attempt 2"),
+            token,
+            token,
+        ]
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(2, 0))
+        mgr = TokenManager(mock_provider, config)
+
+        res1, res2 = await asyncio.gather(
+            mgr.acquire_token_async(),
+            mgr.acquire_token_async(),
+        )
+        assert res1.get_token() is token
+        assert res2.get_token() is token
+        assert mock_provider.request_token.call_count == 6
+
+    @pytest.mark.timeout(5)
+    def test_sync_concurrent_acquire_token_uses_independent_retry_budgets(
+        self, monkeypatch
+    ):
+        now = datetime.now(timezone.utc).timestamp() * 1000
+        token = SimpleToken("value", now + 60000, now, {"oid": "test"})
+        lock = threading.Lock()
+        attempts_by_thread: dict[int, int] = {}
+
+        def request_token(_force_refresh=False):
+            tid = threading.get_ident()
+            with lock:
+                attempts_by_thread[tid] = attempts_by_thread.get(tid, 0) + 1
+                attempt = attempts_by_thread[tid]
+            if attempt <= 2:
+                raise RequestTokenErr(f"thread {tid} attempt {attempt}")
+            return token
+
+        first_round_barrier = threading.Barrier(2, timeout=5)
+        sleep_calls = 0
+
+        def barrier_first_sleep(_delay):
+            nonlocal sleep_calls
+            with lock:
+                sleep_calls += 1
+                sync_now = sleep_calls <= 2
+            if sync_now:
+                first_round_barrier.wait()
+
+        monkeypatch.setattr("redis.auth.token_manager.sleep", barrier_first_sleep)
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = request_token
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(2, 0))
+        mgr = TokenManager(mock_provider, config)
+
+        results = []
+        errors = []
+
+        def worker():
+            try:
+                results.append(mgr.acquire_token())
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+
+        assert not errors
+        assert len(results) == 2
+        assert all(res.get_token() is token for res in results)
+        assert mock_provider.request_token.call_count == 6

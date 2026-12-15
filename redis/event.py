@@ -1,11 +1,15 @@
 import asyncio
+import logging
 import threading
+import time
+import weakref
 from abc import ABC, abstractmethod
 from enum import Enum
 from typing import TYPE_CHECKING, Dict, List, Optional, Type, Union
 
 from redis.auth.token import TokenInterface
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
+from redis.exceptions import _AUTH_ERRORS
 from redis.observability.recorder import (
     init_connection_count,
     register_pools_connection_count,
@@ -13,11 +17,44 @@ from redis.observability.recorder import (
 from redis.utils import check_protocol_version, deprecated_function
 
 if TYPE_CHECKING:
+    from redis.asyncio.client import PubSub as AsyncPubSub
+    from redis.client import PubSub
     from redis.maint_notifications import (
         MaintenanceNotification,
         MaintenanceState,
         MaintNotificationsConfig,
     )
+
+logger = logging.getLogger(__name__)
+
+# A failed deferred AUTH is logged by every connection, on every release that
+# retries it, so it is a warning at most once per interval and debug otherwise
+_RE_AUTH_FAILURE_WARNING_INTERVAL = 60.0
+_last_re_auth_failure_warning = float("-inf")
+_suppressed_re_auth_failures = 0
+
+
+def _log_re_auth_failure(connection: object, error: Exception) -> None:
+    """Log a failed deferred AUTH without flooding the log."""
+    global _last_re_auth_failure_warning, _suppressed_re_auth_failures
+    now = time.monotonic()
+    if now - _last_re_auth_failure_warning >= _RE_AUTH_FAILURE_WARNING_INTERVAL:
+        suppressed = _suppressed_re_auth_failures
+        _last_re_auth_failure_warning = now
+        _suppressed_re_auth_failures = 0
+        logger.warning(
+            "Deferred re-authentication of %s failed: %r (%d failures since "
+            "the last warning were logged at debug level)",
+            connection,
+            error,
+            suppressed,
+        )
+    else:
+        _suppressed_re_auth_failures += 1
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Deferred re-authentication of %s failed: %r", connection, error
+            )
 
 
 class EventListenerInterface(ABC):
@@ -375,12 +412,17 @@ class AfterPubSubConnectionInstantiationEvent:
         pubsub_connection,
         connection_pool,
         client_type: ClientType,
-        connection_lock: Union[threading.RLock, asyncio.Lock],
+        connection_lock: "threading.RLock | asyncio.Lock",
+        pubsub: "PubSub | AsyncPubSub | None" = None,
     ):
         self._pubsub_connection = pubsub_connection
         self._connection_pool = connection_pool
         self._client_type = client_type
         self._connection_lock = connection_lock
+        # Held weakly, so a listener that keeps the event does not keep a
+        # dropped PubSub from being garbage collected and releasing its
+        # connection
+        self._pubsub_ref = weakref.ref(pubsub) if pubsub is not None else None
 
     @property
     def pubsub_connection(self):
@@ -397,6 +439,11 @@ class AfterPubSubConnectionInstantiationEvent:
     @property
     def connection_lock(self) -> Union[threading.RLock, asyncio.Lock]:
         return self._connection_lock
+
+    @property
+    def pubsub(self) -> "PubSub | AsyncPubSub | None":
+        """The PubSub that created the connection, if it is still alive."""
+        return self._pubsub_ref() if self._pubsub_ref is not None else None
 
 
 class AfterAsyncClusterInstantiationEvent:
@@ -456,7 +503,13 @@ class ReAuthConnectionListener(EventListenerInterface):
     """
 
     def listen(self, event: AfterConnectionReleasedEvent):
-        event.connection.re_auth()
+        # It runs between commands, where an error would fail a command that
+        # did not cause it, so a failure is logged instead. The token stays
+        # pending on the connection.
+        try:
+            event.connection.re_auth()
+        except Exception as e:
+            _log_re_auth_failure(event.connection, e)
 
 
 class AsyncReAuthConnectionListener(AsyncEventListenerInterface):
@@ -465,7 +518,13 @@ class AsyncReAuthConnectionListener(AsyncEventListenerInterface):
     """
 
     async def listen(self, event: AsyncAfterConnectionReleasedEvent):
-        await event.connection.re_auth()
+        # It runs between commands, where an error would fail a command that
+        # did not cause it, so a failure is logged instead. The token stays
+        # pending on the connection.
+        try:
+            await event.connection.re_auth()
+        except Exception as e:
+            _log_re_auth_failure(event.connection, e)
 
 
 class RegisterReAuthForPooledConnections(EventListenerInterface):
@@ -600,6 +659,7 @@ class RegisterReAuthForPubSub(EventListenerInterface):
         self._connection_pool = None
         self._client_type = None
         self._connection_lock = None
+        self._pubsub = None
         self._event = None
 
     def listen(self, event: AfterPubSubConnectionInstantiationEvent):
@@ -611,6 +671,11 @@ class RegisterReAuthForPubSub(EventListenerInterface):
             self._connection_pool = event.connection_pool
             self._client_type = event.client_type
             self._connection_lock = event.connection_lock
+            # Weak, like the event's own reference: a dropped PubSub must
+            # still be collected and release its connection
+            self._pubsub = (
+                weakref.ref(event.pubsub) if event.pubsub is not None else None
+            )
 
             if self._client_type == ClientType.SYNC:
                 self._connection.credential_provider.on_next(self._re_auth)
@@ -621,21 +686,72 @@ class RegisterReAuthForPubSub(EventListenerInterface):
                     self._raise_on_error_async
                 )
 
+    def _owns_connection(self, pubsub) -> bool:
+        """
+        Whether the PubSub still holds the connection it was registered with.
+
+        Once the PubSub is closed, its connection is back in the pool and may be
+        in use by another caller, so AUTH must not be sent on it here: the pool's
+        re_auth_callback re-authenticates it instead.
+
+        Args:
+            pubsub: The dereferenced PubSub, or None once it has been collected.
+                The caller must keep this reference alive while it sends AUTH.
+        """
+        if self._pubsub is None:
+            return True
+        return pubsub is not None and pubsub.connection is self._connection
+
     def _re_auth(self, token: TokenInterface):
+        # The strong reference has to outlive the AUTH, not just the check:
+        # dropping the last one inside the lock runs PubSub.__del__ on this
+        # thread, and reset() re-enters the RLock and releases the connection
+        # before AUTH goes out.
+        pubsub = self._pubsub() if self._pubsub is not None else None
         with self._connection_lock:
-            self._connection.send_command(
-                "AUTH", token.try_get("oid"), token.get_value()
-            )
-            self._connection.read_response()
+            if self._owns_connection(pubsub):
+                try:
+                    # The send can raise an auth error too: an overdue health
+                    # check sends a PING first
+                    self._connection.send_command(
+                        "AUTH", token.try_get("oid"), token.get_value()
+                    )
+                    self._connection.read_response()
+                except _AUTH_ERRORS:
+                    # Closed, not kept as other connections are after an auth
+                    # error: running the handshake again on this subscribed
+                    # socket would swallow pubsub messages and subscribe the
+                    # channels a second time. The pubsub reconnects on its next
+                    # read and subscribes again with current credentials.
+                    self._connection.disconnect()
+                    raise
+        del pubsub
 
         self._connection_pool.re_auth_callback(token)
 
     async def _re_auth_async(self, token: TokenInterface):
+        # Held for the whole locked block, as in the sync path: dropping the
+        # last reference inside it runs PubSub.__del__ on this task, and the
+        # connection would be released before AUTH goes out.
+        pubsub = self._pubsub() if self._pubsub is not None else None
         async with self._connection_lock:
-            await self._connection.send_command(
-                "AUTH", token.try_get("oid"), token.get_value()
-            )
-            await self._connection.read_response()
+            if self._owns_connection(pubsub):
+                try:
+                    # The send can raise an auth error too: an overdue health
+                    # check sends a PING first
+                    await self._connection.send_command(
+                        "AUTH", token.try_get("oid"), token.get_value()
+                    )
+                    await self._connection.read_response()
+                except _AUTH_ERRORS:
+                    # Closed, not kept as other connections are after an auth
+                    # error: running the handshake again on this subscribed
+                    # socket would swallow pubsub messages and subscribe the
+                    # channels a second time. The pubsub reconnects on its next
+                    # read and subscribes again with current credentials.
+                    await self._connection.disconnect()
+                    raise
+        del pubsub
 
         await self._connection_pool.re_auth_callback(token)
 

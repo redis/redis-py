@@ -1,4 +1,5 @@
 import logging
+import re
 from abc import ABC, abstractmethod
 from asyncio import IncompleteReadError, StreamReader
 from typing import Awaitable, Callable, List, Optional, Protocol, Union
@@ -100,6 +101,7 @@ NO_AUTH_SET_ERROR = {
 
 EXTERNAL_AUTH_PROVIDER_ERROR = {
     "problem with LDAP service": ExternalAuthProviderError,
+    "problem with ENTRAID service": ExternalAuthProviderError,
 }
 
 # HIMPORT SET referencing a fieldset the connection has not prepared. The server
@@ -108,6 +110,20 @@ EXTERNAL_AUTH_PROVIDER_ERROR = {
 NO_SUCH_FIELDSET_ERROR = {
     "no such fieldset": NoSuchFieldsetError,
 }
+
+# What a node answers every client blocked on a blocking command (BLPOP, XREAD
+# BLOCK, WAIT...) when it is made a replica of another node; it closes the
+# connection after the reply. The prefix of the whole reply, code included: the
+# server ends it with "(master -> replica?)".
+DEMOTED_MASTER_UNBLOCKED_ERROR = (
+    "UNBLOCKED force unblock from blocking operation, instance state changed"
+)
+
+# The code a Redis error reply starts with (ERR, WRONGTYPE, NOGROUP, and module
+# codes such as SEARCH_SYNTAX). An unmapped error keeps its first word as the
+# status code only in this shape, so free-form messages such as "Syntax error at
+# offset 3" don't become one.
+_ERROR_CODE_PATTERN = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 
 logger = logging.getLogger(__name__)
 
@@ -159,7 +175,8 @@ class BaseParser(ABC):
             if isinstance(exception_class, dict):
                 exception_class = exception_class.get(response, ResponseError)
             return exception_class(response, status_code=error_code)
-        return ResponseError(response)
+        status_code = error_code if _ERROR_CODE_PATTERN.fullmatch(error_code) else None
+        return ResponseError(response, status_code=status_code)
 
     @abstractmethod
     def on_disconnect(self):
@@ -178,6 +195,13 @@ class _RESPBase(BaseParser):
         self.encoder = None
         self._sock = None
         self._buffer = None
+        # The auth error that stopped the reply being read. An auth error
+        # keeps the socket, so read_response reads the rest of that reply
+        # before it raises the error.
+        self._auth_error = None
+        # True while read_response reads the rest of such a reply. Auth errors
+        # are then returned as values, and push frames are skipped.
+        self._reading_past_auth_error = False
 
     def __del__(self):
         try:
@@ -187,6 +211,12 @@ class _RESPBase(BaseParser):
 
     def on_connect(self, connection):
         "Called when the socket connects"
+        if self._buffer is not None and self._sock is connection._sock:
+            # The handshake runs again on the same socket after an auth
+            # error. Keep the buffer: it may hold data already read, such as
+            # push notifications.
+            self.encoder = connection.encoder
+            return
         self._sock = connection._sock
         self._buffer = SocketBuffer(
             self._sock, self.socket_read_size, connection.socket_timeout
@@ -200,6 +230,8 @@ class _RESPBase(BaseParser):
             self._buffer.close()
             self._buffer = None
         self.encoder = None
+        self._auth_error = None
+        self._reading_past_auth_error = False
 
     def can_read(self, timeout: float = 0) -> bool:
         # TODO: Rename this API; it detects pending data or dirty/closed
@@ -207,6 +239,44 @@ class _RESPBase(BaseParser):
         if self._buffer is None:
             return False
         return self._buffer.can_read(timeout)
+
+    def _raise_auth_error_after_its_reply(self, pos, **read_kwargs):
+        """
+        Read the rest of the reply that an auth error stopped, then raise it.
+
+        An auth error keeps the socket, so the buffer must move past the whole
+        reply. The reply may be an aggregate, such as an EXEC reply that holds
+        the error of a queued AUTH.
+
+        The reply is read again from its start, at ``pos``:
+
+        - Auth errors in it are returned as values.
+        - Push frames are skipped: the first read handled them.
+
+        Only this error path pays for the second read. A reply without an auth
+        error is read once, with no extra check. On RESP3, each push frame pays
+        one flag check.
+        """
+        error = self._auth_error
+        self._auth_error = None
+        try:
+            # A disconnect from another thread leaves nothing to read
+            if self._buffer is not None:
+                self._reading_past_auth_error = True
+                try:
+                    self._read_response(**read_kwargs)
+                except BaseException:
+                    # Interrupted again: the next read starts the reply over
+                    if self._buffer is not None:
+                        self._buffer.rewind(pos)
+                    raise
+                finally:
+                    self._reading_past_auth_error = False
+                if self._buffer is not None:
+                    self._buffer.purge()
+            raise error
+        finally:
+            error = None  # avoid creating ref cycles
 
 
 class AsyncBaseParser(BaseParser):
@@ -516,16 +586,20 @@ class AsyncPushNotificationsParser(Protocol):
 
                 if notification is not None:
                     return await self.maintenance_push_handler_func(notification)
-            if (
-                msg_type == _SMIGRATED_MESSAGE
-                and self.oss_cluster_maint_push_handler_func
+            if msg_type == _SMIGRATED_MESSAGE and (
+                self.oss_cluster_maint_push_handler_func
+                or self.maintenance_push_handler_func
             ):
                 parser_function = MSG_TYPE_TO_MAINT_NOTIFICATION_PARSER_MAPPING[
                     msg_type
                 ][1]
                 notification = parser_function(response)
+
                 if notification is not None:
-                    return await self.oss_cluster_maint_push_handler_func(notification)
+                    if self.maintenance_push_handler_func:
+                        await self.maintenance_push_handler_func(notification)
+                    if self.oss_cluster_maint_push_handler_func:
+                        await self.oss_cluster_maint_push_handler_func(notification)
         except Exception as e:
             logger.error(
                 "Error handling {} message ({}): {}".format(msg_type, response, e)
@@ -554,7 +628,14 @@ class AsyncPushNotificationsParser(Protocol):
 class _AsyncRESPBase(AsyncBaseParser):
     """Base class for async resp parsing"""
 
-    __slots__ = AsyncBaseParser.__slots__ + ("encoder", "_buffer", "_pos", "_chunks")
+    __slots__ = AsyncBaseParser.__slots__ + (
+        "encoder",
+        "_buffer",
+        "_pos",
+        "_chunks",
+        "_auth_error",
+        "_reading_past_auth_error",
+    )
 
     def __init__(self, socket_read_size: int):
         super().__init__(socket_read_size)
@@ -562,6 +643,13 @@ class _AsyncRESPBase(AsyncBaseParser):
         self._buffer = b""
         self._chunks = []
         self._pos = 0
+        # The auth error that stopped the reply being read. An auth error
+        # keeps the socket, so read_response reads the rest of that reply
+        # before it raises the error.
+        self._auth_error = None
+        # True while read_response reads the rest of such a reply. Auth errors
+        # are then returned as values, and push frames are skipped.
+        self._reading_past_auth_error = False
 
     def _clear(self):
         self._buffer = b""
@@ -569,6 +657,12 @@ class _AsyncRESPBase(AsyncBaseParser):
 
     def on_connect(self, connection):
         """Called when the stream connects"""
+        if self._connected and self._stream is connection._reader:
+            # The handshake runs again on the same stream after an auth
+            # error. Keep the parsing buffer: it may hold data already read,
+            # such as push notifications.
+            self.encoder = connection.encoder
+            return
         self._stream = connection._reader
         if self._stream is None:
             raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
@@ -579,6 +673,47 @@ class _AsyncRESPBase(AsyncBaseParser):
     def on_disconnect(self):
         """Called when the stream disconnects"""
         self._connected = False
+        self._auth_error = None
+        self._reading_past_auth_error = False
+
+    async def _raise_auth_error_after_its_reply(self, **read_kwargs):
+        """
+        Read the rest of the reply that an auth error stopped, then raise it.
+
+        An auth error keeps the socket, so the stream must move past the whole
+        reply. The reply may be an aggregate, such as an EXEC reply that holds
+        the error of a queued AUTH.
+
+        The reply is read again from its start, from the parsing buffer:
+
+        - Auth errors in it are returned as values.
+        - Push frames are skipped: the first read handled them.
+
+        Only this error path pays for the second read. A reply without an auth
+        error is read once, with no extra check. On RESP3, each push frame pays
+        one flag check. If the second read is interrupted, the data read so far
+        stays in the parsing buffer, as after any interrupted read, and the
+        next read starts the reply over.
+        """
+        error = self._auth_error
+        self._auth_error = None
+        try:
+            # A disconnect leaves nothing to read
+            if self._connected:
+                if self._chunks:
+                    self._buffer += b"".join(self._chunks)
+                    self._chunks.clear()
+                self._pos = 0
+                self._reading_past_auth_error = True
+                try:
+                    await self._read_response(**read_kwargs)
+                finally:
+                    self._reading_past_auth_error = False
+                # The whole reply is read: drop it from the parsing buffer
+                self._clear()
+            raise error
+        finally:
+            error = None  # avoid creating ref cycles
 
     @deprecated_function(
         version="8.0.0",

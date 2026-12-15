@@ -1,3 +1,4 @@
+import os
 import sys
 import threading
 import time
@@ -8,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import redis
 
+from redis.backoff import NoBackoff
 from redis.cache import (
     CacheConfig,
     CacheConfigurationInterface,
@@ -32,12 +34,20 @@ from redis.connection import CacheProxyConnection
 from redis.event import (
     EventDispatcher,
 )
-from redis.exceptions import AskError, MovedError, RedisError, ResponseError
+from redis.exceptions import (
+    AskError,
+    ConnectionError,
+    MovedError,
+    RedisError,
+    ResponseError,
+)
 from redis.observability.attributes import CSCReason
+from redis.retry import Retry
 from redis.utils import str_if_bytes
 from tests.conftest import (
     _get_client,
     assert_resp_response,
+    skip_if_redis_enterprise,
     skip_if_resp_version,
     skip_if_server_version_lt,
 )
@@ -133,6 +143,16 @@ def tracked_key_count(client) -> int:
     return int(client.info("stats")["tracking_total_keys"])
 
 
+def cmdstat_get_calls(client) -> int:
+    """
+    Reads how many GET commands the server has run, across all clients.
+
+    Server-wide like ``tracked_key_count``, so callers compare a before/after delta around a
+    read to tell whether it reached the server.
+    """
+    return client.info("commandstats").get("cmdstat_get", {}).get("calls", 0)
+
+
 @pytest.fixture()
 def r(request):
     cache = request.param.get("cache")
@@ -209,6 +229,112 @@ class TestCache:
             b"barbar",
             "barbar",
         ]
+
+    @pytest.mark.parametrize(
+        "r",
+        [
+            {
+                "cache": DefaultCache(CacheConfig(max_size=5)),
+                "single_connection_client": True,
+            },
+            {
+                "cache": DefaultCache(CacheConfig(max_size=5)),
+                "single_connection_client": False,
+            },
+            {
+                "cache": DefaultCache(CacheConfig(max_size=5)),
+                "single_connection_client": False,
+                "decode_responses": True,
+            },
+        ],
+        ids=["single", "pool", "decoded"],
+        indirect=True,
+    )
+    @pytest.mark.onlynoncluster
+    def test_numeric_key_is_invalidated(self, r, r2):
+        # The invalidation for a key passed as an int or float names it by its
+        # encoded bytes, and must still evict the entry cached for it.
+        cache = r.get_cache()
+        for key in (1234, 12.5):
+            r.set(key, "bar")
+            size = cache.size
+            assert r.get(key) in [b"bar", "bar"]
+            assert cache.size == size + 1
+            # change key in redis (cause invalidation)
+            r2.set(key, "barbar")
+            assert wait_for_invalidated_value(r, key, [b"barbar", "barbar"]) in [
+                b"barbar",
+                "barbar",
+            ]
+
+    @pytest.mark.parametrize(
+        "r",
+        [
+            {
+                "cache": DefaultCache(CacheConfig(max_size=5)),
+                "single_connection_client": True,
+            },
+            {
+                "cache": DefaultCache(CacheConfig(max_size=5)),
+                "single_connection_client": False,
+            },
+            {
+                "cache": DefaultCache(CacheConfig(max_size=5)),
+                "single_connection_client": False,
+                "decode_responses": True,
+            },
+        ],
+        ids=["single", "pool", "decoded"],
+        indirect=True,
+    )
+    @pytest.mark.onlynoncluster
+    def test_equal_int_and_float_keys_do_not_share_an_entry(self, r):
+        # 42 == 42.0, but they are sent as the different Redis keys "42" and
+        # "42.0", so a read of one must not be served the entry of the other.
+        cache = r.get_cache()
+        r.set(42, "int")
+        r.set(42.0, "float")
+        size = cache.size
+        assert r.get(42) in [b"int", "int"]
+        assert r.get(42.0) in [b"float", "float"]
+        assert cache.size == size + 2
+
+    @pytest.mark.parametrize(
+        "r",
+        [
+            {
+                "cache": DefaultCache(CacheConfig(max_size=5)),
+                "single_connection_client": True,
+            },
+            {
+                "cache": DefaultCache(CacheConfig(max_size=5)),
+                "single_connection_client": False,
+            },
+            {
+                "cache": DefaultCache(CacheConfig(max_size=5)),
+                "single_connection_client": False,
+                "decode_responses": True,
+            },
+        ],
+        ids=["single", "pool", "decoded"],
+        indirect=True,
+    )
+    @pytest.mark.onlynoncluster
+    def test_equal_int_and_float_args_do_not_share_an_entry(self, r):
+        # 1 == 1.0 and 0.0 == -0.0, but they are sent as the different fields
+        # "1", "1.0", "0.0" and "-0.0", so a read of one must not be served the
+        # entry of the other.
+        cache = r.get_cache()
+        r.hset("h", 1, "int")
+        r.hset("h", 1.0, "float")
+        r.hset("h", 0.0, "zero")
+        r.hset("h", -0.0, "negzero")
+        size = cache.size
+        assert r.hget("h", 1) in [b"int", "int"]
+        assert r.hget("h", 1.0) in [b"float", "float"]
+        assert r.hget("h", 0.0) in [b"zero", "zero"]
+        assert r.hget("h", -0.0) in [b"negzero", "negzero"]
+        assert cache.size == size + 4
 
     @pytest.mark.parametrize(
         "r",
@@ -1065,6 +1191,7 @@ class TestCache:
         assert wait_for_invalidated_value(r, "foo", [b"baz"]) == b"baz"
 
     @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
     def test_client_tracking_and_reset_without_a_cache_are_not_refused(self, request):
         # The guard lives on the cache's connections only. A dedicated client, because
         # RESET also drops the connection back to RESP2.
@@ -1196,6 +1323,7 @@ class TestCache:
         indirect=["r"],
     )
     @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
     def test_only_a_stored_read_enters_the_invalidation_table(
         self, r, r2, read_prefix, expected_tracked
     ):
@@ -1344,6 +1472,57 @@ class TestCache:
         r2.set("user:42", "bob")
         assert wait_for_invalidated_value(r, "user:42", [b"bob"]) == b"bob"
 
+    @pytest.mark.parametrize(
+        "r",
+        [
+            {
+                "cache": DefaultCache(CacheConfig(max_size=5000)),
+                "single_connection_client": True,
+            },
+        ],
+        ids=["single"],
+        indirect=True,
+    )
+    @pytest.mark.onlynoncluster
+    # Warms the cache with 2000 sequential reads, so it needs the short round trip
+    # of a co-located server; against a remote endpoint it outlasts the timeout.
+    @skip_if_redis_enterprise()
+    def test_invalidation_burst_during_a_blocking_command(self, r, r2):
+        """
+        The server pushes one invalidation per key, so writes from another client
+        to keys this client has cached queue up ahead of the reply of a command it
+        is blocked on. The parser has to read past every one of them to reach the
+        reply.
+        """
+        keys = [f"burst:{i}" for i in range(2000)]
+        r2.mset(dict.fromkeys(keys, "v"))
+        for key in keys:
+            r.get(key)
+        assert r.get_cache().size == len(keys)
+
+        def write_once_blocked():
+            deadline = time.monotonic() + 5
+            while r2.info("clients")["blocked_clients"] < 1:
+                if time.monotonic() > deadline:
+                    return
+                time.sleep(0.01)
+            pipe = r2.pipeline(transaction=False)
+            for key in keys:
+                pipe.set(key, "w")
+            pipe.lpush("burst:queue", "job")
+            pipe.execute()
+
+        writer = threading.Thread(target=write_once_blocked)
+        writer.start()
+        try:
+            reply = r.blpop("burst:queue", timeout=5)
+        finally:
+            writer.join()
+
+        assert reply is not None
+        assert reply[1] == b"job"
+        assert r.get_cache().size == 0
+
 
 @pytest.mark.onlycluster
 @skip_if_resp_version(2)
@@ -1391,6 +1570,77 @@ class TestClusterCache:
         assert (
             cache == r.nodes_manager.get_node_from_slot(1).redis_connection.get_cache()
         )
+
+    @pytest.mark.parametrize(
+        "r",
+        [{"cache": DefaultCache(CacheConfig(max_size=128))}],
+        indirect=True,
+    )
+    @pytest.mark.onlycluster
+    def test_a_split_command_caches_each_slot_s_reply(self, r):
+        """
+        A pipeline never reads the cache, so with a cache the slots of a split MULTI_SHARD
+        command are sent on their own, each cached under its own keys.
+        """
+        cache = r.nodes_manager.get_node_from_slot(12000).redis_connection.get_cache()
+        # A connection's first reconnect empties the cache - see
+        # ``test_topology_refresh_keeps_cached_entries`` - so use every node once first.
+        r.ping(target_nodes=r.ALL_NODES)
+        keys = ["{a}foo", "{b}foo"]
+        assert r.keyslot(keys[0]) != r.keyslot(keys[1])
+        r.set(keys[0], 1)
+
+        assert r.execute_command("EXISTS", *keys, keys=keys) == 1
+
+        for key in keys:
+            assert (
+                cache.get(
+                    CacheKey(
+                        command="EXISTS", redis_keys=(key,), redis_args=("EXISTS", key)
+                    )
+                )
+                is not None
+            )
+        with patch.object(redis.cluster.NodeCommands, "write") as write:
+            assert r.execute_command("EXISTS", *keys, keys=keys) == 1
+        write.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "r",
+        [{"cache": DefaultCache(CacheConfig(max_size=128))}],
+        indirect=True,
+    )
+    @pytest.mark.onlycluster
+    def test_a_retry_of_a_split_command_resends_only_the_slot_that_failed(
+        self, r, no_cluster_retry_delay
+    ):
+        """
+        With a cache the slots of a split MULTI_SHARD command are sent on their own, and
+        a slot that fails is retried by the client's retry loop. The reply of a slot that
+        already succeeded is kept across the attempts, so that slot is not sent again.
+        """
+        r.ping(target_nodes=r.ALL_NODES)
+        keys = ["{a}foo", "{b}foo"]
+        assert r.keyslot(keys[0]) != r.keyslot(keys[1])
+        r.set(keys[0], 1)
+        send = redis.cluster.RedisCluster._execute_command
+        sent = []
+
+        def fail_once(self, node, *args, **kwargs):
+            sent.append(args)
+            if args == ("EXISTS", keys[1]) and sent.count(args) == 1:
+                raise ConnectionError("lost")
+            return send(self, node, *args, **kwargs)
+
+        with patch.object(redis.cluster.RedisCluster, "_execute_command", fail_once):
+            assert r.execute_command("EXISTS", *keys, keys=keys) == 1
+
+        # The first slot was sent once, the failed slot once more on the retry
+        assert sent == [
+            ("EXISTS", keys[0]),
+            ("EXISTS", keys[1]),
+            ("EXISTS", keys[1]),
+        ]
 
     @pytest.mark.parametrize(
         "r",
@@ -1566,6 +1816,7 @@ class TestClusterCache:
         indirect=True,
     )
     @pytest.mark.onlycluster
+    @skip_if_redis_enterprise()
     def test_an_ask_redirected_read_is_not_paired(self, r):
         """
         The ASK suppression, through the real cluster retry loop.
@@ -2038,6 +2289,7 @@ class TestClusterCache:
 @pytest.mark.onlynoncluster
 @skip_if_resp_version(2)
 @skip_if_server_version_lt("7.4.0")
+@skip_if_redis_enterprise()
 class TestSentinelCache:
     @pytest.mark.parametrize(
         "sentinel_setup",
@@ -2180,6 +2432,7 @@ class TestSentinelCache:
         assert cache.size == 0
 
 
+@pytest.mark.ssl
 @pytest.mark.onlynoncluster
 @skip_if_resp_version(2)
 @skip_if_server_version_lt("7.4.0")
@@ -2350,6 +2603,67 @@ class TestSSLCache:
             ).cache_value
             == b"baz"
         )
+
+
+# The standalone test server also listens on this socket, see docker-compose.yml
+UNIX_SOCKET_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "..", "dockers", "standalone", "redis.sock")
+)
+
+
+@pytest.fixture()
+def unix_socket_path():
+    """
+    Returns ``UNIX_SOCKET_PATH``, skipping the test when no server answers on it.
+
+    The socket file alone proves nothing: Docker Desktop for macOS shows the container's
+    socket in ``dockers/standalone/`` but refuses connections to it from the host, and a
+    killed container leaves its socket file behind. Pings without retries, so the skip is
+    immediate.
+    """
+    try:
+        with redis.Redis(
+            unix_socket_path=UNIX_SOCKET_PATH, retry=Retry(NoBackoff(), 0)
+        ) as client:
+            client.ping()
+    except redis.ConnectionError:
+        pytest.skip(f"No Redis server on the Unix socket {UNIX_SOCKET_PATH}")
+
+    return UNIX_SOCKET_PATH
+
+
+@pytest.mark.fixed_client
+@pytest.mark.onlynoncluster
+@skip_if_server_version_lt("7.4.0")
+class TestUnixSocketCache:
+    def test_get_from_cache(self, unix_socket_path):
+        key = f"unix-socket-cache-{uuid.uuid4()}"
+        r = redis.Redis(
+            unix_socket_path=unix_socket_path, protocol=3, cache_config=CacheConfig()
+        )
+        r2 = redis.Redis(unix_socket_path=unix_socket_path)
+        try:
+            cache = r.get_cache()
+            r2.set(key, "bar")
+            # get key from redis and save in local cache
+            assert r.get(key) == b"bar"
+            assert (
+                cache.get(
+                    CacheKey(command="GET", redis_keys=(key,), redis_args=("GET", key))
+                ).cache_value
+                == b"bar"
+            )
+            # get key from local cache, without sending GET to the server
+            calls = cmdstat_get_calls(r2)
+            assert r.get(key) == b"bar"
+            assert cmdstat_get_calls(r2) == calls
+            # change key in redis (cause invalidation)
+            r2.set(key, "barbar")
+            assert wait_for_invalidated_value(r, key, [b"barbar"]) == b"barbar"
+        finally:
+            r2.delete(key)
+            r.close()
+            r2.close()
 
 
 @pytest.mark.fixed_client
@@ -3479,3 +3793,35 @@ class TestUnitCacheProxyConnectionInvalidations:
         proxy._process_pending_invalidations()
 
         assert cache.size == 1
+
+    def test_deferred_auth_holds_the_pool_lock(self):
+        """
+        A cache hit on another connection drains this one under the pool lock,
+        and the drain reads ordinary replies too, so it must not run while the
+        AUTH reply is in flight.
+        """
+        pool_lock = threading.RLock()
+        conn = MagicMock()
+        proxy = redis.connection.CacheProxyConnection(
+            conn, DefaultCache(CacheConfig(max_size=5)), pool_lock
+        )
+        auth_in_flight = threading.Event()
+        finish_auth = threading.Event()
+
+        def re_auth():
+            auth_in_flight.set()
+            assert finish_auth.wait(timeout=5)
+
+        conn.re_auth.side_effect = re_auth
+        worker = threading.Thread(target=proxy.re_auth)
+        worker.start()
+        try:
+            assert auth_in_flight.wait(timeout=5)
+            # What a draining connection would have to take first
+            assert not pool_lock.acquire(blocking=False)
+        finally:
+            finish_auth.set()
+            worker.join(timeout=5)
+
+        assert pool_lock.acquire(blocking=False)
+        pool_lock.release()

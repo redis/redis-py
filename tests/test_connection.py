@@ -6,12 +6,15 @@ import select
 import selectors
 import socket
 import ssl
+import subprocess
+import sys
+import textwrap
 import threading
 import time
 import types
 import warnings
 import weakref
-from errno import EBADF, ECONNREFUSED, ETIMEDOUT, EWOULDBLOCK
+from errno import EBADF, ECONNREFUSED, ENOENT, ETIMEDOUT, EWOULDBLOCK
 from importlib import metadata
 from typing import Any
 from unittest import mock
@@ -39,6 +42,7 @@ from redis.cache import (
     TrackingMode,
 )
 from redis.connection import (
+    _builtin_connect_func,
     CacheProxyConnection,
     Connection,
     ConnectionInterface,
@@ -55,6 +59,8 @@ from redis.event import (
 )
 from redis.exceptions import (
     AskError,
+    AuthenticationError,
+    ExternalAuthProviderError,
     ConnectionError,
     InvalidResponse,
     MovedError,
@@ -69,7 +75,7 @@ from redis.observability.attributes import (
     ConnectionState,
     get_pool_name,
 )
-from redis.retry import Retry
+from redis.retry import Retry, is_retryable_connect_error
 from redis.utils import HIREDIS_AVAILABLE, SENTINEL
 
 from .conftest import skip_if_redis_enterprise, skip_if_server_version_lt
@@ -298,8 +304,33 @@ def test_hiredis_socket_can_read_handles_high_file_descriptor():
             os.close(high_read_fd)
 
 
+_FD_EXHAUSTION_SCRIPT = textwrap.dedent(
+    """
+    import os
+    import resource
+    import socket
+
+    from redis._parsers.hiredis import _socket_can_read
+
+    readable, writable = socket.socketpair()
+    empty_sock, peer = socket.socketpair()
+    writable.sendall(b"x")
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, 256), hard))
+    try:
+        while True:
+            os.dup(0)
+    except OSError:
+        pass  # fd table is now full
+
+    assert _socket_can_read(readable, timeout=0) is True
+    assert _socket_can_read(empty_sock, timeout=0) is False
+    """
+)
+
+
 @pytest.mark.fixed_client
-@pytest.mark.forked
 @pytest.mark.skipif(
     not hasattr(select, "poll"), reason="select.poll not available on this platform"
 )
@@ -309,34 +340,91 @@ def test_hiredis_socket_can_read_under_fd_exhaustion():
     # allocate file descriptors themselves. A per-check epoll/kqueue selector
     # raises OSError (EMFILE) here; the poll() implementation passes.
     #
-    # RLIMIT_NOFILE is process-wide, so @pytest.mark.forked runs this in its own
-    # process to avoid starving other threads/tests of file descriptors.
-    resource = pytest.importorskip("resource")
+    # RLIMIT_NOFILE is process-wide, so the check runs in a child interpreter
+    # to avoid starving other threads/tests of file descriptors.
+    pytest.importorskip("resource")
 
-    readable, writable = socket.socketpair()
-    empty_sock, peer = socket.socketpair()
-    writable.sendall(b"x")
+    # Point the child at the redis package under test, not whatever else
+    # happens to be importable from its working directory.
+    env = dict(os.environ)
+    redis_root = os.path.dirname(os.path.dirname(redis.__file__))
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [redis_root, env.get("PYTHONPATH")])
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", _FD_EXHAUSTION_SCRIPT],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
 
-    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-    held_fds = []
-    try:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (min(soft, 256), hard))
-        try:
-            while True:
-                held_fds.append(os.dup(0))
-        except OSError:
-            pass  # fd table is now full
+    assert result.returncode == 0, result.stdout + result.stderr
 
-        assert _socket_can_read(readable, timeout=0) is True
-        assert _socket_can_read(empty_sock, timeout=0) is False
-    finally:
-        for fd in held_fds:
-            os.close(fd)
-        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
-        readable.close()
-        writable.close()
-        empty_sock.close()
-        peer.close()
+
+_CACHE_OWNED_COMMAND_BB_SCRIPT = textwrap.dedent(
+    """
+    import redis
+    import redis.asyncio
+    from redis.connection import _cache_owned_command
+
+    # Each spelling below must reach a first-character set of its own type:
+    # ``b"c"`` and ``"c"`` hash equal, so a ``bytes`` name looked up in a ``str``
+    # set compares ``bytes`` with ``str`` and raises ``BytesWarning`` under
+    # ``-bb``. The ``GET``/``RPOP`` names reach the reject paths, ``RESET`` and
+    # ``CLIENT`` reach the reset/client sets, and the padded and
+    # leading-whitespace names reach the whitespace set. The ``bytearray`` and
+    # ``memoryview`` spellings take the third branch, which converts to
+    # ``bytes`` first and then uses the ``bytes`` sets.
+    cases = [
+        (("GET",), None),
+        ((b"GET",), None),
+        (("RPOP",), None),
+        ((b"RPOP",), None),
+        (("RESET",), "RESET"),
+        ((b"RESET",), "RESET"),
+        (("RESET ",), "RESET"),
+        ((b"RESET ",), "RESET"),
+        (("CLIENT",), None),
+        ((b"CLIENT",), None),
+        ((" CLIENT CACHING",), "CLIENT CACHING"),
+        ((b" CLIENT CACHING",), "CLIENT CACHING"),
+        ((bytearray(b"GET"),), None),
+        ((memoryview(b"GET"),), None),
+        ((bytearray(b"RESET"),), "RESET"),
+        ((memoryview(b"RESET"),), "RESET"),
+        ((bytearray(b" CLIENT CACHING"),), "CLIENT CACHING"),
+        ((memoryview(b" CLIENT CACHING"),), "CLIENT CACHING"),
+    ]
+    for args, expected in cases:
+        assert _cache_owned_command(args) == expected, args
+    """
+)
+
+
+@pytest.mark.fixed_client
+def test_import_raises_no_byteswarning_under_bb():
+    # Importing ``redis`` and calling ``_cache_owned_command`` run in a child
+    # interpreter so the ``-bb`` flag stays out of this process. Under ``-bb``
+    # any ``str``/``bytes`` comparison raises ``BytesWarning``: the
+    # first-character sets are split by type, and the child calls pin each set
+    # in both spellings, since CI never runs with ``-bb``.
+    env = dict(os.environ)
+    redis_root = os.path.dirname(os.path.dirname(redis.__file__))
+    env["PYTHONPATH"] = os.pathsep.join(
+        filter(None, [redis_root, env.get("PYTHONPATH")])
+    )
+    result = subprocess.run(
+        [sys.executable, "-bb", "-c", _CACHE_OWNED_COMMAND_BB_SCRIPT],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 @pytest.mark.fixed_client
@@ -493,6 +581,80 @@ def test_hiredis_read_response_preserves_timeout_after_initial_push_notification
         parser.read_response(timeout=0)
 
     parser.pubsub_push_handler_func.assert_called_once_with(push_response)
+
+
+# A burst of consecutive push frames ahead of a reply, far more than the default
+# recursion limit allows. Client-side cache invalidations arrive one per key, so
+# writes to many cached keys while a command is in flight queue that many frames
+# in front of its reply.
+PUSH_BURST_SIZE = 5000
+PUSH_BURST_FRAME = b">3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$1\r\nx\r\n"
+PUSH_BURST = PUSH_BURST_FRAME * PUSH_BURST_SIZE + b"+OK\r\n"
+
+RESP3_PARSERS = [
+    _RESP3Parser,
+    pytest.param(
+        _HiredisParser,
+        marks=pytest.mark.skipif(
+            not HIREDIS_AVAILABLE, reason="hiredis is not installed"
+        ),
+    ),
+]
+
+
+def _push_burst_connection(parser_class, data):
+    """Keep the returned connection alive: collecting it disconnects its parser."""
+    conn = Connection(protocol=3, parser_class=parser_class)
+    conn._sock = _CannedSocket(data)
+    conn._parser.on_connect(conn)
+    return conn
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class", RESP3_PARSERS)
+def test_read_response_reads_past_a_push_burst(parser_class):
+    conn = _push_burst_connection(parser_class, PUSH_BURST)
+    parser = conn._parser
+    handled = []
+
+    def handler(response):
+        handled.append(response)
+        return response
+
+    parser.set_pubsub_push_handler(handler)
+
+    assert parser.read_response() == b"OK"
+    assert len(handled) == PUSH_BURST_SIZE
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class", RESP3_PARSERS)
+def test_read_response_push_request_returns_first_push_of_a_burst(parser_class):
+    conn = _push_burst_connection(parser_class, PUSH_BURST)
+    parser = conn._parser
+
+    assert parser.read_response(push_request=True) == [b"message", b"ch", b"x"]
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class", RESP3_PARSERS)
+def test_push_handler_disconnect_stops_a_push_burst(parser_class):
+    # The parser re-checks the connection after handling a push frame, so a
+    # push handler that disconnects ends the burst there.
+    conn = _push_burst_connection(parser_class, PUSH_BURST)
+    parser = conn._parser
+    handled = []
+
+    def handler(response):
+        handled.append(response)
+        parser.on_disconnect()
+        return response
+
+    parser.set_pubsub_push_handler(handler)
+
+    with pytest.raises(ConnectionError):
+        parser.read_response()
+    assert len(handled) == 1
 
 
 @pytest.mark.fixed_client
@@ -947,18 +1109,18 @@ class TestConnection:
             assert _connect.call_count == 1
             self.clear(conn)
 
-    # Client-internal test: builds a default localhost Connection and mocks the
-    # socket to count handshake retries, so it needs a co-located server rather
-    # than a remote managed Redis Enterprise endpoint.
-    @skip_if_redis_enterprise()
-    def test_connect_with_retries(self):
+    def test_connect_with_retries(self, master_connection_kwargs):
         """
         Validate that retries occur for the entire connect+handshake flow when OSError
         happens during the handshake phase.
         """
         with patch.object(socket.socket, "sendall") as sendall:
             sendall.side_effect = OSError(ECONNREFUSED)
-            conn = Connection(retry_on_timeout=True, retry=Retry(NoBackoff(), 2))
+            conn = Connection(
+                retry_on_timeout=True,
+                retry=Retry(NoBackoff(), 2),
+                **master_connection_kwargs,
+            )
             with pytest.raises(ConnectionError):
                 conn.connect()
             # the handshake commands are the failing ones
@@ -976,6 +1138,187 @@ class TestConnection:
         with pytest.raises(TimeoutError, match="Timeout connecting to server"):
             conn.connect()
         assert conn._connect.call_count == 1
+        self.clear(conn)
+
+    def test_connect_without_retry_on_unrecoverable_oserror(self):
+        """A connect error that can never succeed on retry (e.g. a missing Unix
+        socket path, ENOENT) fails fast when the Retry object is configured
+        with the opt-in checker."""
+        conn = Connection(
+            retry=Retry(NoBackoff(), 3, is_retryable=is_retryable_connect_error)
+        )
+        conn._connect = mock.Mock()
+        conn._connect.side_effect = OSError(ENOENT, "No such file or directory")
+
+        with pytest.raises(ConnectionError) as excinfo:
+            conn.connect()
+        # no retries: _connect is called exactly once
+        assert conn._connect.call_count == 1
+        # the original OSError is preserved as the cause for classification
+        assert isinstance(excinfo.value.__cause__, OSError)
+        assert excinfo.value.__cause__.errno == ENOENT
+        self.clear(conn)
+
+    def test_connect_retries_on_unrecoverable_oserror_without_checker(self):
+        """The ENOENT classification is opt-in: without the checker the default
+        retry behavior is unchanged."""
+        conn = Connection(retry=Retry(NoBackoff(), 3))
+        conn._connect = mock.Mock()
+        conn._connect.side_effect = OSError(ENOENT, "No such file or directory")
+
+        with pytest.raises(ConnectionError):
+            conn.connect()
+        # 3 retries --> 4 attempts
+        assert conn._connect.call_count == 4
+        self.clear(conn)
+
+    @pytest.mark.skipif(
+        platform.python_implementation() == "PyPy",
+        reason="Immediate reclamation is a refcounting property",
+    )
+    def test_connect_check_health_clears_the_chained_exception_local(self):
+        """The connect handler must not leave the raised ConnectionError bound in
+        its frame. Its traceback points back at the frame, so the local would
+        form a cycle that only the collector can reclaim."""
+
+        class WeakReferenceableOSError(OSError):
+            """OSError itself cannot be weak-referenced."""
+
+        conn = Connection()
+        raised_ref = []
+
+        def fail_connect():
+            error = WeakReferenceableOSError("refused")
+            raised_ref.append(weakref.ref(error))
+            try:
+                raise error
+            finally:
+                # Clear this frame's local, or its traceback keeps the
+                # exception alive and the assertion measures the test.
+                error = None
+
+        conn._connect = fail_connect
+        gc.collect()
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with pytest.raises(ConnectionError):
+                conn.connect_check_health(
+                    check_health=False, retry_socket_connect=False
+                )
+
+            (ref,) = raised_ref
+            assert ref() is None
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Unix domain sockets are not available on Windows",
+    )
+    def test_connect_missing_unix_socket_fails_fast_with_checker(self, tmp_path):
+        """Real missing-socket path: the opt-in checker stops after one attempt."""
+        conn = UnixDomainSocketConnection(
+            path=str(tmp_path / "missing.sock"),
+            retry=Retry(NoBackoff(), 3, is_retryable=is_retryable_connect_error),
+        )
+        with mock.patch.object(conn, "_connect", wraps=conn._connect) as connect:
+            with pytest.raises(ConnectionError) as excinfo:
+                conn.connect()
+        assert connect.call_count == 1
+        assert isinstance(excinfo.value.__cause__, OSError)
+        assert excinfo.value.__cause__.errno == ENOENT
+        self.clear(conn)
+
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="Unix domain sockets are not available on Windows",
+    )
+    def test_connect_missing_unix_socket_retries_without_checker(self, tmp_path):
+        """Real missing-socket path: without the checker the default retry
+        policy still spends the full retry budget."""
+        conn = UnixDomainSocketConnection(
+            path=str(tmp_path / "missing.sock"),
+            retry=Retry(NoBackoff(), 3),
+        )
+        with mock.patch.object(conn, "_connect", wraps=conn._connect) as connect:
+            with pytest.raises(ConnectionError):
+                conn.connect()
+        assert connect.call_count == 4
+        self.clear(conn)
+
+    def test_client_connect_uses_retry_checker(self):
+        """The checker also applies when the client acquires a connection
+        through the pool, not only to a direct connect() call."""
+        client = Redis(
+            unix_socket_path="/nonexistent/redis.sock",
+            retry=Retry(NoBackoff(), 3, is_retryable=is_retryable_connect_error),
+        )
+        error = OSError(ENOENT, "No such file or directory")
+        with mock.patch.object(
+            UnixDomainSocketConnection,
+            "_connect",
+            autospec=True,
+            side_effect=error,
+        ) as connect:
+            with pytest.raises(ConnectionError) as excinfo:
+                client.ping()
+
+        assert connect.call_count == 1
+        assert excinfo.value.__cause__ is error
+        client.close()
+
+    def test_send_packed_command_preserves_oserror_cause(self):
+        """The write wrapper must chain the original OSError as the cause."""
+        conn = Connection()
+        conn._sock = mock.Mock()
+        error = OSError(ENOENT, "No such file or directory")
+        conn._sock.sendall.side_effect = error
+
+        with pytest.raises(ConnectionError) as excinfo:
+            conn.send_packed_command([b"PING"], check_health=False)
+
+        assert excinfo.value.__cause__ is error
+
+    def test_read_response_preserves_oserror_cause(self):
+        """The read wrapper must chain the original OSError as the cause."""
+        conn = Connection()
+        conn._sock = mock.Mock()
+        conn._parser = mock.Mock()
+        error = OSError(ENOENT, "No such file or directory")
+        conn._parser.read_response.side_effect = error
+
+        with pytest.raises(ConnectionError) as excinfo:
+            conn.read_response()
+
+        assert excinfo.value.__cause__ is error
+
+    def test_can_read_preserves_oserror_cause(self):
+        """The can_read wrapper must chain the original OSError as the cause."""
+        conn = Connection()
+        conn._sock = mock.Mock()
+        conn._needs_auth = False
+        conn._parser = mock.Mock()
+        error = OSError(ENOENT, "No such file or directory")
+        conn._parser.can_read.side_effect = error
+
+        with pytest.raises(ConnectionError) as excinfo:
+            conn.can_read()
+
+        assert excinfo.value.__cause__ is error
+
+    def test_connect_retries_on_transient_oserror(self):
+        """A transient socket error such as ECONNREFUSED (server not up yet)
+        stays retryable, so the whole connect flow is retried as before."""
+        conn = Connection(retry=Retry(NoBackoff(), 2))
+        conn._connect = mock.Mock()
+        conn._connect.side_effect = OSError(ECONNREFUSED, "Connection refused")
+
+        with pytest.raises(ConnectionError):
+            conn.connect()
+        # 2 retries --> 3 attempts
+        assert conn._connect.call_count == 3
         self.clear(conn)
 
 
@@ -2185,6 +2528,30 @@ class TestUnitCacheProxyConnection:
             push_request=True,
         )
 
+    def test_read_response_block_time_passed_through(self, mock_connection):
+        """Test that the block time of a blocking command (#2807) is passed on."""
+        mock_connection.retry = "mock"
+        mock_connection.host = "mock"
+        mock_connection.port = "mock"
+        mock_connection.db = 0
+        mock_connection._event_dispatcher = EventDispatcher()
+        mock_connection.credential_provider = UsernamePasswordCredentialProvider()
+        mock_connection.read_response.return_value = b"OK"
+
+        cache = DefaultCache(CacheConfig(max_size=10))
+        proxy_connection = CacheProxyConnection(
+            mock_connection, cache, threading.RLock()
+        )
+
+        proxy_connection.read_response(_block_time=2.5)
+        mock_connection.read_response.assert_called_with(
+            disable_decoding=False,
+            timeout=SENTINEL,
+            disconnect_on_error=True,
+            push_request=False,
+            _block_time=2.5,
+        )
+
     def test_mutable_list_response_on_cache_miss_does_not_corrupt_cache(
         self, proxy_factory, mock_connection
     ):
@@ -2657,6 +3024,32 @@ class TestTrackingModePairing:
         assert cache.size == 1
 
         with pytest.raises(ResponseError):
+            proxy.read_response()
+
+        # Both replies consumed, the placeholder dropped, nothing stored.
+        assert mock_connection.read_response.call_count == 2
+        assert cache.size == 0
+        assert proxy._current_command_cache_key is None
+
+    def test_an_auth_error_on_the_caching_reply_drains_the_data_reply(
+        self, proxy_factory, mock_connection
+    ):
+        """
+        An auth error keeps the socket, so the paired read's reply is drained too, or the
+        next handshake on that socket would read it.
+        """
+        proxy, cache = proxy_factory(
+            TrackingMode.OPTIN, cache_predicate=_cache_everything
+        )
+        mock_connection.read_response.side_effect = [
+            AuthenticationError("NOAUTH Authentication required."),
+            AuthenticationError("NOAUTH Authentication required."),
+        ]
+
+        proxy.send_command("GET", "foo", keys=["foo"])
+        assert cache.size == 1
+
+        with pytest.raises(AuthenticationError):
             proxy.read_response()
 
         # Both replies consumed, the placeholder dropped, nothing stored.
@@ -3346,7 +3739,9 @@ class TestCacheEntryLifecycle:
         with patch("redis.connection.record_csc_request") as record:
             assert proxy.read_response() == b"cached"
 
-        record.assert_called_once_with(result=CSCResult.HIT)
+        record.assert_called_once_with(
+            result=CSCResult.HIT, otel_config=proxy.otel_config
+        )
 
     def test_a_stored_miss_records_a_miss(self, proxy_factory, mock_connection):
         proxy, _ = proxy_factory(TrackingMode.PLAIN)
@@ -3356,7 +3751,9 @@ class TestCacheEntryLifecycle:
         with patch("redis.connection.record_csc_request") as record:
             assert proxy.read_response() == b"fresh"
 
-        record.assert_called_once_with(result=CSCResult.MISS)
+        record.assert_called_once_with(
+            result=CSCResult.MISS, otel_config=proxy.otel_config
+        )
 
     def test_a_pending_hit_does_not_outlive_a_disconnect(
         self, proxy_factory, mock_connection
@@ -4643,9 +5040,596 @@ def test_socket_buffer_os_level_timeout_is_a_connection_error(raise_on_timeout):
 def test_send_packed_command_os_level_timeout_is_a_connection_error():
     conn = Connection(socket_timeout=1)
     conn._sock = Mock()
+    conn._needs_auth = False
     conn._sock.sendall.side_effect = OSError(ETIMEDOUT, "Operation timed out")
     conn.disconnect = Mock()
 
     with pytest.raises(ConnectionError):
         conn.send_packed_command(b"PING", check_health=False)
     conn.disconnect.assert_called_once()
+
+
+def _wrapped_ssl_context(conn):
+    contexts = []
+
+    def wrap_socket(context, sock, **kwargs):
+        contexts.append(context)
+        return MagicMock()
+
+    with socket.socket() as sock:
+        with patch.object(ssl.SSLContext, "wrap_socket", wrap_socket):
+            conn._wrap_socket_with_ssl(sock)
+    return contexts[0]
+
+
+@pytest.mark.fixed_client
+def test_ssl_connections_with_same_settings_share_a_context():
+    contexts = [
+        _wrapped_ssl_context(SSLConnection(ssl_cert_reqs="none")) for _ in range(5)
+    ]
+
+    assert all(context is contexts[0] for context in contexts)
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"ssl_cert_reqs": "optional", "ssl_check_hostname": False},
+        {"ssl_cert_reqs": "none", "ssl_ciphers": "ECDHE+AESGCM"},
+        {"ssl_cert_reqs": "none", "ssl_min_version": ssl.TLSVersion.TLSv1_3},
+        {
+            "ssl_cert_reqs": "none",
+            "ssl_include_verify_flags": [ssl.VerifyFlags.VERIFY_X509_STRICT],
+        },
+    ],
+)
+def test_ssl_connections_with_different_settings_do_not_share_a_context(settings):
+    context = _wrapped_ssl_context(SSLConnection(ssl_cert_reqs="none"))
+
+    assert _wrapped_ssl_context(SSLConnection(**settings)) is not context
+
+
+@pytest.mark.fixed_client
+def test_ssl_context_is_rebuilt_after_certificate_rotation(tmp_path):
+    certfile = tmp_path / "client.crt"
+    certfile.write_text("old")
+    settings = {"ssl_cert_reqs": "none", "ssl_certfile": str(certfile)}
+
+    with patch.object(ssl.SSLContext, "load_cert_chain"):
+        context = _wrapped_ssl_context(SSLConnection(**settings))
+        assert _wrapped_ssl_context(SSLConnection(**settings)) is context
+
+        certfile.write_text("rotated")
+        assert _wrapped_ssl_context(SSLConnection(**settings)) is not context
+
+
+@pytest.mark.fixed_client
+def test_ssl_context_is_rebuilt_after_replacement_with_same_size_and_mtime(tmp_path):
+    certfile = tmp_path / "client.crt"
+    certfile.write_text("old")
+    stat = certfile.stat()
+    settings = {"ssl_cert_reqs": "none", "ssl_certfile": str(certfile)}
+
+    with patch.object(ssl.SSLContext, "load_cert_chain"):
+        context = _wrapped_ssl_context(SSLConnection(**settings))
+
+        replacement = tmp_path / "client.crt.new"
+        replacement.write_text("new")
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        os.replace(replacement, certfile)
+
+        assert _wrapped_ssl_context(SSLConnection(**settings)) is not context
+
+
+@pytest.mark.fixed_client
+def test_ssl_context_is_rebuilt_after_ca_directory_change(tmp_path):
+    settings = {"ssl_cert_reqs": "none", "ssl_ca_path": str(tmp_path)}
+
+    with patch.object(ssl.SSLContext, "load_verify_locations"):
+        context = _wrapped_ssl_context(SSLConnection(**settings))
+        assert _wrapped_ssl_context(SSLConnection(**settings)) is context
+
+        (tmp_path / "ca.0").write_text("rotated")
+        os.utime(tmp_path, ns=(0, 0))
+        assert _wrapped_ssl_context(SSLConnection(**settings)) is not context
+
+
+@pytest.mark.fixed_client
+def test_ssl_context_follows_sslkeylogfile(tmp_path, monkeypatch):
+    monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "first.log"))
+    context = _wrapped_ssl_context(SSLConnection(ssl_cert_reqs="none"))
+
+    monkeypatch.setenv("SSLKEYLOGFILE", str(tmp_path / "second.log"))
+
+    assert _wrapped_ssl_context(SSLConnection(ssl_cert_reqs="none")) is not context
+
+
+@pytest.mark.fixed_client
+def test_concurrent_connections_share_one_ssl_context():
+    workers = 8
+    barrier = threading.Barrier(workers)
+    contexts = []
+    create_default_context = ssl.create_default_context
+
+    def slow_create_default_context():
+        time.sleep(0.05)
+        return create_default_context()
+
+    def wrap_socket(context, sock, **kwargs):
+        contexts.append(context)
+        return MagicMock()
+
+    def connect(conn):
+        barrier.wait()
+        conn._wrap_socket_with_ssl(MagicMock())
+
+    connections = [
+        SSLConnection(ssl_cert_reqs="none", ssl_ciphers="ECDHE+CHACHA20")
+        for _ in range(workers)
+    ]
+    with patch("ssl.create_default_context", slow_create_default_context):
+        with patch.object(ssl.SSLContext, "wrap_socket", wrap_socket):
+            threads = [
+                threading.Thread(target=connect, args=(conn,)) for conn in connections
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+    assert len(contexts) == workers
+    assert all(context is contexts[0] for context in contexts)
+
+
+@pytest.mark.fixed_client
+def test_ssl_context_build_can_open_a_connection():
+    nested = SSLConnection(ssl_cert_reqs="none", ssl_ciphers="ECDHE+CHACHA20")
+    conn = SSLConnection(ssl_cert_reqs="none", ssl_certfile="client.crt")
+
+    def load_cert_chain(*args, **kwargs):
+        # As an ssl_password callback fetching the password from Redis would
+        _wrapped_ssl_context(nested)
+
+    def connect():
+        with patch.object(ssl.SSLContext, "load_cert_chain", load_cert_chain):
+            _wrapped_ssl_context(conn)
+
+    thread = threading.Thread(target=connect, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+
+    assert not thread.is_alive()
+
+
+@pytest.mark.fixed_client
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires os.fork")
+def test_ssl_context_lock_is_usable_in_a_forked_child():
+    held = threading.Event()
+    release = threading.Event()
+
+    def hold_lock():
+        with redis.utils._SHARED_SSL_CONTEXTS_LOCK:
+            held.set()
+            release.wait()
+
+    thread = threading.Thread(target=hold_lock, daemon=True)
+    thread.start()
+    assert held.wait(timeout=5)
+    pid = os.fork()
+    if pid == 0:
+        usable = redis.utils._SHARED_SSL_CONTEXTS_LOCK.acquire(timeout=5)
+        os._exit(0 if usable else 1)
+    release.set()
+    thread.join()
+
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+
+
+@pytest.mark.fixed_client
+@pytest.mark.skipif(
+    platform.python_implementation() == "PyPy",
+    reason="Relies on CPython reference counting to clear the weakref",
+)
+def test_ssl_context_is_released_with_its_last_connection():
+    context = _wrapped_ssl_context(
+        SSLConnection(ssl_cert_reqs="none", ssl_ciphers="ECDHE+AESGCM")
+    )
+    context_ref = weakref.ref(context)
+
+    del context
+    gc.collect()
+
+    assert context_ref() is None
+
+
+@pytest.mark.fixed_client
+def test_ssl_context_keeps_certificate_file_roles_apart(tmp_path):
+    pem = tmp_path / "combined.pem"
+    pem.write_text("pem")
+
+    with patch.object(ssl.SSLContext, "load_cert_chain"):
+        with patch.object(ssl.SSLContext, "load_verify_locations"):
+            client_cert = _wrapped_ssl_context(
+                SSLConnection(ssl_cert_reqs="none", ssl_certfile=str(pem))
+            )
+            ca_certs = _wrapped_ssl_context(
+                SSLConnection(ssl_cert_reqs="none", ssl_ca_certs=str(pem))
+            )
+
+    assert client_cert is not ca_certs
+
+
+@pytest.mark.fixed_client
+@pytest.mark.skipif(
+    platform.python_implementation() == "PyPy",
+    reason="Relies on CPython reference counting to clear the weakref",
+)
+def test_ssl_context_with_callable_password_does_not_keep_its_owner_alive():
+    class Owner:
+        def __init__(self):
+            self.conn = SSLConnection(
+                ssl_cert_reqs="none",
+                ssl_certfile="client.crt",
+                ssl_password=self.password,
+            )
+
+        def password(self):
+            return "password"
+
+    def wrap_socket(context, sock, **kwargs):
+        return types.SimpleNamespace(context=context, settimeout=lambda timeout: None)
+
+    owner = Owner()
+    with patch.object(ssl.SSLContext, "load_cert_chain"):
+        with patch.object(ssl.SSLContext, "wrap_socket", wrap_socket):
+            owner.conn._sock = owner.conn._wrap_socket_with_ssl(MagicMock())
+    owner_ref = weakref.ref(owner)
+
+    del owner
+    gc.collect()
+
+    assert owner_ref() is None
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("ca_data", [bytearray(b"ca"), memoryview(bytearray(b"ca"))])
+def test_ssl_context_with_unhashable_ca_data_is_not_shared(ca_data):
+    conn = SSLConnection(ssl_cert_reqs="none", ssl_ca_data=ca_data)
+
+    with patch.object(ssl.SSLContext, "load_verify_locations"):
+        assert _wrapped_ssl_context(conn) is not _wrapped_ssl_context(conn)
+
+
+@pytest.mark.fixed_client
+def test_ssl_context_with_missing_certificate_file_raises(tmp_path):
+    conn = SSLConnection(ssl_cert_reqs="none", ssl_certfile=str(tmp_path / "missing"))
+
+    with pytest.raises(FileNotFoundError):
+        _wrapped_ssl_context(conn)
+
+
+@pytest.mark.fixed_client
+class TestDeprecatedRespSymbols:
+    """``SYM_STAR`` and ``SYM_DOLLAR`` warn rather than disappearing."""
+
+    @pytest.mark.parametrize(
+        "name, value",
+        [("SYM_STAR", b"*"), ("SYM_DOLLAR", b"$")],
+    )
+    def test_warns_on_access(self, name, value):
+        import redis.connection as connection_module
+
+        with pytest.warns(DeprecationWarning, match=name):
+            assert getattr(connection_module, name) == value
+
+    def test_an_unknown_module_attribute_still_raises(self):
+        """The module ``__getattr__`` must not swallow a genuine typo."""
+        import redis.connection as connection_module
+
+        with pytest.raises(AttributeError, match="nosuchattribute"):
+            connection_module.nosuchattribute
+
+
+@pytest.mark.fixed_client
+class TestAuthErrorKeepsTheSocket:
+    """
+    An auth error keeps the socket and marks the connection for a new
+    handshake, which runs on that same socket before its next use.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _disconnect_after_the_test(self):
+        # A kept socket outlives the test otherwise. A connection freed later by
+        # the garbage collector disconnects then, inside another test that may
+        # count the closes it records.
+        self._connections = []
+        yield
+        for conn in self._connections:
+            conn.disconnect()
+
+    def _track(self, conn):
+        self._connections.append(conn)
+        return conn
+
+    def _connection(self, **kwargs):
+        conn = self._track(Connection(**kwargs))
+        sock = mock.Mock()
+        conn._connect = mock.Mock(return_value=sock)
+        conn.on_connect_check_health = mock.Mock()
+        return conn, sock
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            AuthenticationError("WRONGPASS"),
+            ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
+    def test_handshake_auth_error_keeps_the_socket(self, error):
+        conn, sock = self._connection(retry=Retry(NoBackoff(), 0))
+        conn.on_connect_check_health.side_effect = error
+
+        with pytest.raises(type(error)):
+            conn.connect()
+
+        assert conn._sock is sock
+        assert conn._needs_auth
+
+        # The next use runs the handshake again, on the same socket
+        conn.on_connect_check_health.side_effect = None
+        conn.send_command("PING", check_health=False)
+
+        conn._connect.assert_called_once()
+        assert conn.on_connect_check_health.call_count == 2
+        assert not conn._needs_auth
+        sock.sendall.assert_called_once()
+
+    def test_connect_retries_the_handshake_on_the_same_socket(self):
+        conn, sock = self._connection(retry=Retry(NoBackoff(), 1))
+        conn.on_connect_check_health.side_effect = [
+            AuthenticationError("WRONGPASS"),
+            None,
+        ]
+
+        conn.connect()
+
+        conn._connect.assert_called_once()
+        assert conn.on_connect_check_health.call_count == 2
+        assert conn._sock is sock
+        assert not conn._needs_auth
+
+    def test_other_handshake_error_disconnects(self):
+        conn, _ = self._connection(retry=Retry(NoBackoff(), 0))
+        conn.on_connect_check_health.side_effect = ResponseError("ERR failed")
+
+        with pytest.raises(ResponseError):
+            conn.connect()
+
+        assert conn._sock is None
+        assert conn._needs_auth
+
+    def test_connect_callbacks_run_after_the_handshake_runs_again(self):
+        conn, _ = self._connection(retry=Retry(NoBackoff(), 1))
+        conn.on_connect_check_health.side_effect = [
+            AuthenticationError("WRONGPASS"),
+            None,
+        ]
+        callback = mock.Mock()
+
+        class Listener:
+            def on_connect(self, connection):
+                callback(connection)
+
+        listener = Listener()
+        conn.register_connect_callback(listener.on_connect)
+
+        conn.connect()
+
+        callback.assert_called_once_with(conn)
+
+    def test_handshake_clears_the_pending_re_auth_token(self):
+        conn, _ = self._connection(retry=Retry(NoBackoff(), 0))
+        conn.on_connect_check_health.side_effect = AuthenticationError("WRONGPASS")
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+        conn.set_re_auth_token(mock.Mock())
+
+        conn.on_connect_check_health.side_effect = None
+        conn.connect()
+
+        assert conn._re_auth_token is None
+
+    def test_handshake_tail_reads_every_reply_before_raising(self):
+        conn = self._track(Connection(client_name="name", db=1, protocol=2))
+        conn._sock = mock.Mock()
+        conn._parser = mock.Mock()
+        conn.send_command = mock.Mock()
+        replies = iter([AuthenticationError("NOAUTH")])
+
+        def read_response(*args, **kwargs):
+            reply = next(replies, b"OK")
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        conn.read_response = mock.Mock(side_effect=read_response)
+
+        with pytest.raises(AuthenticationError):
+            conn.on_connect_check_health(check_health=False)
+
+        # SETNAME, SETINFO LIB-NAME, SETINFO LIB-VER and SELECT
+        assert conn.send_command.call_count == 4
+        assert conn.read_response.call_count == conn.send_command.call_count
+
+    def test_handshake_tail_stops_when_a_read_drops_the_socket(self):
+        conn = Connection(client_name="name", db=1, protocol=2)
+        conn._sock = mock.Mock()
+        conn._parser = mock.Mock()
+        conn.send_command = mock.Mock()
+
+        def read_response(*args, **kwargs):
+            conn._sock = None
+            raise ConnectionError("closed")
+
+        conn.read_response = mock.Mock(side_effect=read_response)
+
+        with pytest.raises(ConnectionError, match="closed"):
+            conn.on_connect_check_health(check_health=False)
+
+        conn.read_response.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            AuthenticationError("WRONGPASS"),
+            ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
+    @pytest.mark.parametrize("disconnect_on_error", [True, False])
+    def test_read_response_auth_error_keeps_the_socket(
+        self, disconnect_on_error, error
+    ):
+        conn = Connection()
+        sock = mock.Mock()
+        conn._sock = sock
+        conn._needs_auth = False
+        conn._parser = mock.Mock()
+        conn._parser.read_response.side_effect = error
+        conn.disconnect = mock.Mock()
+
+        with pytest.raises(type(error)):
+            conn.read_response(disconnect_on_error=disconnect_on_error)
+
+        conn.disconnect.assert_not_called()
+        assert conn._sock is sock
+        assert conn._needs_auth
+
+    def test_disconnect_resets_needs_auth(self):
+        conn = Connection()
+        conn._sock = mock.Mock()
+        conn._needs_auth = False
+
+        conn.disconnect()
+
+        assert conn._needs_auth
+
+    def test_health_check_auth_error_is_not_retried(self):
+        conn = Connection(health_check_interval=1, retry=Retry(NoBackoff(), 3))
+        conn._sock = mock.Mock()
+        conn._needs_auth = False
+        conn.next_health_check = 0
+        conn._send_ping = mock.Mock(side_effect=AuthenticationError("NOAUTH"))
+        conn.disconnect = mock.Mock()
+
+        with pytest.raises(AuthenticationError):
+            conn.check_health()
+
+        conn._send_ping.assert_called_once()
+        conn.disconnect.assert_not_called()
+
+    def test_auth_error_from_a_user_connect_func_disconnects(self):
+        # A user redis_connect_func may leave replies unread
+        def connect_func(conn):
+            raise AuthenticationError("WRONGPASS")
+
+        conn, _ = self._connection(
+            retry=Retry(NoBackoff(), 0), redis_connect_func=connect_func
+        )
+
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+
+        assert conn._sock is None
+        assert conn._needs_auth
+
+    def test_user_connect_func_that_calls_on_connect_disconnects(self):
+        # Any error while a user function runs disconnects, as before
+        conn, _ = self._connection(
+            retry=Retry(NoBackoff(), 0), redis_connect_func=lambda c: c.on_connect()
+        )
+        conn.on_connect_check_health.side_effect = AuthenticationError("WRONGPASS")
+
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+
+        assert conn._sock is None
+
+    def test_builtin_connect_func_keeps_the_socket(self):
+        conn, sock = self._connection(
+            retry=Retry(NoBackoff(), 0),
+            redis_connect_func=_builtin_connect_func(lambda c: c.on_connect()),
+        )
+        conn.on_connect_check_health.side_effect = AuthenticationError("WRONGPASS")
+
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+
+        assert conn._sock is sock
+        assert conn._needs_auth
+
+    def test_auth_error_after_on_connect_in_a_user_connect_func_disconnects(self):
+        def connect_func(conn):
+            conn.on_connect()
+            # The user's own command, after the built-in handshake succeeded
+            raise AuthenticationError("WRONGPASS")
+
+        conn, _ = self._connection(
+            retry=Retry(NoBackoff(), 0), redis_connect_func=connect_func
+        )
+
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+
+        assert conn._sock is None
+
+    def test_disconnected_socket_is_replaced_on_the_retry(self):
+        # A retry after a user connect func auth error opens a new socket
+        calls = []
+
+        def connect_func(conn):
+            calls.append(conn._sock)
+            if len(calls) == 1:
+                raise AuthenticationError("WRONGPASS")
+
+        conn, _ = self._connection(
+            retry=Retry(NoBackoff(), 1), redis_connect_func=connect_func
+        )
+        conn._connect.side_effect = [mock.Mock(), mock.Mock()]
+
+        conn.connect()
+
+        assert conn._connect.call_count == 2
+        assert calls[0] is not calls[1]
+        assert conn._sock is calls[1]
+
+    def test_handshake_on_a_kept_socket_keeps_the_himport_tracking(self):
+        # The kept session still holds its prepared fieldsets, which a later
+        # discard must find
+        conn = Connection(protocol=2)
+        conn._sock = mock.Mock()
+        conn._parser = mock.Mock()
+        conn._himport_prepared = {"fs": 1}
+        conn.send_command = mock.Mock()
+        conn.read_response = mock.Mock(return_value=b"OK")
+
+        conn.connect()
+
+        assert conn._himport_prepared == {"fs": 1}
+        conn.disconnect()
+        assert conn._himport_prepared == {}
+
+    def test_re_auth_skips_a_connection_that_needs_the_handshake(self):
+        conn = self._track(Connection())
+        conn._sock = mock.Mock()
+        conn._needs_auth = True
+        token = mock.Mock()
+        conn.set_re_auth_token(token)
+        conn.send_command = mock.Mock()
+
+        conn.re_auth()
+
+        conn.send_command.assert_not_called()
+        assert conn._re_auth_token is token

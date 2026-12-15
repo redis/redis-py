@@ -24,7 +24,7 @@ protocol-specific overlay. Callers wrap the returned dict in
 ``CaseInsensitiveDict``.
 """
 
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from redis.himport import (
     HIMPORT_DISCARD,
@@ -73,6 +73,7 @@ from .helpers import (
     parse_geosearch_generic,
     parse_geosearch_generic_unified,
     parse_hscan,
+    parse_increx_unified,
     parse_info,
     parse_lcs_idx_resp3_to_resp2_legacy,
     parse_lcs_idx_unified,
@@ -114,6 +115,7 @@ from .helpers import (
     parse_xread_resp3_to_resp2_legacy,
     parse_xread_unified,
     parse_zadd,
+    parse_zmove,
     parse_zmscore,
     parse_zscan,
     parse_zscan_unified,
@@ -245,6 +247,7 @@ _RedisCallbacksRESP2 = {
         zset_score_pairs,
     ),
     **string_keys_to_dict("ZPOPMAX ZPOPMIN", zpop_score_pairs),
+    **string_keys_to_dict("BZMOVE ZMOVE ZMOVEMEMBER", parse_zmove),
     **string_keys_to_dict(
         "ZREVRANK ZRANK",
         zset_score_for_rank,
@@ -261,6 +264,7 @@ _RedisCallbacksRESP2 = {
     "ACL LIST": lambda r: list(map(str_if_bytes, r)),
     "ACL USERS": lambda r: list(map(str_if_bytes, r)),
     "ACL WHOAMI": str_if_bytes,
+    "BACKUP STATUS": pairs_to_dict,
     "CLIENT GETNAME": str_if_bytes,
     "CLIENT TRACKINGINFO": lambda r: list(map(str_if_bytes, r)),
     "CLUSTER GETKEYSINSLOT": lambda r: list(map(str_if_bytes, r)),
@@ -368,6 +372,7 @@ _RedisCallbacksRESP2Unified: dict[str, Callable[..., Any]] = {
     "FUNCTION LIST": parse_function_list_unified,
     "FUNCTION STATS": parse_function_stats_unified,
     "GEOPOS": parse_geopos_unified,
+    "INCREX": parse_increx_unified,
     "LCS": parse_lcs_idx_unified,
     "MEMORY STATS": parse_memory_stats_unified,
     "SENTINEL MASTER": parse_sentinel_master_unified,
@@ -518,3 +523,59 @@ def get_response_callbacks(
         else:
             callbacks.update(_RedisCallbacksRESP2Unified)
     return callbacks
+
+
+def _get_response_callback(
+    callbacks: Mapping, command: str | bytes, connection: Any
+) -> Callable | None:
+    """Select a default callback for the negotiated wire protocol.
+
+    A default-RESP3 connection may fall back independently of the other
+    connections using this mapping. Select its RESP2 callback without mutating
+    the shared mapping or replacing callbacks installed by the caller.
+    """
+    if not getattr(connection, "_resp2_fallback", False):
+        return callbacks.get(command)
+
+    normalized_command = str_if_bytes(command).upper()
+    callback = callbacks.get(normalized_command)
+    if command != normalized_command:
+        # Preserve callbacks registered under the caller's original spelling.
+        callback = callbacks.get(command, callback)
+    if connection.legacy_responses:
+        resp3_callbacks = _RedisCallbacksRESP3toRESP2Legacy
+        resp2_callbacks = _RedisCallbacksRESP2
+    else:
+        resp3_callbacks = _RedisCallbacksRESP3Unified
+        resp2_callbacks = _RedisCallbacksRESP2Unified
+    default_callback = resp3_callbacks.get(
+        normalized_command, _RedisCallbacks.get(normalized_command)
+    )
+    if callback is default_callback:
+        return resp2_callbacks.get(
+            normalized_command, _RedisCallbacks.get(normalized_command)
+        )
+    return callback
+
+
+_COMMAND_CALLBACKS = (parse_command, parse_command_resp3, parse_command_unified)
+_COMMAND_NAMES = frozenset({"COMMAND", "command"})
+
+
+def _get_response_callback_name(args: tuple, callbacks: Mapping) -> Any:
+    """Return the name to look up the response callback of ``args`` under.
+
+    ``COMMAND`` with its subcommand as a separate argument, as in
+    ``("COMMAND", "DOCS", "get")``, uses the joined name in the caller's spelling
+    (``"COMMAND DOCS"``), so the reply is parsed as for the joined form.
+    ``COMMAND INFO`` keeps the ``COMMAND`` callback, which parses its reply. So does
+    any subcommand when the callback set for ``args[0]`` is a custom one, so that
+    callback still gets the reply. Callers call it only when ``len(args) > 1`` and
+    ``args[0]`` is a ``str`` in ``_COMMAND_NAMES``, so other commands skip this call.
+    """
+    command_name = args[0]
+    if callbacks.get(command_name) in _COMMAND_CALLBACKS:
+        subcommand = str_if_bytes(args[1])
+        if isinstance(subcommand, str) and subcommand.upper() != "INFO":
+            return f"{command_name} {subcommand}"
+    return command_name

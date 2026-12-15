@@ -4,12 +4,15 @@ These tests exercise the pure-Python parsing logic and do not require a
 running Redis server, so they live in the ``fixed_client`` test group.
 """
 
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from redis import Redis
+from redis.asyncio import Redis as AsyncRedis
 from redis.commands.search import Search
 from redis.commands.search.aggregation import AggregateRequest
+from redis.commands.search.query import Query
 from redis.commands.search.result import Result
 
 
@@ -106,11 +109,179 @@ class TestResultFromResp3:
             assert r.warnings == []
 
 
+@pytest.mark.fixed_client
+class TestResultFieldsNamedLikeDocumentAttributes:
+    """A document field named ``payload`` or ``score`` used to raise
+    ``TypeError: Document() got multiple values for keyword argument``."""
+
+    def test_resp2_field_named_payload(self):
+        res = [1, b"doc1", [b"payload", b"hello", b"title", b"t"]]
+
+        result = Result(res, hascontent=True)
+
+        assert result.docs[0].id == "doc1"
+        assert result.docs[0].payload == "hello"
+        assert result.docs[0].title == "t"
+
+    def test_resp2_field_named_score_with_scores(self):
+        res = [1, b"doc1", b"1.5", [b"score", b"10"]]
+
+        result = Result(res, hascontent=True, with_scores=True)
+
+        assert result.docs[0].score == 1.5
+
+    def test_resp2_field_named_payload_with_payloads(self):
+        res = [1, b"doc1", b"server-payload", [b"payload", b"field-value"]]
+
+        result = Result(res, hascontent=True, has_payload=True)
+
+        assert result.docs[0].payload == "server-payload"
+
+    def test_resp2_field_named_score_without_scores(self):
+        res = [1, b"doc1", [b"score", b"10"]]
+
+        result = Result(res, hascontent=True)
+
+        assert result.docs[0].score == "10"
+        assert result.docs[0].payload is None
+
+    def test_resp3_field_named_payload(self):
+        res = {
+            "total_results": 1,
+            "results": [
+                {"id": "doc1", "extra_attributes": {"payload": "hello"}},
+            ],
+        }
+
+        result = Result.from_resp3(res)
+
+        assert result.docs[0].id == "doc1"
+        assert result.docs[0].payload == "hello"
+
+    def test_resp3_field_named_score_with_scores(self):
+        res = {
+            "total_results": 1,
+            "results": [
+                {"id": "doc1", "score": 1.5, "extra_attributes": {"score": "10"}},
+            ],
+        }
+
+        result = Result.from_resp3(res, with_scores=True)
+
+        assert result.docs[0].score == 1.5
+
+    def test_resp3_with_payloads(self):
+        res = {
+            "total_results": 1,
+            "results": [
+                {
+                    "id": "doc1",
+                    "payload": b"server-payload",
+                    "extra_attributes": {"payload": "field-value"},
+                },
+            ],
+        }
+
+        query = Query("*").with_payloads()
+
+        result = _make_search()._parse_search_resp3(res, query=query)
+
+        assert result.docs[0].payload == "server-payload"
+
+    def test_resp3_profile_with_payloads(self):
+        res = {
+            "Results": {
+                "total_results": 1,
+                "results": [
+                    {
+                        "id": "doc1",
+                        "payload": b"server-payload",
+                        "extra_attributes": {"payload": "field-value"},
+                    },
+                ],
+            },
+            "Profile": {"Shards": [], "Coordinator": {}},
+        }
+
+        query = Query("*").with_payloads()
+
+        result, _ = _make_search()._parse_profile_resp3(res, query=query)
+
+        assert result.docs[0].payload == "server-payload"
+
+
 def _make_search():
     """Build a ``Search`` instance whose parsers can be exercised without
     talking to Redis."""
     client = MagicMock()
     return Search(client)
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "query, kwargs, expected_args",
+    [
+        pytest.param(
+            AggregateRequest("@price:[$min +inf]").scorer("BM25").dialect(2),
+            {"query_params": {"min": 10}},
+            (
+                "AGGREGATE",
+                "LIMITED",
+                "QUERY",
+                "@price:[$min +inf]",
+                "SCORER",
+                "BM25",
+                "DIALECT",
+                "2",
+                "PARAMS",
+                2,
+                "min",
+                10,
+            ),
+            id="aggregate-with-params",
+        ),
+        pytest.param(
+            AggregateRequest("*").scorer("BM25").dialect(2),
+            {},
+            ("AGGREGATE", "LIMITED", "QUERY", "*", "SCORER", "BM25", "DIALECT", "2"),
+            id="aggregate-without-params",
+        ),
+        pytest.param(
+            Query("@price:[$min +inf]").dialect(2),
+            {"query_params": {"min": 10}},
+            (
+                "SEARCH",
+                "LIMITED",
+                "QUERY",
+                "@price:[$min +inf]",
+                "DIALECT",
+                2,
+                "LIMIT",
+                0,
+                10,
+                "PARAMS",
+                2,
+                "min",
+                10,
+            ),
+            id="search-with-params",
+        ),
+    ],
+)
+class TestProfileCommand:
+    def test_profile(self, query, kwargs, expected_args):
+        client = Redis(protocol=3)
+        with patch.object(client, "execute_command", return_value={}) as execute:
+            client.ft().profile(query, limited=True, **kwargs)
+
+        execute.assert_called_once_with("FT.PROFILE", "idx", *expected_args)
+
+    async def test_async_profile(self, query, kwargs, expected_args):
+        client = AsyncRedis(protocol=3)
+        with patch.object(client, "execute_command", return_value={}) as execute:
+            await client.ft().profile(query, limited=True, **kwargs)
+
+        execute.assert_awaited_once_with("FT.PROFILE", "idx", *expected_args)
 
 
 @pytest.mark.fixed_client
@@ -184,6 +355,21 @@ class TestParseAggregateResp3:
         assert out.cursor is not None
         assert out.cursor.cid == 42
         assert out.rows == [[b"a", b"1"], [b"a", b"2"]]
+
+    def test_null_extra_attributes_row_is_none(self):
+        """A document expiring before the field load gets a null field map,
+        which stays ``None`` as on RESP2. A missing key is an empty row."""
+        res = {
+            b"total_results": 3,
+            b"results": [
+                {b"extra_attributes": {b"title": b"still here"}},
+                {b"extra_attributes": None},
+                {},
+            ],
+        }
+        out = _make_search()._parse_aggregate_resp3(res, query=self._request())
+        assert out.total == 3
+        assert out.rows == [[b"title", b"still here"], None, []]
 
     def test_empty_or_none_response(self):
         """``None`` and an empty dict both yield an empty AggregateResult."""

@@ -8,7 +8,7 @@ from unittest import mock
 
 import numpy as np
 import pytest
-from redis import ResponseError
+from redis import DataError, ResponseError
 import redis
 
 import redis.commands.search.aggregation as aggregations
@@ -44,7 +44,7 @@ from redis.commands.search.query import (
 )
 from redis.commands.search.result import Result
 from redis.commands.search.suggestion import Suggestion
-from redis.utils import SENTINEL, safe_str
+from redis.utils import SENTINEL, safe_str, str_if_bytes
 
 from .conftest import (
     _get_client,
@@ -52,6 +52,7 @@ from .conftest import (
     expects_resp3_shape,
     expects_unified_shape,
     get_protocol_version,
+    is_resp2_connection,
     skip_if_redis_enterprise,
     skip_if_server_version_gte,
     skip_if_server_version_lt,
@@ -2416,6 +2417,35 @@ def collect_groups(client, res, alias, group_field="color"):
 
 
 class TestAggregations(SearchTestsBase):
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    def test_aggregation_zero_limit(self, client):
+        client.ft().create_index((TextField("title"),))
+        for i in range(3):
+            client.hset(f"doc:{i}", mapping={"title": "redis"})
+        self.waitForIndex(client, getattr(client.ft(), "index_name", "idx"))
+
+        res = client.ft().aggregate(aggregations.AggregateRequest("redis").limit(0, 0))
+
+        if expects_resp3_shape(client):
+            assert res["results"] == []
+            assert res["total_results"] == 3
+        else:
+            assert res.rows == []
+            expected_total = 3 if int(get_protocol_version(client)) == 3 else 0
+            assert res.total == expected_total
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.4")
+    def test_aggregation_invalid_zero_limit(self, client):
+        client.ft().create_index((TextField("title"),))
+        client.hset("doc:0", mapping={"title": "redis"})
+        self.waitForIndex(client, "idx")
+
+        with pytest.raises(ResponseError):
+            client.ft().aggregate(aggregations.AggregateRequest("redis").limit(5, 0))
+
     @pytest.fixture
     def collect_index(self, client):
         """Enable the preview feature and index the shared fruit documents.
@@ -6183,36 +6213,79 @@ class TestHybridSearch(SearchTestsBase):
             timeout=10,
         )
 
-        expected_results = [
-            {
-                "description": b"red shoes",
-                "color": b"red",
-                "price": b"15",
-                "price_discount": b"13.5",
-            },
-            {
-                "description": b"red dress",
-                "color": b"red",
-                "price": b"17",
-                "price_discount": b"15.3",
-            },
-            {
-                "description": b"red shoes",
-                "color": b"red",
-                "price": b"16",
-                "price_discount": b"14.4",
-            },
-        ]
+        # The results fuse the tag match with a KNN ranking over random
+        # vectors, so their order is random; check each returned item instead.
+        expected_discounts = {
+            b"15": b"13.5",
+            b"16": b"14.4",
+            b"17": b"15.3",
+            b"18": b"16.2",
+        }
         if expects_resp2_shape(client) or expects_unified_shape(client):
             assert len(res.results) == 3
-            assert res.results == expected_results
             assert res.warnings == []
             assert res.execution_time > 0
+            assert any(item["color"] == b"red" for item in res.results)
+            for item in res.results:
+                assert item.keys() == {
+                    "description",
+                    "color",
+                    "price",
+                    "price_discount",
+                }
+                assert item["color"] == item["description"].split()[0]
+                assert item["price_discount"] == expected_discounts[item["price"]]
         elif expects_resp3_shape(client):
             assert len(res["results"]) == 3
-            assert res["results"] == expected_results
             assert res["warnings"] == []
             assert res["execution_time"] > 0
+            assert any(item["color"] == b"red" for item in res["results"])
+            for item in res["results"]:
+                assert item.keys() == {
+                    "description",
+                    "color",
+                    "price",
+                    "price_discount",
+                }
+                assert item["color"] == item["description"].split()[0]
+                assert item["price_discount"] == expected_discounts[item["price"]]
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.3.224")
+    def test_hybrid_search_query_with_zero_limit(self, client):
+        self._create_hybrid_search_index(client)
+        self._add_data_for_hybrid_search(client)
+
+        hybrid_query = HybridQuery(
+            HybridSearchQuery("@color:{red|green|orange|black}"),
+            HybridVsimQuery(
+                vector_field_name="@embedding",
+                vector_data="$vec",
+                vsim_search_method=VectorSearchMethods.KNN,
+                vsim_search_method_params={"K": 5},
+            ),
+        )
+        params = {"vec": np.array([1, 2, 7, 6], dtype=np.float32).tobytes()}
+
+        res = client.ft().hybrid_search(
+            query=hybrid_query,
+            post_processing=HybridPostProcessingConfig().limit(0, 0),
+            params_substitution=params,
+        )
+
+        if expects_resp3_shape(client):
+            assert res["results"] == []
+            assert res["total_results"] == 5
+        else:
+            assert res.results == []
+            assert res.total_results == 5
+
+        with pytest.raises(ResponseError):
+            client.ft().hybrid_search(
+                query=hybrid_query,
+                post_processing=HybridPostProcessingConfig().limit(5, 0),
+                params_substitution=params,
+            )
 
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.3.224")
@@ -6309,7 +6382,16 @@ class TestHybridSearch(SearchTestsBase):
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.3.224")
     @pytest.mark.timeout(60)
-    def test_hybrid_search_query_with_timeout(self, client):
+    def test_hybrid_search_query_with_timeout(self, request, stack_url):
+        # the server checks its 1 ms TIMEOUT only at checkpoints, so a slow runner
+        # can answer later than the default 5 s socket timeout
+        client = _get_client(
+            redis.Redis,
+            request,
+            decode_responses=True,
+            from_url=stack_url,
+            socket_timeout=30,
+        )
         self._create_hybrid_search_timeout_index(client)
         self._add_data_for_hybrid_search_timeout(client)
 
@@ -6476,9 +6558,272 @@ class TestHybridSearch(SearchTestsBase):
             assert res["results"] == expected_results
             assert res["warnings"] == []
 
+    @staticmethod
+    def _explain_score_text(tree, leaf_type):
+        # The explanation tree is nested lists of labels; check that every
+        # label is ``leaf_type`` and return them all as one text.
+        if isinstance(tree, list):
+            return " ".join(
+                TestHybridSearch._explain_score_text(item, leaf_type) for item in tree
+            )
+        assert isinstance(tree, leaf_type)
+        return tree.decode() if leaf_type is bytes else tree
+
+    @staticmethod
+    def _assert_explained_results(client, res, expected_keywords, pipeline=False):
+        # ``expected_keywords`` maps each expected key, in result order, to
+        # keywords its explanation must mention. The explanation text is the
+        # server's own, so only its shape and keywords are checked.
+        if pipeline and expects_resp2_shape(client):
+            # Legacy pipelines return the raw flat reply, which keeps the
+            # server's ``[score, tree]`` pair. The score is a string on a
+            # RESP2 wire and a double on a RESP3 wire. Pipelines don't apply
+            # ``NEVER_DECODE``, so the decoded client gets str labels.
+            reply = {str_if_bytes(k): v for k, v in zip(res[::2], res[1::2])}
+            results = [
+                {str_if_bytes(k): v for k, v in zip(row[::2], row[1::2])}
+                for row in reply["results"]
+            ]
+            wire_score_type = str if is_resp2_connection(client) else float
+            for result in results:
+                assert isinstance(result["score"][0], wire_score_type)
+            explained = [
+                [float(result["score"][0]), result["score"][1]] for result in results
+            ]
+            leaf_type = str
+        elif expects_resp3_shape(client):
+            # The native RESP3 shape keeps the server's ``[score, tree]``
+            # pair, with bytes labels outside a pipeline.
+            results = res["results"]
+            explained = [result["score"] for result in results]
+            leaf_type = str if pipeline else bytes
+        else:
+            results = res.results
+            for result in results:
+                assert set(result.keys()) == {
+                    "__key",
+                    "__score",
+                    "score",
+                    "score_explain",
+                }
+            explained = [
+                [result["score"], result["score_explain"]] for result in results
+            ]
+            leaf_type = str
+
+        assert [result["__key"] for result in results] == list(expected_keywords)
+        for result, (score, tree), keywords in zip(
+            results, explained, expected_keywords.values()
+        ):
+            assert isinstance(score, float)
+            assert score == pytest.approx(float(result["__score"]))
+            text = TestHybridSearch._explain_score_text(tree, leaf_type)
+            for keyword in ("final score", *keywords):
+                assert keyword in text, f"{keyword!r} not in {text!r}"
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.10.0")
+    def test_hybrid_search_query_with_explain_score(self, client):
+        # Create index and add data
+        self._create_hybrid_search_index(client)
+        self._add_data_for_hybrid_search(client, items_sets=1)
+
+        hybrid_query = HybridQuery(
+            HybridSearchQuery("@color:{red}"),
+            HybridVsimQuery(
+                vector_field_name="@embedding",
+                vector_data="$vec",
+                vsim_search_method=VectorSearchMethods.KNN,
+                vsim_search_method_params={"K": 3},
+            ),
+        )
+        combine_method = CombineResultsMethod(CombinationMethods.RRF, WINDOW=20)
+        params = {"vec": np.array([1, 2, 7, 8], dtype=np.float32).tobytes()}
+
+        res = client.ft().hybrid_search(
+            query=hybrid_query,
+            combine_method=combine_method,
+            params_substitution=params,
+            explain_score=True,
+        )
+
+        # item:0 and item:2 match both queries; item:1 is only a vector match.
+        self._assert_explained_results(
+            client,
+            res,
+            {
+                b"item:0": ("RRF", "text rank", "BM25", "KNN", "vector rank"),
+                b"item:2": ("RRF", "text rank", "BM25", "KNN", "vector rank"),
+                b"item:1": ("RRF", "no match", "KNN", "vector rank"),
+            },
+        )
+
+        # Without the flag the server sends no explanation.
+        res = client.ft().hybrid_search(
+            query=hybrid_query,
+            combine_method=combine_method,
+            params_substitution=params,
+        )
+
+        results = res["results"] if expects_resp3_shape(client) else res.results
+        assert [result["__key"] for result in results] == [
+            b"item:0",
+            b"item:2",
+            b"item:1",
+        ]
+        for result in results:
+            assert set(result.keys()) == {"__key", "__score"}
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.10.0")
+    def test_hybrid_search_query_with_explain_score_linear_range(self, client):
+        # Create index and add data
+        self._create_hybrid_search_index(client)
+        self._add_data_for_hybrid_search(client, items_sets=1)
+
+        res = client.ft().hybrid_search(
+            query=HybridQuery(
+                HybridSearchQuery("@color:{green}"),
+                HybridVsimQuery(
+                    vector_field_name="@embedding",
+                    vector_data="$vec",
+                    vsim_search_method=VectorSearchMethods.RANGE,
+                    vsim_search_method_params={"RADIUS": 5},
+                ),
+            ),
+            combine_method=CombineResultsMethod(
+                CombinationMethods.LINEAR, ALPHA=0.5, BETA=0.5
+            ),
+            params_substitution={
+                "vec": np.array([1, 2, 7, 8], dtype=np.float32).tobytes()
+            },
+            explain_score=True,
+        )
+
+        # item:1 matches both queries; item:0 is only a vector match.
+        self._assert_explained_results(
+            client,
+            res,
+            {
+                b"item:0": ("LINEAR", "no match", "RANGE", "radius"),
+                b"item:1": ("LINEAR", "BM25", "RANGE", "radius"),
+            },
+        )
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.10.0")
+    def test_hybrid_search_query_with_explain_score_and_groupby(self, client):
+        # Create index and add data
+        self._create_hybrid_search_index(client)
+        self._add_data_for_hybrid_search(client, items_sets=1)
+
+        postprocessing_config = HybridPostProcessingConfig()
+        postprocessing_config.load("@color")
+        postprocessing_config.group_by(["@color"], reducers.count())
+
+        with pytest.raises(ResponseError, match="EXPLAINSCORE"):
+            client.ft().hybrid_search(
+                query=HybridQuery(
+                    HybridSearchQuery("@color:{red}"),
+                    HybridVsimQuery(vector_field_name="@embedding", vector_data="$vec"),
+                ),
+                post_processing=postprocessing_config,
+                params_substitution={
+                    "vec": np.array([1, 2, 7, 8], dtype=np.float32).tobytes()
+                },
+                explain_score=True,
+            )
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.10.0")
+    def test_hybrid_search_query_with_explain_score_and_pipeline(self, client):
+        # Create index and add data
+        self._create_hybrid_search_index(client)
+        self._add_data_for_hybrid_search(client, items_sets=1)
+
+        p = client.ft().pipeline()
+        p.hybrid_search(
+            query=HybridQuery(
+                HybridSearchQuery("@color:{red}"),
+                HybridVsimQuery(
+                    vector_field_name="@embedding",
+                    vector_data="$vec",
+                    vsim_search_method=VectorSearchMethods.KNN,
+                    vsim_search_method_params={"K": 3},
+                ),
+            ),
+            combine_method=CombineResultsMethod(CombinationMethods.RRF, WINDOW=20),
+            params_substitution={
+                "vec": np.array([1, 2, 7, 8], dtype=np.float32).tobytes()
+            },
+            explain_score=True,
+        )
+        (res,) = p.execute()
+
+        # item:0 and item:2 match both queries; item:1 is only a vector match.
+        # The pipeline decodes the keys too.
+        self._assert_explained_results(
+            client,
+            res,
+            {
+                "item:0": ("RRF", "text rank", "BM25", "KNN", "vector rank"),
+                "item:2": ("RRF", "text rank", "BM25", "KNN", "vector rank"),
+                "item:1": ("RRF", "no match", "KNN", "vector rank"),
+            },
+            pipeline=True,
+        )
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.10.0")
+    def test_hybrid_search_query_with_explain_score_and_score_field(self, client):
+        # Create index and add data
+        self._create_hybrid_search_index(client)
+        self._add_data_for_hybrid_search(client, items_sets=1)
+
+        postprocessing_config = HybridPostProcessingConfig()
+        postprocessing_config.load("@price", "AS", "score")
+
+        res = client.ft().hybrid_search(
+            query=HybridQuery(
+                HybridSearchQuery("@color:{red}"),
+                HybridVsimQuery(vector_field_name="@embedding", vector_data="$vec"),
+            ),
+            post_processing=postprocessing_config,
+            params_substitution={
+                "vec": np.array([1, 2, 7, 8], dtype=np.float32).tobytes()
+            },
+            explain_score=True,
+        )
+
+        # The loaded field takes the ``score`` name, so the row keeps the
+        # document value as it is and gets no ``score_explain``.
+        results = res["results"] if expects_resp3_shape(client) else res.results
+        for result in results:
+            assert set(result.keys()) == {"score"}
+        assert sorted(result["score"] for result in results) == [
+            b"15",
+            b"15",
+            b"16",
+            b"17",
+            b"18",
+        ]
+
+    @pytest.mark.redismod
+    def test_hybrid_search_query_with_explain_score_and_cursor(self, client):
+        with pytest.raises(DataError, match="explain_score is not supported"):
+            client.ft().hybrid_search(
+                query=HybridQuery(
+                    HybridSearchQuery("@color:{red}"),
+                    HybridVsimQuery(vector_field_name="@embedding", vector_data="$vec"),
+                ),
+                cursor=HybridCursorQuery(count=5),
+                explain_score=True,
+            )
+
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.4")
     @skip_if_server_version_gte("8.11")
+    @skip_if_redis_enterprise()
     def test_hybrid_search_query_with_cursor(self, client):
         # Create index and add data
         self._create_hybrid_search_index(client)

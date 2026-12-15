@@ -4,7 +4,16 @@ import time
 import pytest
 import redis
 from redis.commands.timeseries.commands import TimeSeriesCommands
-from redis.commands.timeseries.info import TSInfo
+from redis.commands.timeseries.info import TSInfo, parse_info_unified
+from redis.commands.timeseries.utils import (
+    list_to_dict,
+    parse_m_get,
+    parse_m_get_resp3_to_resp2_legacy,
+    parse_m_range,
+    parse_m_range_resp3_to_resp2_legacy,
+    parse_m_range_unified,
+    parse_queryindex,
+)
 from redis.utils import SENTINEL
 
 from .conftest import (
@@ -234,8 +243,8 @@ def test_create_and_delete_rule(client):
     client.ts().add(1, time * 2, 1.5)
     assert round(client.ts().get(2)[1], 5) == 1.5
     info = client.ts().info(1)
-    if is_resp2_connection(client):
-        assert info.rules[0][1] == 100
+    if expects_resp2_shape(client):
+        assert info.rules[0][:2] == ["2", 100]
     else:
         assert info["rules"]["2"][0] == 100
 
@@ -849,6 +858,22 @@ def test_mrange_exclude_empty_with_groupby_raises(client):
 
 @pytest.mark.onlynoncluster
 @pytest.mark.redismod
+def test_mrange_groupby_requires_reduce(client):
+    # GROUPBY and REDUCE are all-or-nothing. This is validated client-side,
+    # so it does not require server support.
+    for cmd in (client.ts().mrange, client.ts().mrevrange):
+        with pytest.raises(
+            redis.DataError, match="groupby and reduce must be set together"
+        ):
+            cmd("-", 500, filters=["sensor=1"], groupby="type")
+        with pytest.raises(
+            redis.DataError, match="groupby and reduce must be set together"
+        ):
+            cmd("-", 500, filters=["sensor=1"], reduce="max")
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
 @skip_ifmodversion_lt("1.10.0", "timeseries")
 def test_multi_range_advanced(client):
     client.ts().create(1, labels={"Test": "This", "team": "ny"})
@@ -1314,10 +1339,140 @@ def test_info_resp3_bytes_keys():
 
 
 @pytest.mark.fixed_client
+def test_info_resp3_rules():
+    # Server-free: the RESP3 rules map must parse like the RESP2 list.
+    resp2 = TSInfo([b"rules", [[b"dst", 100, b"AVG", 0]], b"labels", []])
+    resp3 = TSInfo({b"rules": {b"dst": [100, b"AVG", 0]}, b"labels": {}})
+    for info in (resp2, resp3):
+        assert info.rules == [[b"dst", 100, b"AVG", 0]]
+    assert TSInfo({b"rules": {}, b"labels": {}}).rules == []
+
+
+@pytest.mark.fixed_client
+def test_info_unified_rules():
+    # Server-free: unified responses key the rules by destination on both wires.
+    resp2 = parse_info_unified([b"rules", [[b"dst", 100, b"AVG", 0]], b"labels", []])
+    resp3 = parse_info_unified({b"rules": {b"dst": [100, b"AVG", 0]}, b"labels": {}})
+    for info in (resp2, resp3):
+        assert info.rules == {b"dst": [100, b"AVG", 0]}
+    assert parse_info_unified([b"rules", [], b"labels", []]).rules == {}
+    assert parse_info_unified({b"rules": {}, b"labels": {}}).rules == {}
+
+
+@pytest.mark.fixed_client
 def test_info_resp3_keeps_null_labels():
     # Server-free: a decoded RESP3 map keeps a literal "null" label as is.
     info = TSInfo({"labels": {"null": "null", "currentLabel": "currentData"}})
     assert info.labels == {"null": "null", "currentLabel": "currentData"}
+
+
+@pytest.mark.fixed_client
+def test_info_resp2_keeps_null_labels():
+    # Server-free: the RESP2 path must match — a label literally named
+    # "null" (or with the value "null") stays "null" instead of None.
+    info = TSInfo(
+        [b"labels", [[b"region", b"null"], [b"env", b"prod"]], b"totalSamples", 0]
+    )
+    assert info.labels == {"region": "null", "env": "prod"}
+    assert list_to_dict([[b"region", b"null"]]) == {"region": "null"}
+
+
+@pytest.mark.fixed_client
+def test_queryindex_keeps_null_key_name():
+    # Server-free: a time series key literally named "null" stays "null".
+    assert parse_queryindex([b"null", b"cpu"]) == ["null", "cpu"]
+    assert parse_queryindex(None) == []
+    # Numeric key names keep the existing int coercion.
+    assert parse_queryindex([b"2"]) == [2]
+
+
+@pytest.mark.fixed_client
+def test_mget_mrange_keep_null_key_name():
+    # Server-free: a series key literally named "null" stays "null" in
+    # the MGET/MRANGE result dicts, on both wire formats.
+    assert parse_m_get([[b"null", [[b"region", b"null"]], []]]) == [
+        {"null": [{"region": "null"}, None, None]}
+    ]
+    assert parse_m_range([[b"null", [[b"region", b"null"]], []]]) == [
+        {"null": [{"region": "null"}, []]}
+    ]
+    assert parse_m_get_resp3_to_resp2_legacy({b"null": [{b"region": b"null"}, []]}) == [
+        {"null": [{"region": "null"}, None, None]}
+    ]
+    assert parse_m_range_resp3_to_resp2_legacy(
+        {b"null": [{b"region": b"null"}, [], [[1000, 1.5]]]}
+    ) == [{"null": [{"region": "null"}, [(1000, 1.5)]]}]
+
+
+@pytest.mark.fixed_client
+def test_mrange_unified_metadata_bytes_keys():
+    # Server-free: without decode_responses the RESP3 metadata map has bytes
+    # keys and values and must parse like the metadata built for RESP2.
+    resp2 = parse_m_range_unified(
+        [[b"t", [[b"sensor", b"a"]], [[1000, b"1.5"]]]], aggregation_type="avg"
+    )
+    resp3 = parse_m_range_unified(
+        {b"t": [{b"sensor": b"a"}, {b"aggregators": [b"avg"]}, [[1000, 1.5]]]}
+    )
+    for res in (resp2, resp3):
+        assert res == {
+            b"t": [{b"sensor": b"a"}, {"aggregators": ["avg"]}, [[1000, 1.5]]]
+        }
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
+@pytest.mark.parametrize("decode_responses", [True, False])
+def test_mrange_groupby_unified_metadata_matches_on_both_protocols(
+    request, stack_url, decode_responses
+):
+    results = {}
+    for protocol in (2, 3):
+        with _get_client(
+            redis.Redis,
+            request,
+            decode_responses=decode_responses,
+            from_url=stack_url,
+            protocol=protocol,
+            legacy_responses=False,
+        ) as r:
+            r.flushdb()
+            r.ts().create("t1", labels={"team": "ny"})
+            r.ts().create("t2", labels={"team": "ny"})
+            for i in range(4):
+                r.ts().add("t1", 1000 + i, i)
+                r.ts().add("t2", 1000 + i, i * 2)
+            results[protocol] = [
+                r.ts().mrange("-", "+", ["team=ny"], groupby="team", reduce="SUM"),
+                r.ts().mrevrange(
+                    "-",
+                    "+",
+                    ["team=ny"],
+                    aggregation_type="avg",
+                    bucket_size_msec=2,
+                    groupby="team",
+                    reduce="max",
+                ),
+                r.ts().mrange(
+                    "-",
+                    "+",
+                    ["team=ny"],
+                    with_labels=True,
+                    groupby="team",
+                    reduce="sum",
+                ),
+            ]
+
+    assert results[2] == results[3]
+    key = "team=ny" if decode_responses else b"team=ny"
+    labels = {"team": "ny"} if decode_responses else {b"team": b"ny"}
+    mrange, mrevrange, mrange_with_labels = results[2]
+    assert mrange[key][1] == {"reducers": ["sum"]}
+    assert mrevrange[key][1] == {"reducers": ["max"]}
+    # RESP2 reports the reducer and the sources as __reducer__ and
+    # __source__ labels; they must not leak into the unified labels.
+    assert mrange_with_labels[key][0] == labels
+    assert mrange_with_labels[key][1] == {"reducers": ["sum"]}
 
 
 @pytest.mark.redismod
@@ -1326,10 +1481,24 @@ def test_info_resp3_keeps_null_labels():
     "protocol", [pytest.param(2, id="resp2"), pytest.param(SENTINEL, id="default")]
 )
 def test_info_without_decode_responses(request, stack_url, protocol):
-    kwargs = {"decode_responses": False, "from_url": stack_url}
-    if protocol is not SENTINEL:
-        kwargs["protocol"] = protocol
-    client = _get_client(redis.Redis, request, **kwargs)
+    if protocol is SENTINEL:
+        # Built directly, because _get_client applies --protocol. An explicit
+        # protocol=3 returns the native RESP3 dict, not the default TSInfo.
+        client = redis.Redis.from_url(stack_url, decode_responses=False)
+
+        def teardown():
+            client.flushdb()
+            client.close()
+
+        request.addfinalizer(teardown)
+    else:
+        client = _get_client(
+            redis.Redis,
+            request,
+            decode_responses=False,
+            from_url=stack_url,
+            protocol=protocol,
+        )
     client.flushdb()
     client.ts().create(1, retention_msecs=5, labels={"currentLabel": "currentData"})
     client.ts().add(1, 1, 1.5)
@@ -1381,6 +1550,26 @@ def test_query_index(client):
     assert 2 == len(client.ts().queryindex(["Test=This"]))
     assert 1 == len(client.ts().queryindex(["Taste=That"]))
     assert_resp_response(client, client.ts().queryindex(["Taste=That"]), [2], ["2"])
+
+
+@pytest.mark.redismod
+@pytest.mark.onlynoncluster
+def test_null_key_and_label_on_server(client):
+    # Live: a series key and a label value literally named "null" stay
+    # "null" when read back with TS.INFO, TS.MGET and TS.QUERYINDEX
+    # (the JSON null mapping applies to values, not names).
+    client.ts().create("null", labels={"region": "null", "env": "prod"})
+    client.ts().add("null", 1, 1.0)
+    info = client.ts().info("null")
+    assert info["labels"] == {"region": "null", "env": "prod"}
+    assert client.ts().queryindex(["region=null"]) == ["null"]
+    res = client.ts().mget(["region=null"], with_labels=True)
+    assert_resp_response(
+        client,
+        res,
+        [{"null": [{"region": "null", "env": "prod"}, 1, 1.0]}],
+        {"null": [{"region": "null", "env": "prod"}, [1, 1.0]]},
+    )
 
 
 @pytest.mark.redismod

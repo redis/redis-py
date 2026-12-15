@@ -1,7 +1,9 @@
 import random
 import weakref
-from typing import Optional, Union
+from typing import Any, Iterable, Mapping, Optional, Sequence, Tuple, Type, Union
 
+from redis._parsers.base import DEMOTED_MASTER_UNBLOCKED_ERROR
+from redis.backoff import NoBackoff
 from redis.client import Redis
 from redis.commands import SentinelCommands
 from redis.connection import Connection, ConnectionPool, SSLConnection
@@ -11,11 +13,9 @@ from redis.exceptions import (
     ResponseError,
     TimeoutError,
 )
+from redis.retry import Retry
+from redis.typing import EncodableT
 from redis.utils import SENTINEL
-
-DEMOTED_MASTER_UNBLOCKED_ERROR = (
-    "UNBLOCKED force unblock from blocking operation, instance state changed"
-)
 
 
 class MasterNotFoundError(ConnectionError):
@@ -46,6 +46,10 @@ class SentinelManagedConnection(Connection):
         return s
 
     def connect_to(self, address):
+        if self._sock is not None and (self.host, self.port) != tuple(address):
+            # An auth error kept the socket of another address. Moving on to
+            # this one, such as the next replica, needs a socket of its own.
+            self.disconnect()
         self.host, self.port = address
 
         self.connect_check_health(
@@ -54,8 +58,11 @@ class SentinelManagedConnection(Connection):
         )
 
     def _connect_retry(self):
-        if self._sock:
+        if self._sock is not None and not self._needs_auth:
             return  # already connected
+        # After an auth error the socket is kept. Sentinel still picks the
+        # address: connect_to() runs the handshake again on the kept socket
+        # only when the address is the same, and opens a new socket otherwise.
         if self.connection_pool.is_master:
             self.connect_to(self.connection_pool.get_master_address())
         else:
@@ -76,13 +83,22 @@ class SentinelManagedConnection(Connection):
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error: Optional[bool] = True,
         push_request: Optional[bool] = False,
+        _block_time: Optional[float] = None,
     ):
         try:
+            if _block_time is None:
+                return super().read_response(
+                    disable_decoding=disable_decoding,
+                    timeout=timeout,
+                    disconnect_on_error=disconnect_on_error,
+                    push_request=push_request,
+                )
             return super().read_response(
                 disable_decoding=disable_decoding,
                 timeout=timeout,
                 disconnect_on_error=disconnect_on_error,
                 push_request=push_request,
+                _block_time=_block_time,
             )
         except ReadOnlyError:
             if self.connection_pool.is_master:
@@ -103,7 +119,7 @@ class SentinelManagedConnection(Connection):
                 # this error and closes the connection, as when Sentinel runs
                 # a coordinated failover. Same meaning as the ReadOnlyError
                 # above: re-query Sentinel on the next connect() attempt.
-                self.disconnect()
+                self.disconnect(error=e)
                 raise ConnectionError("The previous master is now a slave")
             raise
 
@@ -260,7 +276,11 @@ class Sentinel(SentinelCommands):
     connecting to sentinel instances. Any argument that can be passed to
     a normal Redis connection can be specified here. If ``sentinel_kwargs`` is
     not specified, any socket_timeout and socket_keepalive options specified
-    in ``connection_kwargs`` will be used.
+    in ``connection_kwargs`` will be used. Unless ``sentinel_kwargs`` contains
+    ``retry``, the sentinel clients don't retry a failed command (or retry it
+    once when ``retry_on_timeout`` or ``retry_on_error`` is set), since master
+    discovery already moves on to the next sentinel; pass a ``Retry`` object
+    as ``retry`` to use another policy.
 
     ``connection_kwargs`` are keyword arguments that will be used when
     establishing a connection to a Redis server.
@@ -268,18 +288,30 @@ class Sentinel(SentinelCommands):
 
     def __init__(
         self,
-        sentinels,
-        min_other_sentinels=0,
-        sentinel_kwargs=None,
-        force_master_ip=None,
-        **connection_kwargs,
-    ):
+        sentinels: Iterable[Tuple[str, int]],
+        min_other_sentinels: int = 0,
+        sentinel_kwargs: Mapping[str, Any] | None = None,
+        force_master_ip: str | None = None,
+        **connection_kwargs: Any,
+    ) -> None:
         # if sentinel_kwargs isn't defined, use the socket_* options from
         # connection_kwargs
         if sentinel_kwargs is None:
             sentinel_kwargs = {
                 k: v for k, v in connection_kwargs.items() if k.startswith("socket_")
             }
+        else:
+            sentinel_kwargs = dict(sentinel_kwargs)
+        if "retry" not in sentinel_kwargs:
+            # Master discovery already moves on to the next sentinel when one
+            # fails, so the client's default retry policy would only multiply
+            # the timeout of an unreachable sentinel. Keep the connection-level
+            # behaviour instead: no retries, or a single one when
+            # retry_on_timeout or retry_on_error is set.
+            retry_once = sentinel_kwargs.get("retry_on_timeout") or sentinel_kwargs.get(
+                "retry_on_error"
+            )
+            sentinel_kwargs["retry"] = Retry(NoBackoff(), 1 if retry_once else 0)
         self.sentinel_kwargs = sentinel_kwargs
 
         self.sentinels = [
@@ -364,7 +396,7 @@ class Sentinel(SentinelCommands):
             return False
         return True
 
-    def discover_master(self, service_name):
+    def discover_master(self, service_name: str):
         """
         Asks sentinel servers for the Redis master's address corresponding
         to the service labeled ``service_name``.
@@ -376,8 +408,12 @@ class Sentinel(SentinelCommands):
         for sentinel_no, sentinel in enumerate(self.sentinels):
             try:
                 masters = sentinel.sentinel_masters()
-            except (ConnectionError, TimeoutError) as e:
-                collected_errors.append(f"{sentinel} - {e!r}")
+            except (ConnectionError, ResponseError, TimeoutError) as e:
+                # repr() names only the class; str() keeps the reply text
+                error = f"{sentinel} - {e!r}"
+                if str(e):
+                    error += f": {e}"
+                collected_errors.append(error)
                 continue
             state = masters.get(service_name)
             if state and self.check_master_state(state, service_name):
@@ -416,7 +452,9 @@ class Sentinel(SentinelCommands):
         """
         return self.filter_slaves(replicas)
 
-    def discover_slaves(self, service_name):
+    def discover_slaves(
+        self, service_name: str
+    ) -> Sequence[Tuple[EncodableT, EncodableT]]:
         "Returns a list of alive slaves for service ``service_name``"
         for sentinel in self.sentinels:
             try:
@@ -428,7 +466,9 @@ class Sentinel(SentinelCommands):
                 return slaves
         return []
 
-    def discover_replicas(self, service_name):
+    def discover_replicas(
+        self, service_name: str
+    ) -> Sequence[Tuple[EncodableT, EncodableT]]:
         """Returns a list of alive replicas for service ``service_name``.
 
         This is an alias for :py:meth:`discover_slaves`,
@@ -438,9 +478,9 @@ class Sentinel(SentinelCommands):
 
     def master_for(
         self,
-        service_name,
-        redis_class=Redis,
-        connection_pool_class=SentinelConnectionPool,
+        service_name: str,
+        redis_class: Type[Redis] = Redis,
+        connection_pool_class: Type[SentinelConnectionPool] = SentinelConnectionPool,
         **kwargs,
     ):
         """
@@ -488,9 +528,9 @@ class Sentinel(SentinelCommands):
 
     def slave_for(
         self,
-        service_name,
-        redis_class=Redis,
-        connection_pool_class=SentinelConnectionPool,
+        service_name: str,
+        redis_class: Type[Redis] = Redis,
+        connection_pool_class: Type[SentinelConnectionPool] = SentinelConnectionPool,
         **kwargs,
     ):
         """
@@ -531,9 +571,9 @@ class Sentinel(SentinelCommands):
 
     def replica_for(
         self,
-        service_name,
-        redis_class=Redis,
-        connection_pool_class=SentinelConnectionPool,
+        service_name: str,
+        redis_class: Type[Redis] = Redis,
+        connection_pool_class: Type[SentinelConnectionPool] = SentinelConnectionPool,
         **kwargs,
     ):
         """

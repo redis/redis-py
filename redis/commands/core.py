@@ -85,6 +85,7 @@ from redis.typing import (
     XPendingRangeResponse,
     XReadGroupResponse,
     XReadResponse,
+    ZMoveResponse,
     ZMPopResponse,
     ZRandMemberResponse,
     ZScanResponse,
@@ -92,6 +93,8 @@ from redis.typing import (
     ZSetRangeResponse,
 )
 from redis.utils import (
+    _datetime_to_unix_ms,
+    _timedelta_to_ms,
     experimental_args,
     experimental_method,
     extract_expire_flags,
@@ -435,6 +438,18 @@ class ACLCommands(CommandsProtocol):
                   access to all keys while ``'cache:*'`` grants access to all keys that
                   are prefixed with ``cache:``.
                   `keys` should not be prefixed with a ``'~'``.
+            selectors: A list of ``(command, key)`` tuples, each added as one
+                       selector. `command` must be prefixed with a '+' to add or
+                       a '-' to remove the command permission, on keys matching
+                       `key`. A ``'~'`` is prepended to `key` unless it
+                       already starts with ``'~'`` or ``'%'``.
+                       Both values are joined into a single selector string,
+                       ``(command key)``, which the server splits on whitespace
+                       and applies token by token. Several commands or key
+                       patterns can therefore be packed into one tuple, e.g.
+                       ``("+get +set", "~app:*")``, but any whitespace in either
+                       value starts a new rule. Do not build these fields from
+                       unvalidated input such as a tenant or user name.
             reset: Indicates whether the user should be fully reset prior to applying
                    the new ACL. Setting this to `True` will remove all existing
                    passwords, flags, and privileges from the user and then apply the
@@ -1746,6 +1761,9 @@ class ManagementCommands(CommandsProtocol):
 
         For more information, see https://redis.io/commands/info
         """
+        from redis.client import NEVER_DECODE
+
+        kwargs[NEVER_DECODE] = []
         if section is None:
             return self.execute_command("INFO", **kwargs)
         else:
@@ -2497,6 +2515,111 @@ class ManagementCommands(CommandsProtocol):
         """
         return self.execute_command("HOTKEYS GET", **kwargs)
 
+    @overload
+    def backup_start(self: SyncClientProtocol, **kwargs) -> bytes | str: ...
+
+    @overload
+    def backup_start(self: AsyncClientProtocol, **kwargs) -> Awaitable[bytes | str]: ...
+
+    def backup_start(self, **kwargs) -> (bytes | str) | Awaitable[bytes | str]:
+        """
+        Start a new backup into the directory set by the ``backupdirname``
+        configuration (a subdirectory of the Redis working directory).
+        The backup directory must be empty, and only one backup can be in
+        progress at a time.
+
+        Poll :meth:`backup_status` until the state is ``incrementing``,
+        then call :meth:`backup_seal` to freeze the backup files.
+
+        For more information, see https://redis.io/commands/backup-start
+        """
+        return self.execute_command("BACKUP START", **kwargs)
+
+    @overload
+    def backup_status(self: SyncClientProtocol, **kwargs) -> dict[str | bytes, Any]: ...
+
+    @overload
+    def backup_status(
+        self: AsyncClientProtocol, **kwargs
+    ) -> Awaitable[dict[str | bytes, Any]]: ...
+
+    def backup_status(
+        self, **kwargs
+    ) -> dict[str | bytes, Any] | Awaitable[dict[str | bytes, Any]]:
+        """
+        Return the state of the current backup as a dict with the keys
+        ``state`` (one of ``idle``, ``pending``, ``snapshotting``,
+        ``incrementing``, ``sealed`` or ``failed``), ``error``,
+        ``start_time`` and ``end_time``.
+
+        For more information, see https://redis.io/commands/backup-status
+        """
+        return self.execute_command("BACKUP STATUS", **kwargs)
+
+    @overload
+    def backup_list(self: SyncClientProtocol, **kwargs) -> list[bytes | str]: ...
+
+    @overload
+    def backup_list(
+        self: AsyncClientProtocol, **kwargs
+    ) -> Awaitable[list[bytes | str]]: ...
+
+    def backup_list(self, **kwargs) -> list[bytes | str] | Awaitable[list[bytes | str]]:
+        """
+        Return the absolute paths of the backup files pinned so far: the base
+        file while the backup is in progress, and the base, incremental and
+        manifest files once it is sealed.
+
+        For more information, see https://redis.io/commands/backup-list
+        """
+        return self.execute_command("BACKUP LIST", **kwargs)
+
+    @overload
+    def backup_seal(self: SyncClientProtocol, **kwargs) -> bytes | str: ...
+
+    @overload
+    def backup_seal(self: AsyncClientProtocol, **kwargs) -> Awaitable[bytes | str]: ...
+
+    def backup_seal(self, **kwargs) -> (bytes | str) | Awaitable[bytes | str]:
+        """
+        Freeze the current backup. After this, the files returned by
+        :meth:`backup_list` are complete and will not change, so they can be
+        copied elsewhere.
+
+        For more information, see https://redis.io/commands/backup-seal
+        """
+        return self.execute_command("BACKUP SEAL", **kwargs)
+
+    @overload
+    def backup_abort(self: SyncClientProtocol, **kwargs) -> bytes | str: ...
+
+    @overload
+    def backup_abort(self: AsyncClientProtocol, **kwargs) -> Awaitable[bytes | str]: ...
+
+    def backup_abort(self, **kwargs) -> (bytes | str) | Awaitable[bytes | str]:
+        """
+        Cancel a backup that has not been sealed yet.
+
+        For more information, see https://redis.io/commands/backup-abort
+        """
+        return self.execute_command("BACKUP ABORT", **kwargs)
+
+    @overload
+    def backup_cleanup(self: SyncClientProtocol, **kwargs) -> bytes | str: ...
+
+    @overload
+    def backup_cleanup(
+        self: AsyncClientProtocol, **kwargs
+    ) -> Awaitable[bytes | str]: ...
+
+    def backup_cleanup(self, **kwargs) -> (bytes | str) | Awaitable[bytes | str]:
+        """
+        Remove the files of a sealed backup and return to the ``idle`` state.
+
+        For more information, see https://redis.io/commands/backup-cleanup
+        """
+        return self.execute_command("BACKUP CLEANUP", **kwargs)
+
 
 class AsyncManagementCommands(ManagementCommands):
     async def command_info(self, **kwargs) -> None:
@@ -2858,6 +2981,65 @@ class BasicKeyCommands(CommandsProtocol):
         if mode is not None:
             params.append(mode)
         return self.execute_command("BITPOS", *params, keys=[key])
+
+    @overload
+    def bitrangeintarray(
+        self: SyncClientProtocol,
+        key: KeyT,
+        start: int,
+        end: int,
+        mode: str | None = None,
+        limit: int | None = None,
+        zeros: bool = False,
+    ) -> list[int]: ...
+
+    @overload
+    def bitrangeintarray(
+        self: AsyncClientProtocol,
+        key: KeyT,
+        start: int,
+        end: int,
+        mode: str | None = None,
+        limit: int | None = None,
+        zeros: bool = False,
+    ) -> Awaitable[list[int]]: ...
+
+    def bitrangeintarray(
+        self,
+        key: KeyT,
+        start: int,
+        end: int,
+        mode: str | None = None,
+        limit: int | None = None,
+        zeros: bool = False,
+    ) -> list[int] | Awaitable[list[int]]:
+        """
+        Return the offsets of the set bits in the value of ``key``, in
+        ascending order, between ``start`` and ``end`` inclusive. The range is
+        interpreted as in BITCOUNT, with negative indexes counted from the end.
+        ``mode`` is ``"BYTE"`` or ``"BIT"`` (case-insensitive) and sets
+        whether ``start`` and ``end`` count bytes or bits. When ``mode`` is
+        not set, the server uses ``"BYTE"``. Any other value is rejected by
+        the server. The returned offsets are bit offsets in both modes.
+
+        ``limit`` returns only the lowest ``limit`` offsets of the range.
+        In byte mode the server completes the byte that holds the last
+        offset, so the reply can hold up to 7 offsets more than ``limit``.
+        ``limit=0`` returns an empty list.
+
+        ``zeros`` returns the offsets of the clear bits instead. Unlike
+        BITPOS, no clear bits are assumed past the end of the value.
+
+        For more information, see https://redis.io/commands/bitrangeintarray
+        """
+        params = [key, start, end]
+        if mode is not None:
+            params.append(mode)
+        if limit is not None:
+            params.extend(["LIMIT", limit])
+        if zeros:
+            params.append("ZEROS")
+        return self.execute_command("BITRANGEINTARRAY", *params, keys=[key])
 
     @overload
     def copy(
@@ -4081,7 +4263,7 @@ class BasicKeyCommands(CommandsProtocol):
         For more information, see https://redis.io/commands/pexpire
         """
         if isinstance(time, datetime.timedelta):
-            time = int(time.total_seconds() * 1000)
+            time = _timedelta_to_ms(time)
 
         exp_option = list()
         if nx:
@@ -4139,7 +4321,7 @@ class BasicKeyCommands(CommandsProtocol):
         For more information, see https://redis.io/commands/pexpireat
         """
         if isinstance(when, datetime.datetime):
-            when = int(when.timestamp() * 1000)
+            when = _datetime_to_unix_ms(when)
         exp_option = list()
         if nx:
             exp_option.append("NX")
@@ -4187,7 +4369,7 @@ class BasicKeyCommands(CommandsProtocol):
         For more information, see https://redis.io/commands/psetex
         """
         if isinstance(time_ms, datetime.timedelta):
-            time_ms = int(time_ms.total_seconds() * 1000)
+            time_ms = _timedelta_to_ms(time_ms)
         return self.execute_command("PSETEX", name, time_ms, value)
 
     @overload
@@ -6542,6 +6724,16 @@ class AsyncScanCommands(ScanCommands):
                 yield d
 
 
+class SetDataPersistOptions(Enum):
+    # add each provided member only if none of them
+    # already exists.
+    MNX = "MNX"
+
+    # add each provided member only if all of them
+    # already exist.
+    MXX = "MXX"
+
+
 class SetCommands(CommandsProtocol):
     """
     Redis commands for Set data type.
@@ -6939,6 +7131,627 @@ class SetCommands(CommandsProtocol):
         args = list_or_args(keys, args)
         return self.execute_command("SUNIONSTORE", dest, *args)
 
+    @overload
+    def saddex(
+        self: SyncClientProtocol,
+        name: KeyT,
+        *members: FieldT,
+        ex: ExpiryT | str | None = None,
+        px: ExpiryT | str | None = None,
+        exat: AbsExpiryT | None = None,
+        pxat: AbsExpiryT | None = None,
+        data_persist_option: SetDataPersistOptions | None = None,
+        keepttl: bool = False,
+    ) -> int: ...
+
+    @overload
+    def saddex(
+        self: AsyncClientProtocol,
+        name: KeyT,
+        *members: FieldT,
+        ex: ExpiryT | str | None = None,
+        px: ExpiryT | str | None = None,
+        exat: AbsExpiryT | None = None,
+        pxat: AbsExpiryT | None = None,
+        data_persist_option: SetDataPersistOptions | None = None,
+        keepttl: bool = False,
+    ) -> Awaitable[int]: ...
+
+    def saddex(
+        self,
+        name: KeyT,
+        *members: FieldT,
+        ex: ExpiryT | str | None = None,
+        px: ExpiryT | str | None = None,
+        exat: AbsExpiryT | None = None,
+        pxat: AbsExpiryT | None = None,
+        data_persist_option: SetDataPersistOptions | None = None,
+        keepttl: bool = False,
+    ) -> int | Awaitable[int]:
+        """
+        Add ``members`` to set ``name``, optionally setting an expiration time
+        on every member in the command.
+
+        ``ex`` sets an expire flag on ``members`` for ``ex`` seconds.
+
+        ``px`` sets an expire flag on ``members`` for ``px`` milliseconds.
+
+        ``ex`` and ``px`` also accept digit-only strings, such as ``"60"``
+        and ``"500"``, respectively.
+
+        ``exat`` sets an expire flag on ``members`` at ``exat`` seconds,
+            specified in unix time.
+
+        ``pxat`` sets an expire flag on ``members`` at ``pxat`` milliseconds,
+            specified in unix time.
+
+        ``data_persist_option`` can be set to ``MNX`` or ``MXX`` to control the
+            behavior of the command.
+            ``MNX`` will add the members only if none of them already exists.
+            ``MXX`` will add the members only if all of them already exist.
+            A logically expired member does not exist.
+
+        ``keepttl`` if True, retain the time to live associated with the
+            members that already exist. Without any expiration option, the
+            expiration of an existing member is discarded.
+
+        Returns ``1`` if at least one member was added, updated or deleted, and
+        ``0`` otherwise, for example when the ``MNX`` or ``MXX`` condition was
+        not met. ``1`` does not mean that the members exist: an expiration time
+        in the past removes the members that exist and adds none.
+
+        Available since Redis 8.12
+        For more information, see https://redis.io/commands/saddex
+        """
+        if not at_most_one_value_set(
+            (
+                ex is not None,
+                px is not None,
+                exat is not None,
+                pxat is not None,
+                keepttl,
+            )
+        ):
+            raise DataError(
+                "``ex``, ``px``, ``exat``, ``pxat``, "
+                "and ``keepttl`` are mutually exclusive."
+            )
+
+        exp_options: list[EncodableT] = extract_expire_flags(ex, px, exat, pxat)
+        if data_persist_option:
+            exp_options.append(data_persist_option.value)
+
+        if keepttl:
+            exp_options.append("KEEPTTL")
+
+        return self.execute_command(
+            "SADDEX", name, *exp_options, "MEMBERS", len(members), *members
+        )
+
+    @overload
+    def sexpire(
+        self: SyncClientProtocol,
+        name: KeyT,
+        seconds: ExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> list[int]: ...
+
+    @overload
+    def sexpire(
+        self: AsyncClientProtocol,
+        name: KeyT,
+        seconds: ExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> Awaitable[list[int]]: ...
+
+    def sexpire(
+        self,
+        name: KeyT,
+        seconds: ExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> list[int] | Awaitable[list[int]]:
+        """
+        Sets or updates the expiration time for members within a set key, using
+        relative time in seconds.
+
+        If a member already has an expiration time, the behavior of the update can
+        be controlled using the `nx`, `xx`, `gt`, and `lt` parameters. A member
+        without an expiration time counts as one that never expires.
+
+        The return value provides detailed information about the outcome for each
+        member.
+
+        Available since Redis 8.12
+        For more information, see https://redis.io/commands/sexpire
+
+        Args:
+            name: The name of the set key.
+            seconds: Expiration time in seconds, relative. Can be an integer, or a
+                     Python `timedelta` object.
+            members: List of members within the set to apply the expiration time to.
+            nx: Set expiry only when the member has no expiry.
+            xx: Set expiry only when the member has an existing expiry.
+            gt: Set expiry only when the new expiry is greater than the current one.
+            lt: Set expiry only when the new expiry is less than the current one.
+
+        Returns:
+            Returns a list which contains for each member in the request:
+                - `-2` if the member does not exist, or if the key does not exist.
+                - `0` if the specified NX | XX | GT | LT condition was not met.
+                - `1` if the expiration time was set or updated.
+                - `2` if the member was deleted because the specified expiration
+                  time is in the past.
+        """
+        if nx + xx + gt + lt > 1:
+            raise ValueError("Only one of 'nx', 'xx', 'gt', 'lt' can be specified.")
+
+        if isinstance(seconds, datetime.timedelta):
+            seconds = int(seconds.total_seconds())
+
+        options = []
+        if nx:
+            options.append("NX")
+        if xx:
+            options.append("XX")
+        if gt:
+            options.append("GT")
+        if lt:
+            options.append("LT")
+
+        return self.execute_command(
+            "SEXPIRE", name, seconds, *options, "MEMBERS", len(members), *members
+        )
+
+    @overload
+    def spexpire(
+        self: SyncClientProtocol,
+        name: KeyT,
+        milliseconds: ExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> list[int]: ...
+
+    @overload
+    def spexpire(
+        self: AsyncClientProtocol,
+        name: KeyT,
+        milliseconds: ExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> Awaitable[list[int]]: ...
+
+    def spexpire(
+        self,
+        name: KeyT,
+        milliseconds: ExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> list[int] | Awaitable[list[int]]:
+        """
+        Sets or updates the expiration time for members within a set key, using
+        relative time in milliseconds.
+
+        If a member already has an expiration time, the behavior of the update can
+        be controlled using the `nx`, `xx`, `gt`, and `lt` parameters. A member
+        without an expiration time counts as one that never expires.
+
+        The return value provides detailed information about the outcome for each
+        member.
+
+        Available since Redis 8.12
+        For more information, see https://redis.io/commands/spexpire
+
+        Args:
+            name: The name of the set key.
+            milliseconds: Expiration time in milliseconds, relative. Can be an
+                          integer, or a Python `timedelta` object.
+            members: List of members within the set to apply the expiration time to.
+            nx: Set expiry only when the member has no expiry.
+            xx: Set expiry only when the member has an existing expiry.
+            gt: Set expiry only when the new expiry is greater than the current one.
+            lt: Set expiry only when the new expiry is less than the current one.
+
+        Returns:
+            Returns a list which contains for each member in the request:
+                - `-2` if the member does not exist, or if the key does not exist.
+                - `0` if the specified NX | XX | GT | LT condition was not met.
+                - `1` if the expiration time was set or updated.
+                - `2` if the member was deleted because the specified expiration
+                  time is in the past.
+        """
+        if nx + xx + gt + lt > 1:
+            raise ValueError("Only one of 'nx', 'xx', 'gt', 'lt' can be specified.")
+
+        if isinstance(milliseconds, datetime.timedelta):
+            milliseconds = _timedelta_to_ms(milliseconds)
+
+        options = []
+        if nx:
+            options.append("NX")
+        if xx:
+            options.append("XX")
+        if gt:
+            options.append("GT")
+        if lt:
+            options.append("LT")
+
+        return self.execute_command(
+            "SPEXPIRE", name, milliseconds, *options, "MEMBERS", len(members), *members
+        )
+
+    @overload
+    def sexpireat(
+        self: SyncClientProtocol,
+        name: KeyT,
+        unix_time_seconds: AbsExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> list[int]: ...
+
+    @overload
+    def sexpireat(
+        self: AsyncClientProtocol,
+        name: KeyT,
+        unix_time_seconds: AbsExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> Awaitable[list[int]]: ...
+
+    def sexpireat(
+        self,
+        name: KeyT,
+        unix_time_seconds: AbsExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> list[int] | Awaitable[list[int]]:
+        """
+        Sets or updates the expiration time for members within a set key, using an
+        absolute Unix timestamp in seconds.
+
+        If a member already has an expiration time, the behavior of the update can
+        be controlled using the `nx`, `xx`, `gt`, and `lt` parameters. A member
+        without an expiration time counts as one that never expires.
+
+        The return value provides detailed information about the outcome for each
+        member.
+
+        Available since Redis 8.12
+        For more information, see https://redis.io/commands/sexpireat
+
+        Args:
+            name: The name of the set key.
+            unix_time_seconds: Expiration time as Unix timestamp in seconds. Can be
+                               an integer or a Python `datetime` object.
+            members: List of members within the set to apply the expiration time to.
+            nx: Set expiry only when the member has no expiry.
+            xx: Set expiry only when the member has an existing expiry.
+            gt: Set expiry only when the new expiry is greater than the current one.
+            lt: Set expiry only when the new expiry is less than the current one.
+
+        Returns:
+            Returns a list which contains for each member in the request:
+                - `-2` if the member does not exist, or if the key does not exist.
+                - `0` if the specified NX | XX | GT | LT condition was not met.
+                - `1` if the expiration time was set or updated.
+                - `2` if the member was deleted because the specified expiration
+                  time is in the past.
+        """
+        if nx + xx + gt + lt > 1:
+            raise ValueError("Only one of 'nx', 'xx', 'gt', 'lt' can be specified.")
+
+        if isinstance(unix_time_seconds, datetime.datetime):
+            unix_time_seconds = int(unix_time_seconds.timestamp())
+
+        options = []
+        if nx:
+            options.append("NX")
+        if xx:
+            options.append("XX")
+        if gt:
+            options.append("GT")
+        if lt:
+            options.append("LT")
+
+        return self.execute_command(
+            "SEXPIREAT",
+            name,
+            unix_time_seconds,
+            *options,
+            "MEMBERS",
+            len(members),
+            *members,
+        )
+
+    @overload
+    def spexpireat(
+        self: SyncClientProtocol,
+        name: KeyT,
+        unix_time_milliseconds: AbsExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> list[int]: ...
+
+    @overload
+    def spexpireat(
+        self: AsyncClientProtocol,
+        name: KeyT,
+        unix_time_milliseconds: AbsExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> Awaitable[list[int]]: ...
+
+    def spexpireat(
+        self,
+        name: KeyT,
+        unix_time_milliseconds: AbsExpiryT,
+        *members: FieldT,
+        nx: bool = False,
+        xx: bool = False,
+        gt: bool = False,
+        lt: bool = False,
+    ) -> list[int] | Awaitable[list[int]]:
+        """
+        Sets or updates the expiration time for members within a set key, using an
+        absolute Unix timestamp in milliseconds.
+
+        If a member already has an expiration time, the behavior of the update can
+        be controlled using the `nx`, `xx`, `gt`, and `lt` parameters. A member
+        without an expiration time counts as one that never expires.
+
+        The return value provides detailed information about the outcome for each
+        member.
+
+        Available since Redis 8.12
+        For more information, see https://redis.io/commands/spexpireat
+
+        Args:
+            name: The name of the set key.
+            unix_time_milliseconds: Expiration time as Unix timestamp in
+                                    milliseconds. Can be an integer or a Python
+                                    `datetime` object.
+            members: List of members within the set to apply the expiration time to.
+            nx: Set expiry only when the member has no expiry.
+            xx: Set expiry only when the member has an existing expiry.
+            gt: Set expiry only when the new expiry is greater than the current one.
+            lt: Set expiry only when the new expiry is less than the current one.
+
+        Returns:
+            Returns a list which contains for each member in the request:
+                - `-2` if the member does not exist, or if the key does not exist.
+                - `0` if the specified NX | XX | GT | LT condition was not met.
+                - `1` if the expiration time was set or updated.
+                - `2` if the member was deleted because the specified expiration
+                  time is in the past.
+        """
+        if nx + xx + gt + lt > 1:
+            raise ValueError("Only one of 'nx', 'xx', 'gt', 'lt' can be specified.")
+
+        if isinstance(unix_time_milliseconds, datetime.datetime):
+            unix_time_milliseconds = _datetime_to_unix_ms(unix_time_milliseconds)
+
+        options = []
+        if nx:
+            options.append("NX")
+        if xx:
+            options.append("XX")
+        if gt:
+            options.append("GT")
+        if lt:
+            options.append("LT")
+
+        return self.execute_command(
+            "SPEXPIREAT",
+            name,
+            unix_time_milliseconds,
+            *options,
+            "MEMBERS",
+            len(members),
+            *members,
+        )
+
+    @overload
+    def spersist(
+        self: SyncClientProtocol, name: KeyT, *members: FieldT
+    ) -> list[int]: ...
+
+    @overload
+    def spersist(
+        self: AsyncClientProtocol, name: KeyT, *members: FieldT
+    ) -> Awaitable[list[int]]: ...
+
+    def spersist(
+        self, name: KeyT, *members: FieldT
+    ) -> list[int] | Awaitable[list[int]]:
+        """
+        Removes the expiration time for each specified member in a set.
+
+        Available since Redis 8.12
+        For more information, see https://redis.io/commands/spersist
+
+        Args:
+            name: The name of the set key.
+            members: A list of members within the set from which to remove the
+                     expiration time.
+
+        Returns:
+            Returns a list which contains for each member in the request:
+                - `-2` if the member does not exist, or if the key does not exist.
+                - `-1` if the member exists but has no associated expiration time.
+                - `1` if the expiration time was successfully removed from the
+                  member.
+        """
+        return self.execute_command("SPERSIST", name, "MEMBERS", len(members), *members)
+
+    @overload
+    def sexpiretime(
+        self: SyncClientProtocol, name: KeyT, *members: FieldT
+    ) -> list[int]: ...
+
+    @overload
+    def sexpiretime(
+        self: AsyncClientProtocol, name: KeyT, *members: FieldT
+    ) -> Awaitable[list[int]]: ...
+
+    def sexpiretime(
+        self, name: KeyT, *members: FieldT
+    ) -> list[int] | Awaitable[list[int]]:
+        """
+        Returns the expiration times of set members as Unix timestamps in seconds,
+        rounded up to the next second.
+
+        Available since Redis 8.12
+        For more information, see https://redis.io/commands/sexpiretime
+
+        Args:
+            name: The set key.
+            members: A list of members within the set for which to get the
+                     expiration time.
+
+        Returns:
+            Returns a list which contains for each member in the request:
+                - `-2` if the member does not exist, or if the key does not exist.
+                - `-1` if the member exists but has no associated expire time.
+                - A positive integer representing the expiration Unix timestamp in
+                  seconds, if the member has an associated expiration time.
+        """
+        return self.execute_command(
+            "SEXPIRETIME", name, "MEMBERS", len(members), *members, keys=[name]
+        )
+
+    @overload
+    def spexpiretime(
+        self: SyncClientProtocol, name: KeyT, *members: FieldT
+    ) -> list[int]: ...
+
+    @overload
+    def spexpiretime(
+        self: AsyncClientProtocol, name: KeyT, *members: FieldT
+    ) -> Awaitable[list[int]]: ...
+
+    def spexpiretime(
+        self, name: KeyT, *members: FieldT
+    ) -> list[int] | Awaitable[list[int]]:
+        """
+        Returns the expiration times of set members as Unix timestamps in
+        milliseconds.
+
+        Available since Redis 8.12
+        For more information, see https://redis.io/commands/spexpiretime
+
+        Args:
+            name: The set key.
+            members: A list of members within the set for which to get the
+                     expiration time.
+
+        Returns:
+            Returns a list which contains for each member in the request:
+                - `-2` if the member does not exist, or if the key does not exist.
+                - `-1` if the member exists but has no associated expire time.
+                - A positive integer representing the expiration Unix timestamp in
+                  milliseconds, if the member has an associated expiration time.
+        """
+        return self.execute_command(
+            "SPEXPIRETIME", name, "MEMBERS", len(members), *members, keys=[name]
+        )
+
+    @overload
+    def sttl(self: SyncClientProtocol, name: KeyT, *members: FieldT) -> list[int]: ...
+
+    @overload
+    def sttl(
+        self: AsyncClientProtocol, name: KeyT, *members: FieldT
+    ) -> Awaitable[list[int]]: ...
+
+    def sttl(self, name: KeyT, *members: FieldT) -> list[int] | Awaitable[list[int]]:
+        """
+        Returns the TTL (Time To Live) in seconds for each specified member within a
+        set key, rounded up to the next second.
+
+        Available since Redis 8.12
+        For more information, see https://redis.io/commands/sttl
+
+        Args:
+            name: The set key.
+            members: A list of members within the set for which to get the TTL.
+
+        Returns:
+            Returns a list which contains for each member in the request:
+                - `-2` if the member does not exist, or if the key does not exist.
+                - `-1` if the member exists but has no associated expire time.
+                - A non-negative integer representing the TTL in seconds if the
+                  member has an associated expiration time.
+        """
+        return self.execute_command(
+            "STTL", name, "MEMBERS", len(members), *members, keys=[name]
+        )
+
+    @overload
+    def spttl(self: SyncClientProtocol, name: KeyT, *members: FieldT) -> list[int]: ...
+
+    @overload
+    def spttl(
+        self: AsyncClientProtocol, name: KeyT, *members: FieldT
+    ) -> Awaitable[list[int]]: ...
+
+    def spttl(self, name: KeyT, *members: FieldT) -> list[int] | Awaitable[list[int]]:
+        """
+        Returns the TTL (Time To Live) in milliseconds for each specified member
+        within a set key.
+
+        Available since Redis 8.12
+        For more information, see https://redis.io/commands/spttl
+
+        Args:
+            name: The set key.
+            members: A list of members within the set for which to get the TTL.
+
+        Returns:
+            Returns a list which contains for each member in the request:
+                - `-2` if the member does not exist, or if the key does not exist.
+                - `-1` if the member exists but has no associated expire time.
+                - A non-negative integer representing the TTL in milliseconds if
+                  the member has an associated expiration time.
+        """
+        return self.execute_command(
+            "SPTTL", name, "MEMBERS", len(members), *members, keys=[name]
+        )
+
 
 AsyncSetCommands = SetCommands
 
@@ -7069,9 +7882,10 @@ class StreamCommands(CommandsProtocol):
         Can't be specified with minid.
         approximate: actual stream length may be slightly more than maxlen
         nomkstream: When set to true, do not make a stream
-        minid: the minimum id in the stream to query.
+        minid: evict entries with IDs lower than this ID.
         Can't be specified with maxlen.
-        limit: specifies the maximum number of entries to retrieve
+        limit: the maximum number of entries to evict in one call. Only
+        valid with approximate trimming.
         ref_policy: optional reference policy for consumer groups when trimming:
             - KEEPREF (default): When trimming, preserves references in consumer groups' PEL
             - DELREF: When trimming, removes all references from consumer groups' PEL
@@ -7281,7 +8095,7 @@ class StreamCommands(CommandsProtocol):
 
         try:
             if int(count) < 0:
-                raise DataError("XPENDING count must be a integer >= 0")
+                raise DataError("XAUTOCLAIM count must be a integer >= 0")
             pieces.extend([b"COUNT", count])
         except TypeError:
             pass
@@ -7908,11 +8722,11 @@ class StreamCommands(CommandsProtocol):
 
         name: name of the stream.
 
-        start: first stream ID. defaults to '-',
-               meaning the earliest available.
+        min: first stream ID. defaults to '-',
+             meaning the earliest available.
 
-        finish: last stream ID. defaults to '+',
-                meaning the latest available.
+        max: last stream ID. defaults to '+',
+             meaning the latest available.
 
         count: if set, only return this many items, beginning with the
                earliest available.
@@ -8020,13 +8834,19 @@ class StreamCommands(CommandsProtocol):
             async def _record_and_return():
                 actual_response = await response
 
-                await async_record_streaming_lag(response=actual_response)
+                await async_record_streaming_lag(
+                    response=actual_response,
+                    otel_config=getattr(self, "otel_config", None),
+                )
                 return actual_response
 
             return _record_and_return()
         else:
             # Sync client
-            record_streaming_lag_from_response(response=response)
+            record_streaming_lag_from_response(
+                response=response,
+                otel_config=getattr(self, "otel_config", None),
+            )
             return response
 
     @overload
@@ -8154,6 +8974,7 @@ class StreamCommands(CommandsProtocol):
                 await async_record_streaming_lag(
                     response=actual_response,
                     consumer_group=groupname,
+                    otel_config=getattr(self, "otel_config", None),
                 )
                 return actual_response
 
@@ -8163,6 +8984,7 @@ class StreamCommands(CommandsProtocol):
             record_streaming_lag_from_response(
                 response=response,
                 consumer_group=groupname,
+                otel_config=getattr(self, "otel_config", None),
             )
             return response
 
@@ -8196,11 +9018,11 @@ class StreamCommands(CommandsProtocol):
 
         name: name of the stream
 
-        start: first stream ID. defaults to '+',
-               meaning the latest available.
+        max: first stream ID. defaults to '+',
+             meaning the latest available.
 
-        finish: last stream ID. defaults to '-',
-                meaning the earliest available.
+        min: last stream ID. defaults to '-',
+             meaning the earliest available.
 
         count: if set, only return this many items, beginning with the
                latest available.
@@ -8253,9 +9075,10 @@ class StreamCommands(CommandsProtocol):
         maxlen: truncate old stream messages beyond this size
         Can't be specified with minid.
         approximate: actual stream length may be slightly more than maxlen
-        minid: the minimum id in the stream to query
+        minid: evict entries with IDs lower than this ID.
         Can't be specified with maxlen.
-        limit: specifies the maximum number of entries to retrieve
+        limit: the maximum number of entries to evict in one call. Only
+        valid with approximate trimming.
         ref_policy: optional reference policy for consumer groups:
             - KEEPREF (default): Trims entries but preserves references in consumer groups' PEL
             - DELREF: Trims entries and removes all references from consumer groups' PEL
@@ -8900,6 +9723,181 @@ class SortedSetCommands(CommandsProtocol):
 
         return self.execute_command("BZMPOP", *args)
 
+    @overload
+    def zmove(
+        self: SyncClientProtocol,
+        source: KeyT,
+        destination: KeyT,
+        min: bool | None = False,
+        max: bool | None = False,
+        byscore: tuple[ZScoreBoundT, ZScoreBoundT] | None = None,
+        count: int | None = None,
+    ) -> ZMoveResponse: ...
+
+    @overload
+    def zmove(
+        self: AsyncClientProtocol,
+        source: KeyT,
+        destination: KeyT,
+        min: bool | None = False,
+        max: bool | None = False,
+        byscore: tuple[ZScoreBoundT, ZScoreBoundT] | None = None,
+        count: int | None = None,
+    ) -> Awaitable[ZMoveResponse]: ...
+
+    def zmove(
+        self,
+        source: KeyT,
+        destination: KeyT,
+        min: bool | None = False,
+        max: bool | None = False,
+        byscore: tuple[ZScoreBoundT, ZScoreBoundT] | None = None,
+        count: int | None = None,
+    ) -> ZMoveResponse | Awaitable[ZMoveResponse]:
+        """
+        Atomically move members from the sorted set ``source`` to the sorted
+        set ``destination``, keeping their scores.
+
+        Exactly one selection must be given: ``min`` takes the members with
+        the lowest scores, ``max`` the members with the highest scores, and
+        ``byscore`` a ``(min, max)`` score range, lowest score first. Unlike
+        ``zrange``, ``byscore`` takes the bounds as a tuple, not a flag. The
+        bounds are inclusive; prefix a bound with ``(`` to make it exclusive,
+        or use ``-inf`` / ``+inf``.
+
+        ``count`` is the greatest number of members to move. Without it,
+        ``min`` and ``max`` move one member and ``byscore`` moves every member
+        in the range in one command; a large range blocks the server for the
+        whole move.
+
+        Returns a list of ``[member, score]`` pairs, also for a single member,
+        or ``None`` if nothing was moved.
+
+        For more information, see https://redis.io/commands/zmove
+        """
+        if bool(min) + bool(max) + (byscore is not None) != 1:
+            raise DataError("ZMOVE requires exactly one of 'min', 'max' or 'byscore'")
+        pieces: list[EncodableT] = [source, destination]
+        if byscore is not None:
+            score_min, score_max = byscore
+            pieces.extend(("BYSCORE", score_min, score_max))
+        else:
+            pieces.append("MIN" if min else "MAX")
+        if count is not None:
+            pieces.extend(("COUNT", count))
+        return self.execute_command("ZMOVE", *pieces)
+
+    @overload
+    def bzmove(
+        self: SyncClientProtocol,
+        source: KeyT,
+        destination: KeyT,
+        timeout: float,
+        min: bool | None = False,
+        max: bool | None = False,
+        count: int | None = None,
+    ) -> ZMoveResponse: ...
+
+    @overload
+    def bzmove(
+        self: AsyncClientProtocol,
+        source: KeyT,
+        destination: KeyT,
+        timeout: float,
+        min: bool | None = False,
+        max: bool | None = False,
+        count: int | None = None,
+    ) -> Awaitable[ZMoveResponse]: ...
+
+    def bzmove(
+        self,
+        source: KeyT,
+        destination: KeyT,
+        timeout: float,
+        min: bool | None = False,
+        max: bool | None = False,
+        count: int | None = None,
+    ) -> ZMoveResponse | Awaitable[ZMoveResponse]:
+        """
+        Blocking version of zmove, for the ``min`` and ``max`` selections.
+
+        If ``source`` is empty or missing, block for ``timeout`` seconds, or
+        until a member gets added to ``source``, then move up to ``count``
+        members (default 1) without waiting for more. A ``timeout`` of ``0``
+        blocks indefinitely. Inside a transaction it never blocks.
+
+        Returns a list of ``[member, score]`` pairs, or ``None`` if the
+        timeout passed and nothing was moved.
+
+        For more information, see https://redis.io/commands/bzmove
+        """
+        if bool(min) == bool(max):
+            raise DataError("BZMOVE requires exactly one of 'min' or 'max'")
+        pieces: list[EncodableT] = [
+            source,
+            destination,
+            "MIN" if min else "MAX",
+            timeout,
+        ]
+        if count is not None:
+            pieces.extend(("COUNT", count))
+        return self.execute_command("BZMOVE", *pieces)
+
+    @overload
+    def zmovemember(
+        self: SyncClientProtocol,
+        source: KeyT,
+        destination: KeyT,
+        members: EncodableT | Iterable[EncodableT],
+        nx: bool = False,
+        xx: bool = False,
+    ) -> ZMoveResponse: ...
+
+    @overload
+    def zmovemember(
+        self: AsyncClientProtocol,
+        source: KeyT,
+        destination: KeyT,
+        members: EncodableT | Iterable[EncodableT],
+        nx: bool = False,
+        xx: bool = False,
+    ) -> Awaitable[ZMoveResponse]: ...
+
+    def zmovemember(
+        self,
+        source: KeyT,
+        destination: KeyT,
+        members: EncodableT | Iterable[EncodableT],
+        nx: bool = False,
+        xx: bool = False,
+    ) -> ZMoveResponse | Awaitable[ZMoveResponse]:
+        """
+        Atomically move the ``members`` (one member or an iterable of members)
+        from the sorted set ``source`` to the sorted set ``destination``,
+        keeping their scores.
+
+        Members are evaluated in the given order. A member that ``source``
+        does not have is skipped, and a member given twice moves once.
+
+        ``nx`` moves a member only if ``destination`` does not have it.
+        ``xx`` moves a member only if ``destination`` has it.
+
+        Returns a list of ``[member, score]`` pairs for the members that
+        moved, or ``None`` if nothing was moved.
+
+        For more information, see https://redis.io/commands/zmovemember
+        """
+        if nx and xx:
+            raise DataError("ZMOVEMEMBER allows either 'nx' or 'xx', not both")
+        members = list_or_args(members, None)
+        pieces: list[EncodableT] = [source, destination]
+        if nx:
+            pieces.append("NX")
+        elif xx:
+            pieces.append("XX")
+        pieces.extend(("MEMBERS", len(members)))
+        return self.execute_command("ZMOVEMEMBER", *pieces, *members)
+
     def _zrange(
         self,
         command,
@@ -8954,6 +9952,7 @@ class SortedSetCommands(CommandsProtocol):
         bylex: bool = False,
         offset: int | None = None,
         num: int | None = None,
+        use_rev: bool = False,
     ) -> ZSetRangeResponse: ...
 
     @overload
@@ -8969,6 +9968,7 @@ class SortedSetCommands(CommandsProtocol):
         bylex: bool = False,
         offset: int | None = None,
         num: int | None = None,
+        use_rev: bool = False,
     ) -> Awaitable[ZSetRangeResponse]: ...
 
     def zrange(
@@ -8983,6 +9983,7 @@ class SortedSetCommands(CommandsProtocol):
         bylex: bool = False,
         offset: int | None = None,
         num: int | None = None,
+        use_rev: bool = False,
     ) -> ZSetRangeResponse | Awaitable[ZSetRangeResponse]:
         """
         Return a range of values from sorted set ``name`` between
@@ -8992,6 +9993,13 @@ class SortedSetCommands(CommandsProtocol):
 
         ``desc`` a boolean indicating whether to sort the results in reversed
         order.
+
+        ``use_rev`` only affects the rank-based reverse path: when True
+        together with ``desc``, it sends ``ZRANGE ... REV`` instead of the
+        deprecated ``ZREVRANGE``. It is ignored for the byscore, bylex,
+        and offset/num paths, which already send ``ZRANGE ... REV``.
+        It defaults to False so callers on servers older than Redis 6.2
+        keep the ``ZREVRANGE`` fallback.
 
         ``withscores`` indicates to return the scores along with the values.
         The return type is a list of (value, score) pairs.
@@ -9014,7 +10022,13 @@ class SortedSetCommands(CommandsProtocol):
         """
         # Need to support ``desc`` also when using old redis version
         # because it was supported in 3.5.3 (of redis-py)
-        if not byscore and not bylex and (offset is None and num is None) and desc:
+        if (
+            not byscore
+            and not bylex
+            and (offset is None and num is None)
+            and desc
+            and not use_rev
+        ):
             return self.zrevrange(name, start, end, withscores, score_cast_func)
 
         return self._zrange(
@@ -10500,7 +11514,7 @@ class HashCommands(CommandsProtocol):
             raise ValueError("Only one of 'nx', 'xx', 'gt', 'lt' can be specified.")
 
         if isinstance(milliseconds, datetime.timedelta):
-            milliseconds = int(milliseconds.total_seconds() * 1000)
+            milliseconds = _timedelta_to_ms(milliseconds)
 
         options = []
         if nx:
@@ -10674,7 +11688,7 @@ class HashCommands(CommandsProtocol):
             raise ValueError("Only one of 'nx', 'xx', 'gt', 'lt' can be specified.")
 
         if isinstance(unix_time_milliseconds, datetime.datetime):
-            unix_time_milliseconds = int(unix_time_milliseconds.timestamp() * 1000)
+            unix_time_milliseconds = _datetime_to_unix_ms(unix_time_milliseconds)
 
         options = []
         if nx:
@@ -11155,6 +12169,7 @@ class PubSubCommands(CommandsProtocol):
         record_pubsub_message(
             direction=PubSubDirection.PUBLISH,
             channel=str_if_bytes(channel),
+            otel_config=getattr(self, "otel_config", None),
         )
         return response
 
@@ -11182,6 +12197,7 @@ class PubSubCommands(CommandsProtocol):
             direction=PubSubDirection.PUBLISH,
             channel=str_if_bytes(shard_channel),
             sharded=True,
+            otel_config=getattr(self, "otel_config", None),
         )
         return response
 
@@ -12393,7 +13409,12 @@ class FunctionCommands:
         """
         Load a library to Redis.
         :param code: the source code (must start with
-        Shebang statement that provides a metadata about the library)
+        Shebang statement that provides a metadata about the library).
+        The code is sent to the server unchanged, so nothing may come
+        before the ``#!`` line, not even a newline or whitespace.
+        Otherwise the server raises ``Missing library metadata``.
+        Triple-quoted strings usually start with a newline, so pass
+        ``code.strip()`` for them.
         :param replace: changes the behavior to overwrite the existing library
         with the new contents.
         Return the library name that was loaded.
@@ -12456,11 +13477,12 @@ class FunctionCommands:
 
         Args:
 
-            library: specify a pattern for matching library names
+            library: specify a pattern for matching library names, or None for all
+                libraries
             withcode: cause the server to include the libraries source implementation
                 in the reply
         """
-        args = ["LIBRARYNAME", library]
+        args = [] if library is None else ["LIBRARYNAME", library]
         if withcode:
             args.append("WITHCODE")
         return self.execute_command("FUNCTION LIST", *args)
@@ -12544,11 +13566,15 @@ class FunctionCommands:
         """
         Restore libraries from the serialized ``payload``.
         You can use the optional policy argument to provide a policy
-        for handling existing libraries.
+        for handling existing libraries. ``None`` omits it, which the server
+        treats as ``APPEND``.
 
         For more information, see https://redis.io/commands/function-restore
         """
-        return self.execute_command("FUNCTION RESTORE", payload, policy)
+        pieces = [payload]
+        if policy is not None:
+            pieces.append(policy)
+        return self.execute_command("FUNCTION RESTORE", *pieces)
 
     @overload
     def function_kill(self: SyncClientProtocol) -> bytes | str: ...

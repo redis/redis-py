@@ -1,4 +1,5 @@
 import logging
+import math
 import random
 import socket
 import sys
@@ -11,7 +12,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from copy import copy
 from enum import Enum
-from functools import partial
+from functools import cache, partial
 from itertools import chain
 from types import MethodType
 from typing import (
@@ -20,6 +21,7 @@ from typing import (
     Callable,
     Dict,
     Iterable,
+    Iterator,
     List,
     Literal,
     Optional,
@@ -35,7 +37,12 @@ if TYPE_CHECKING:
 from redis import _himport_exec
 from redis._defaults import DEFAULT_RETRY_BASE, DEFAULT_RETRY_CAP, DEFAULT_RETRY_COUNT
 from redis._parsers import CommandsParser, Encoder
+from redis._parsers.base import DEMOTED_MASTER_UNBLOCKED_ERROR
 from redis._parsers.helpers import parse_scan
+from redis._parsers.response_callbacks import (
+    _COMMAND_NAMES,
+    _get_response_callback_name,
+)
 from redis.backoff import ExponentialWithJitterBackoff, NoBackoff
 from redis.cache import CacheConfig, CacheFactory, CacheFactoryInterface, CacheInterface
 from redis.client import (
@@ -50,6 +57,7 @@ from redis.client import (
 from redis.commands import RedisClusterCommands
 from redis.commands.helpers import list_or_args, parse_pubsub_subscriptions
 from redis.commands.metadata import (
+    _BLOCK_TIME_ARGUMENTS,
     _DEFAULT_KEYED_METADATA,
     _DEFAULT_KEYLESS_METADATA,
     _METADATA_BY_REQUEST_POLICY,
@@ -59,11 +67,14 @@ from redis.commands.metadata import (
     RequestPolicy,
     ResponsePolicy,
     StaticMetadataResolver,
+    _block_time_seconds,
 )
 from redis.commands.policies import PolicyResolver, StaticPolicyResolver
 from redis.connection import (
     Connection,
     ConnectionPool,
+    SSLConnection,
+    _builtin_connect_func,
     parse_url,
 )
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
@@ -76,6 +87,7 @@ from redis.event import (
     EventListenerInterface,
 )
 from redis.exceptions import (
+    _AUTH_ERRORS,
     AskError,
     AuthenticationError,
     AuthorizationError,
@@ -89,6 +101,7 @@ from redis.exceptions import (
     MaxClientsReachedError,
     MaxConnectionsError,
     MovedError,
+    ReadOnlyError,
     RedisClusterException,
     RedisClusterUnreachableError,
     RedisError,
@@ -104,6 +117,7 @@ from redis.maint_notifications import (
     MaintNotificationsConfig,
     OSSMaintNotificationsHandler,
 )
+from redis.observability.config import OTelConfig
 from redis.observability.recorder import (
     record_error_count,
     record_operation_duration,
@@ -117,6 +131,7 @@ from redis.typing import (
 )
 from redis.utils import (
     check_protocol_version,
+    command_text,
     deprecated_args,
     deprecated_function,
     dict_merge,
@@ -137,6 +152,34 @@ def is_debug_log_enabled():
 
 def get_node_name(host: str, port: Union[str, int]) -> str:
     return f"{host}:{port}"
+
+
+@cache
+def _resolve_localhost() -> str:
+    """
+    The address a node given as ``localhost`` is cached under. Resolved once,
+    so lookups such as the one on every MOVED or ASK redirect don't each pay
+    for a resolver call.
+    """
+    return socket.gethostbyname("localhost")
+
+
+def _fill_missing_redirect_host(error: AskError, origin_host: str) -> None:
+    """
+    Give a MOVED or ASK redirect that came without a host the host of the node
+    that sent it. A node whose endpoint is unknown
+    (``cluster-preferred-endpoint-type unknown-endpoint``) redirects with only a
+    port, as in ``MOVED 3999 :6381``, and expects the client to reach out on
+    the endpoint it sent the command to.
+
+    ``origin_host`` is the host the client connected to, which has already been
+    through ``address_remap``, so the redirect is remapped a second time when it
+    is followed. That is harmless for a remap that only picks the port, as for a
+    proxy, but not for one that changes the host.
+    """
+    if not error.host:
+        error.host = origin_host
+        error.node_addr = error.host, error.port
 
 
 @deprecated_args(
@@ -170,6 +213,303 @@ def parse_pubsub_numsub(command, res, **options):
 
     ret_numsub = [(channel, numsub) for channel, numsub in numsub_d.items()]
     return ret_numsub
+
+
+def _first_successful_reply(res: Dict[str, Any]) -> Any:
+    """
+    Any reply will do: the errors were already raised or dropped, so every reply left is
+    an equal success.
+    """
+    return next(iter(res.values()))
+
+
+def _aggregate_replies(res: Dict[str, Any], aggregate: Callable[[Any], Any]) -> Any:
+    """
+    Fold the replies of several nodes into one, the way an ``agg_*`` response policy asks.
+
+    An array reply is folded element-wise - SCRIPT EXISTS answers one flag per SHA1, WAITAOF
+    a pair of counts - and any other reply is folded as a whole.
+    """
+    replies = list(res.values())
+    if isinstance(replies[0], (list, tuple)):
+        return [aggregate(column) for column in zip(*replies)]
+    return aggregate(replies)
+
+
+def _logical_and(values: Any) -> Any:
+    # Keeps the type the replies were parsed into: integer flags stay integers, and the
+    # booleans a response callback produced stay booleans.
+    return type(values[0])(all(values))
+
+
+def _logical_or(values: Any) -> Any:
+    return type(values[0])(any(values))
+
+
+# How the nodes a command is sent to are picked, by the command's request policy. Each
+# callback is handed the cluster client, the name the command is routed by and the command's
+# arguments, ``args[0]`` included. A MULTI_SHARD command routed here was not split - its keys
+# share a slot, or are not at fixed positions - so it is routed by its keys as a whole.
+_REQUEST_POLICY_CALLBACKS: Dict[RequestPolicy, Callable[..., List["ClusterNode"]]] = {
+    RequestPolicy.DEFAULT_KEYLESS: lambda cluster, command, *args: [
+        cluster.get_keyless_target_node(args[0])
+    ],
+    RequestPolicy.DEFAULT_KEYED: lambda cluster, command, *args: (
+        cluster.get_nodes_from_slot(command, *args)
+    ),
+    RequestPolicy.DEFAULT_NODE: lambda cluster, command, *args: [
+        cluster.get_default_node()
+    ],
+    RequestPolicy.ALL_SHARDS: lambda cluster, command, *args: cluster.get_primaries(),
+    RequestPolicy.ALL_NODES: lambda cluster, command, *args: cluster.get_nodes(),
+    RequestPolicy.ALL_REPLICAS: lambda cluster, command, *args: cluster.get_replicas(),
+    RequestPolicy.MULTI_SHARD: lambda cluster, command, *args: (
+        cluster.get_nodes_from_slot(command, *args)
+    ),
+    RequestPolicy.SPECIAL: lambda cluster, command, *args: cluster.get_special_nodes(),
+}
+
+
+# How the replies of a command sent to several nodes are folded into the one reply the caller
+# gets, by the command's response policy. Each callback is handed the replies keyed by node
+# name, and only once the command has no result callback of its own to merge them with - see
+# ``RedisCluster._process_result``. The keyless and keyed defaults, and SPECIAL, leave the
+# replies as they are: a SPECIAL command needs a result callback that knows its reply.
+_RESPONSE_POLICY_CALLBACKS: Dict[ResponsePolicy, Callable[[Dict[str, Any]], Any]] = {
+    ResponsePolicy.ONE_SUCCEEDED: _first_successful_reply,
+    ResponsePolicy.ALL_SUCCEEDED: _first_successful_reply,
+    ResponsePolicy.AGG_LOGICAL_AND: partial(_aggregate_replies, aggregate=_logical_and),
+    ResponsePolicy.AGG_LOGICAL_OR: partial(_aggregate_replies, aggregate=_logical_or),
+    ResponsePolicy.AGG_MIN: partial(_aggregate_replies, aggregate=min),
+    ResponsePolicy.AGG_MAX: partial(_aggregate_replies, aggregate=max),
+    ResponsePolicy.AGG_SUM: partial(_aggregate_replies, aggregate=sum),
+    ResponsePolicy.SPECIAL: lambda res: res,
+    ResponsePolicy.DEFAULT_KEYLESS: lambda res: res,
+    ResponsePolicy.DEFAULT_KEYED: lambda res: res,
+}
+
+
+def _is_expected_node_error(error: BaseException) -> bool:
+    """
+    Whether the error is the answer a ``ONE_SUCCEEDED`` command expects from the shards
+    that do not succeed: SCRIPT KILL is answered NOTBUSY by each shard that runs no script.
+    An error that leaves the command in doubt - a connection error, CLUSTERDOWN, a
+    redirection - is not.
+    """
+    return isinstance(error, ResponseError) and not isinstance(
+        error, (ClusterDownError, AskError, TryAgainError)
+    )
+
+
+def _is_idle_node_error(error: BaseException) -> bool:
+    """
+    Whether the error only says the node had nothing to do: NOTBUSY, the answer of a shard
+    that runs no script or function, which SCRIPT KILL and FUNCTION KILL get from all of
+    them but the one running it.
+    """
+    return str(error).startswith("NOTBUSY")
+
+
+def _one_succeeded_error_rank(error: BaseException) -> int:
+    """
+    How well an error explains why no node of a ``ONE_SUCCEEDED`` command succeeded, lowest
+    first. An error that leaves the command in doubt comes first, as it keeps the command
+    eligible for the retry it would otherwise get. An error from the node that runs the
+    script - UNKILLABLE, as the script already wrote - comes next, as it says why the command
+    failed. NOTBUSY comes last: it says only that the node had nothing to stop.
+    """
+    if not _is_expected_node_error(error):
+        return 0
+    return 2 if _is_idle_node_error(error) else 1
+
+
+def _split_successes_and_failure(
+    res: Dict[str, Any], response_policy: ResponsePolicy
+) -> Tuple[Dict[str, Any], Optional[BaseException]]:
+    """
+    Separate the replies of a command sent to several nodes from the errors some answered with.
+
+    Returns the replies to process and the error that fails the command instead, if any. Any
+    error fails it, except under ``ONE_SUCCEEDED``, which fails only when no node succeeded,
+    as the server's ``one_succeeded`` tip asks: there the Redis errors of the other nodes are
+    dropped, even one that leaves its node in doubt, and when nothing else is left the error
+    that best explains the failure is reported - see ``_one_succeeded_error_rank``. An error
+    that is not a Redis error is a client fault, and fails the command either way.
+    """
+    replies = {}
+    reported_error = None
+    one_succeeded = response_policy is ResponsePolicy.ONE_SUCCEEDED
+    for node_name, reply in res.items():
+        if not isinstance(reply, BaseException):
+            replies[node_name] = reply
+        elif not one_succeeded or not isinstance(reply, RedisError):
+            return replies, reply
+        elif reported_error is None or _one_succeeded_error_rank(
+            reply
+        ) < _one_succeeded_error_rank(reported_error):
+            reported_error = reply
+
+    return replies, None if replies else reported_error
+
+
+def _random_reply(res: Dict[str, Any]) -> Any:
+    """
+    RANDOMKEY: a key from any shard that has one, so the reply is None only when every
+    shard is empty - which a single shard's reply cannot tell.
+    """
+    keys = [key for key in res.values() if key is not None]
+    return random.choice(keys) if keys else None
+
+
+# How the replies of a ``response_policy:special`` command are merged, by the routed command
+# name. A SPECIAL command without an entry here keeps its replies keyed by node. INFO and the
+# diagnostics commands - FUNCTION STATS, MEMORY DOCTOR, the LATENCY reports - rely on that:
+# each node describes itself, and a section such as ``replication`` or ``server`` is about one
+# process, so no field merges meaningfully across nodes.
+_SPECIAL_RESPONSE_CALLBACKS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
+    "RANDOMKEY": _random_reply,
+}
+
+
+# One command of a ``MULTI_SHARD`` command split by hash slot: the slot, the arguments of the
+# command that carries that slot's keys, the ordinals of those keys among the keys of the whole
+# command, and the keys themselves.
+_MultiShardSplit = Tuple[int, Tuple[Any, ...], List[int], List[Any]]
+
+
+def _split_by_slot(
+    args: Tuple[Any, ...],
+    command_details: Optional[Dict[str, Any]],
+    keyslot: Callable[[Any], int],
+) -> Optional[List[_MultiShardSplit]]:
+    """
+    Split a ``MULTI_SHARD`` command into one command per hash slot its keys map to.
+
+    The keys are located by the command's fixed key positions - ``first_key_pos``,
+    ``last_key_pos`` and ``step_count`` of its ``COMMAND`` entry - so a key travels with the
+    arguments of its step (MSET's value), and the arguments before the first key and after
+    the last are repeated in every command. Each command keeps its keys in the order the
+    caller gave them, and the commands are ordered by the slot's first key.
+
+    When every key maps to one slot, the one command returned is the command as the caller
+    sent it, and the caller routes it by that slot, so its keys are not hashed again.
+
+    Returns None when the keys cannot be located that way - a ``movablekeys`` command, whose
+    ``first_key_pos`` is 0, or a command the parser does not know - which leaves the command
+    to be routed by its keys as a whole. Returns None for a single key too, which has nothing
+    to split, before its slot is computed.
+    """
+    if not command_details:
+        return None
+
+    first = command_details["first_key_pos"]
+    last = command_details["last_key_pos"]
+    step = command_details["step_count"]
+    if first <= 0 or step <= 0:
+        return None
+
+    last_index = last if last >= 0 else len(args) + last
+    positions = range(first, last_index + 1, step)
+    if len(positions) < 2 or positions[-1] + step > len(args):
+        return None
+
+    slots = [keyslot(args[position]) for position in positions]
+    if slots.count(slots[0]) == len(slots):
+        return [
+            (
+                slots[0],
+                args,
+                list(range(len(positions))),
+                [args[position] for position in positions],
+            )
+        ]
+
+    prefix = args[:first]
+    suffix = args[positions[-1] + step :]
+    by_slot: Dict[int, Tuple[List[Any], List[int], List[Any]]] = {}
+    for ordinal, (position, slot) in enumerate(zip(positions, slots)):
+        key = args[position]
+        slot_args, ordinals, keys = by_slot.setdefault(slot, ([], [], []))
+        slot_args.extend(args[position : position + step])
+        ordinals.append(ordinal)
+        keys.append(key)
+
+    return [
+        (slot, (*prefix, *slot_args, *suffix), ordinals, keys)
+        for slot, (slot_args, ordinals, keys) in by_slot.items()
+    ]
+
+
+def _merge_multi_shard_replies(
+    res: Dict[int, Any],
+    splits: List[_MultiShardSplit],
+    response_policy: ResponsePolicy,
+) -> Any:
+    """
+    Merge the per-slot replies of a ``MULTI_SHARD`` command into the reply of the command
+    the caller sent.
+
+    A command with an aggregating response policy is folded by it - EXISTS and TOUCH sum
+    their counts, MSET answers with one of its successes. Without one, the command answers
+    with one value per key, as MGET does, and the values are put back in the caller's key
+    order.
+    """
+    if response_policy not in (
+        ResponsePolicy.DEFAULT_KEYED,
+        ResponsePolicy.DEFAULT_KEYLESS,
+    ):
+        return _RESPONSE_POLICY_CALLBACKS[response_policy](res)
+
+    merged: List[Any] = [None] * sum(len(ordinals) for _, _, ordinals, _ in splits)
+    for slot, _, ordinals, _ in splits:
+        for ordinal, value in zip(ordinals, res[slot]):
+            merged[ordinal] = value
+    return merged
+
+
+def _record_replies(
+    kept: Dict[Any, Any], replies: Iterable[Tuple[Any, Any]]
+) -> Optional[BaseException]:
+    """
+    Record the replies that succeeded - keyed by slot for a split ``MULTI_SHARD`` command,
+    by node name for a command sent to several nodes - and return the first error another
+    one answered with, if any.
+
+    A success is kept even when another slot or node fails, so a retry sends the command
+    only where it has not been answered: sending it again would run a write twice and
+    change what a summed reply counts.
+    """
+    error = None
+    for key, reply in replies:
+        if not isinstance(reply, BaseException):
+            kept[key] = reply
+        elif error is None:
+            error = reply
+    return error
+
+
+def _keep_target_replies(
+    replies: Dict[str, Any], target_nodes: Iterable["ClusterNode"]
+) -> None:
+    """
+    Drop the kept replies of the nodes that are no longer among the targets of a command
+    sent to several nodes, so a retry merges the replies of the current targets only - as
+    the main path does. A node the topology refresh replaced has answered for a shard its
+    replacement is asked about again.
+    """
+    names = {node.name for node in target_nodes}
+    for name in [name for name in replies if name not in names]:
+        del replies[name]
+
+
+def _with_keys(options: Dict[str, Any], keys: List[Any]) -> Dict[str, Any]:
+    """
+    The options of one command of a split, which must carry that command's keys: the
+    client-side cache stores a reply under the ``keys`` option it was sent with.
+    """
+    if "keys" not in options:
+        return options
+    return {**options, "keys": keys}
 
 
 def parse_cluster_slots(
@@ -297,7 +637,7 @@ def parse_cluster_myshardid(resp, **options):
     """
     Parse CLUSTER MYSHARDID response.
     """
-    return resp.decode("utf-8")
+    return str_if_bytes(resp)
 
 
 PRIMARY = "primary"
@@ -438,19 +778,25 @@ class MaintNotificationsAbstractRedisCluster:
 # a row, the next one waits as long as the client's retry backoff says for that
 # many failures, but never less than this. Server-pushed refreshes (SMIGRATED),
 # the first initialize and direct ``NodesManager.initialize()`` calls, such as
-# the one a CLUSTERDOWN or an uncovered slot runs, are not limited.
+# the one a CLUSTERDOWN or an uncovered slot runs, are not limited. This is the
+# default of the cluster clients' ``topology_refresh_min_interval`` argument.
 _TOPOLOGY_REFRESH_MIN_INTERVAL_SECONDS = 1.0
 
 
 def _topology_refresh_delay(
-    retry: Optional[AbstractRetry], failed_refreshes: int
+    retry: AbstractRetry | None,
+    failed_refreshes: int,
+    min_interval: float | None = None,
 ) -> float:
     """
     How long an error-triggered topology refresh waits after the previous one:
     the minimum interval, or what the retry backoff gives for that many failed
-    refreshes in a row, whichever is longer.
+    refreshes in a row, whichever is longer. A :min_interval: of None stands for
+    _TOPOLOGY_REFRESH_MIN_INTERVAL_SECONDS.
     """
-    delay = _TOPOLOGY_REFRESH_MIN_INTERVAL_SECONDS
+    if min_interval is None:
+        min_interval = _TOPOLOGY_REFRESH_MIN_INTERVAL_SECONDS
+    delay = min_interval
     # A duck-typed retry policy may have no backoff to compute a delay from
     backoff = getattr(retry, "_backoff", None)
     if failed_refreshes and backoff is not None:
@@ -458,14 +804,93 @@ def _topology_refresh_delay(
     return delay
 
 
+# The request policies that route a command by the slot of its keys. Its retry
+# is sent again to the node the attempt failed on, as long as the slot map
+# stays, unless the command is read from the primary and its replicas in turn:
+# such reads rotate through the nodes of the shard.
+_SLOT_ROUTED_POLICIES = frozenset(
+    {RequestPolicy.DEFAULT_KEYED, RequestPolicy.MULTI_SHARD}
+)
+# The request policies that send a command to every node of a kind. Its retry
+# is sent again to the nodes the attempt failed on, as long as the slot map
+# stays. The retry of any other command goes to another node: a keyless command
+# goes to a random primary, and one for the default node to the node that
+# replaces it after the failure. A SPECIAL command (FT.CURSOR) goes to the nodes
+# of its FT.AGGREGATE, which no refresh changes, so waiting for one is no use.
+_EVERY_NODE_POLICIES = frozenset(
+    {
+        RequestPolicy.ALL_SHARDS,
+        RequestPolicy.ALL_NODES,
+        RequestPolicy.ALL_REPLICAS,
+    }
+)
+
+
 def _should_request_refresh(reinitialize_steps: int, reinitialize_counter: int) -> bool:
     """
-    Whether the error just counted reached the ``reinitialize_steps`` threshold,
-    so a topology refresh should be asked for. With ``reinitialize_steps`` 1 a
-    refresh is asked for on every MOVED error, with 0 never on MOVED errors. A
-    negative value works like its absolute value.
+    Whether the errors counted reached the ``reinitialize_steps`` threshold, so a
+    topology refresh should be asked for.
+    With ``reinitialize_steps`` 1 a refresh is asked for on every MOVED error.
+    With 0 it is never asked for on MOVED errors.
+    A negative value works like its absolute value.
+
+    The counter can be past the threshold, not only at it. Threads that share a
+    client add to the counter between another thread's increment and its check.
+    Every caller resets the counter once this returns True.
     """
-    return bool(reinitialize_steps) and reinitialize_counter % reinitialize_steps == 0
+    steps = abs(reinitialize_steps)
+    return bool(steps) and reinitialize_counter >= steps
+
+
+def _is_unblocked_by_failover(error: Any) -> bool:
+    """
+    Return whether :error: is the UNBLOCKED reply a node sends to every client
+    blocked on a blocking command (BLPOP, XREAD BLOCK, WAIT...) when it is made
+    a replica of another node: a primary that is demoted, or a replica that is
+    moved to a new primary. The server closes the connection after this reply,
+    so the caller disconnects it instead of returning it to the pool as healthy.
+    """
+    return isinstance(error, ResponseError) and str(error).startswith(
+        DEMOTED_MASTER_UNBLOCKED_ERROR
+    )
+
+
+def _shows_failover(error: Any, node: "ClusterNode") -> bool:
+    """
+    Return whether :error:, read from :node:, shows a failover the client has
+    not seen yet. Only a replica answers READONLY, so a node cached as a primary
+    that does was demoted, and a command without keys gets no MOVED to learn
+    that from. A node answers UNBLOCKED to its blocked clients only when its
+    primary changes (see ``_is_unblocked_by_failover``), whether it is cached
+    as a primary or as a replica.
+
+    The caller asks for a topology refresh. A command sets ``failover_seen`` on
+    the error, unless it must not be sent again (see
+    ``_can_be_resent_after_failover``), and a pipeline sets it on a READONLY
+    only: the retry loops of the commands and pipelines retry such an error
+    like one of ``ERRORS_ALLOW_RETRY``. A pipeline never retries an UNBLOCKED.
+    A READONLY from a node cached as a replica does not count: the write was
+    sent there, and no refresh changes its answer.
+    """
+    if isinstance(error, ReadOnlyError):
+        return node.server_type == PRIMARY
+    return _is_unblocked_by_failover(error)
+
+
+# The commands that report on the earlier writes of their own connection
+_NOT_RESENT_AFTER_FAILOVER = frozenset(("WAIT", "WAITAOF"))
+
+
+def _can_be_resent_after_failover(command_name: str | bytes) -> bool:
+    """
+    Return whether a command that got an error ``_shows_failover`` accepts
+    can be sent again. A command of the server that was unblocked while it
+    waited on a list, a sorted set or a stream popped or read nothing, so it
+    can. WAIT and WAITAOF cannot: the retry runs on another connection, which
+    made none of the writes they ask about, so they would report those writes
+    as replicated without checking them.
+    """
+    return str_if_bytes(command_name).upper() not in _NOT_RESENT_AFTER_FAILOVER
 
 
 def _error_to_raise(
@@ -519,6 +944,12 @@ class AbstractRedisCluster:
                 "ACL USERS",
                 "ACL WHOAMI",
                 "AUTH",
+                "BACKUP ABORT",
+                "BACKUP CLEANUP",
+                "BACKUP LIST",
+                "BACKUP SEAL",
+                "BACKUP START",
+                "BACKUP STATUS",
                 "CLIENT LIST",
                 "CLIENT SETINFO",
                 "CLIENT SETNAME",
@@ -573,6 +1004,7 @@ class AbstractRedisCluster:
                 "COMMAND COUNT",
                 "COMMAND LIST",
                 "COMMAND GETKEYS",
+                "COMMAND GETKEYSANDFLAGS",
                 "CONFIG GET",
                 "DEBUG",
                 "RANDOMKEY",
@@ -716,11 +1148,20 @@ class AbstractRedisCluster:
     )
 
     # Connection errors that do not mean the node failed: the client's own pool
-    # is exhausted, the server is at its maxclients limit, or the credentials
-    # were rejected. Recycling connections or refreshing the topology cannot
-    # repair them, so the cluster clients and their pipelines re-raise them
-    # without either, and without a retry.
+    # is exhausted, the server is at its maxclients limit, the credentials
+    # were rejected, or the external auth provider failed. Recycling
+    # connections or refreshing the topology cannot repair them, so the
+    # cluster clients and their pipelines re-raise them without either.
     NOT_NODE_FAILURE_ERRORS = (
+        *_AUTH_ERRORS,
+        MaxConnectionsError,
+        MaxClientsReachedError,
+    )
+
+    # The NOT_NODE_FAILURE_ERRORS that are raised without a retry. An external
+    # auth provider that failed can recover, so pipelines and transactions
+    # retry an ExternalAuthProviderError, on the socket the connection kept.
+    NOT_RETRYABLE_ERRORS = (
         AuthenticationError,
         MaxConnectionsError,
         MaxClientsReachedError,
@@ -730,9 +1171,9 @@ class AbstractRedisCluster:
     def _is_retryable_cluster_error(error: Exception) -> bool:
         """
         ``is_retryable`` for a cluster retry: never retry one of
-        ``NOT_NODE_FAILURE_ERRORS``.
+        ``NOT_RETRYABLE_ERRORS``.
         """
-        return not isinstance(error, AbstractRedisCluster.NOT_NODE_FAILURE_ERRORS)
+        return not isinstance(error, AbstractRedisCluster.NOT_RETRYABLE_ERRORS)
 
     @staticmethod
     def _retry_backoff_delay(retry: AbstractRetry, failures: int) -> float:
@@ -749,7 +1190,34 @@ class AbstractRedisCluster:
             backoff.reset()
         return backoff.compute(failures)
 
-    def replace_default_node(self, target_node: "ClusterNode" = None) -> None:
+    def _retry_goes_to_same_node(
+        self,
+        request_policy: RequestPolicy | None,
+        nodes_flag: str | None,
+        reads_from_replicas: bool,
+    ) -> bool:
+        """
+        Whether the retry of a command is sent again to the node its attempt
+        failed on, as long as the slot map stays. :request_policy: is the
+        command's own policy, :nodes_flag: the nodes flag passed in its place,
+        if any, and :reads_from_replicas: whether the command is read from
+        replicas, which the client's ``load_balancing_strategy`` picks.
+        """
+        if nodes_flag is not None:
+            request_policy = self._command_flags_mapping.get(nodes_flag, request_policy)
+        if request_policy in _SLOT_ROUTED_POLICIES:
+            # A read that may go to the primary as well rotates through the
+            # nodes of the shard, unless the shard has no replica. One sent
+            # only to replicas goes to the same replica again on a shard with
+            # one replica, the usual layout, so it counts as sent to the same
+            # node.
+            return (
+                not reads_from_replicas
+                or self.load_balancing_strategy in _REPLICAS_ONLY_STRATEGIES
+            )
+        return request_policy in _EVERY_NODE_POLICIES
+
+    def replace_default_node(self, target_node: "ClusterNode | None" = None) -> None:
         """Replace the default cluster node.
         A random cluster node will be chosen if target_node isn't passed, and primaries
         will be prioritized. The default node will not be changed if there are no other
@@ -839,24 +1307,26 @@ class RedisCluster(
     )
     def __init__(
         self,
-        host: Optional[str] = None,
+        host: str | None = None,
         port: int = 6379,
-        startup_nodes: Optional[List["ClusterNode"]] = None,
+        startup_nodes: List["ClusterNode"] | None = None,
         cluster_error_retry_attempts: int = DEFAULT_RETRY_COUNT,
-        retry: Optional["Retry"] = None,
+        retry: Retry | None = None,
         require_full_coverage: bool = True,
         reinitialize_steps: int = 5,
         read_from_replicas: bool = False,
-        load_balancing_strategy: Optional["LoadBalancingStrategy"] = None,
+        load_balancing_strategy: "LoadBalancingStrategy | None" = None,
         dynamic_startup_nodes: bool = True,
-        url: Optional[str] = None,
-        address_remap: Optional[Callable[[Tuple[str, int]], Tuple[str, int]]] = None,
-        cache: Optional[CacheInterface] = None,
-        cache_config: Optional[CacheConfig] = None,
-        event_dispatcher: Optional[EventDispatcher] = None,
-        policy_resolver: Optional[PolicyResolver] = None,
-        maint_notifications_config: Optional[MaintNotificationsConfig] = None,
-        metadata_resolver: Optional[MetadataResolver] = None,
+        url: str | None = None,
+        address_remap: Callable[[Tuple[str, int]], Tuple[str, int]] | None = None,
+        cache: CacheInterface | None = None,
+        cache_config: CacheConfig | None = None,
+        event_dispatcher: EventDispatcher | None = None,
+        policy_resolver: PolicyResolver | None = None,
+        maint_notifications_config: MaintNotificationsConfig | None = None,
+        metadata_resolver: MetadataResolver | None = None,
+        topology_refresh_min_interval: float | None = None,
+        otel_config: OTelConfig | None = None,
         **kwargs,
     ):
         """
@@ -896,13 +1366,20 @@ class RedisCluster(
             listed in the CLUSTER SLOTS output.
             If you use dynamic DNS endpoints for startup nodes but CLUSTER SLOTS lists
             specific IP addresses, it is best to set it to false.
+            Either way, a topology refresh that gets no slot map covering all
+            slots from the startup nodes also asks the nodes of the current
+            topology.
         :param cluster_error_retry_attempts:
             @deprecated - Please configure the 'retry' object instead
             In case 'retry' object is set - this argument is ignored!
 
             Number of times to retry before raising an error when
             :class:`~.TimeoutError` or :class:`~.ConnectionError`, :class:`~.SlotNotCoveredError` or
-            :class:`~.ClusterDownError` are encountered
+            :class:`~.ClusterDownError` are encountered, or when a node cached as a
+            primary answers with :class:`~.ReadOnlyError`, or when a node answers
+            a blocking command with the UNBLOCKED error of a failover. A pipeline
+            does not retry the UNBLOCKED error, and ``WAIT`` and ``WAITAOF`` are
+            never retried after it
         :param retry:
             A retry object that defines the retry strategy and the number of
             retries for the cluster client. Its backoff sets the delay before
@@ -911,9 +1388,10 @@ class RedisCluster(
             waits a fixed 0.25 seconds before it. A topology refresh triggered
             by an error (connection errors, the ``reinitialize_steps`` MOVED
             threshold) is run by the first command attempt to start once it is
-            due, at most once per second; after refreshes that failed in a row,
-            the next one waits as long as the backoff gives for that many
-            failures, but at least one second. A command that failed with a
+            due, at most once per ``topology_refresh_min_interval``; after
+            refreshes that failed in a row, the next one waits as long as the
+            backoff gives for that many failures, but at least
+            ``topology_refresh_min_interval``. A command that failed with a
             connection error or a timeout gives up with
             :class:`~.RedisClusterUnreachableError` once a refresh that ended
             since reached no node, or when it runs out of retries while the
@@ -937,7 +1415,7 @@ class RedisCluster(
             Every MOVED error patches its slot, so the redirect goes to the new
             owner; the refresh is only asked for, and like every refresh
             triggered by an error, it is run by the next command attempt once
-            due, at most once per second.
+            due, at most once per ``topology_refresh_min_interval``.
         :param address_remap:
             An optional callable which, when provided with an internal network
             address of a node, e.g. a `(host, port)` tuple, will return the address
@@ -973,16 +1451,13 @@ class RedisCluster(
             routing from the connected server, pass a `DynamicMetadataResolver` built from a
             live `COMMAND` reply - use it with care, because reading that reply relies on a
             class in the private `redis._parsers` package. Note that a server-derived resolver
-            decides routing here too, and two families of command route worse from the live
-            reply than from the shipped records. The server tips commands such as `EXISTS` and
-            `DEL` with the `multi_shard` request policy this client does not yet implement. And
-            the `movablekeys` reads - `ZINTER`, `ZUNION`, `ZDIFF`, `ZINTERCARD`, `SINTERCARD`,
-            `XREAD` - report their keys only in their key specs, so the live reply yields
-            keyless policies that send them to an arbitrary node rather than the one holding
-            their keys; the shipped records withhold those policies instead, which is what
-            leaves the client to resolve the keys through `COMMAND GETKEYS`. So pair such a
-            resolver with an explicit `policy_resolver=StaticPolicyResolver()` to keep routing
-            on the shipped records.
+            decides routing here too, and the live tips route some commands differently from
+            the shipped records. `MGET` is split by hash slot instead of raising for keys in
+            different slots. `MSET`, `DEL` and `UNLINK` are split by hash slot too. A split
+            `MSET` is not atomic: if one slot fails, the keys of the other slots are still
+            written. `DBSIZE` and `KEYS` are sent to every primary instead of the default
+            node. So pair such a resolver with an explicit
+            `policy_resolver=StaticPolicyResolver()` to keep routing on the shipped records.
         :param maint_notifications_config:
             Configures the nodes connections to support maintenance notifications - see
             `redis.maint_notifications.MaintNotificationsConfig` for details.
@@ -990,6 +1465,26 @@ class RedisCluster(
             If not provided and protocol is RESP3, the maintenance notifications
             will be enabled by default (logic is included in the NodesManager
             initialization).
+        :param otel_config:
+            Per-client OpenTelemetry configuration - see
+            `redis.observability.OTelConfig` for details. Its custom attributes
+            are added to the metrics recorded for this client and its nodes, after
+            the ones of the configuration passed to
+            `get_observability_instance().init()`. Only `custom_attributes` is
+            read from it.
+        :param topology_refresh_min_interval:
+            The minimum number of seconds between two topology refreshes
+            triggered by errors (connection errors, the ``reinitialize_steps``
+            MOVED threshold, pipeline failures, pubsub repair). Requests made in
+            between are collapsed into one refresh, run by the next command
+            attempt once the interval has passed. After refreshes that failed in
+            a row, the ``retry`` backoff can make the wait longer, never shorter.
+            It is also the longest a command or pipeline retried after a
+            connection error waits for a refresh another thread is running.
+            0 lets every requested refresh run at once. Must be finite and not negative.
+            Server-pushed refreshes (SMIGRATED), the first initialization and the
+            refresh a ``CLUSTERDOWN`` or an uncovered slot runs are not limited.
+            Defaults to one second when not set.
         :**kwargs:
             Extra arguments that will be sent into Redis instance when created
             (See Official redis-py doc for supported kwargs - the only limitation
@@ -1016,6 +1511,28 @@ class RedisCluster(
             # The retries should be handled on cluster client level.
             raise RedisClusterException(
                 "The 'retry' argument cannot be used in kwargs when running in cluster mode."
+            )
+
+        if kwargs.get("ssl") and not issubclass(
+            kwargs.get("connection_class", SSLConnection), SSLConnection
+        ):
+            raise RedisClusterException(
+                "The 'ssl' argument requires 'connection_class' to be an "
+                "SSLConnection subclass"
+            )
+
+        if kwargs.pop("unix_socket_path", None) is not None:
+            raise RedisClusterException(
+                "RedisCluster does not currently support Unix Domain Socket connections"
+            )
+
+        if topology_refresh_min_interval is not None and (
+            not math.isfinite(topology_refresh_min_interval)
+            or topology_refresh_min_interval < 0
+        ):
+            raise RedisClusterException(
+                "Argument 'topology_refresh_min_interval' must be a finite,"
+                " non-negative number"
             )
 
         # Get the startup node/s
@@ -1056,8 +1573,19 @@ class RedisCluster(
         # If the user passed on_connect function we'll save it and run it
         # inside the RedisCluster.on_connect() function
         self.user_on_connect_func = kwargs.pop("redis_connect_func", None)
-        kwargs.update({"redis_connect_func": self.on_connect})
+        if self.user_on_connect_func is None:
+            # Only redis-py's own handshake and READONLY run then, so an auth
+            # error from them keeps the socket, as after the default handshake
+            kwargs.update(
+                {"redis_connect_func": _builtin_connect_func(self.on_connect)}
+            )
+        else:
+            kwargs.update({"redis_connect_func": self.on_connect})
         kwargs = cleanup_kwargs(**kwargs)
+        self.otel_config = otel_config
+        if otel_config is not None:
+            # A connection kwarg, so it reaches every node's pool and connections
+            kwargs["otel_config"] = otel_config
         if retry:
             self.retry = retry
         else:
@@ -1100,7 +1628,6 @@ class RedisCluster(
         self.node_flags = self.__class__.NODE_FLAGS.copy()
         self.read_from_replicas = read_from_replicas
         self.load_balancing_strategy = load_balancing_strategy
-        self.reinitialize_counter = 0
         self.reinitialize_steps = reinitialize_steps
         if event_dispatcher is None:
             self._event_dispatcher = EventDispatcher()
@@ -1129,6 +1656,7 @@ class RedisCluster(
             event_dispatcher=self._event_dispatcher,
             maint_notifications_config=maint_notifications_config,
             himport_registry=self._himport_registry,
+            topology_refresh_min_interval=topology_refresh_min_interval,
             **kwargs,
         )
 
@@ -1156,25 +1684,6 @@ class RedisCluster(
             self.__class__.REPLICAS: RequestPolicy.ALL_REPLICAS,
             self.__class__.DEFAULT_NODE: RequestPolicy.DEFAULT_NODE,
             SLOT_ID: RequestPolicy.DEFAULT_KEYED,
-        }
-
-        self._policies_callback_mapping: dict[
-            Union[RequestPolicy, ResponsePolicy], Callable
-        ] = {
-            RequestPolicy.DEFAULT_KEYLESS: lambda command_name: [
-                self.get_keyless_target_node(command_name)
-            ],
-            RequestPolicy.DEFAULT_KEYED: lambda command,
-            *args: self.get_nodes_from_slot(command, *args),
-            RequestPolicy.DEFAULT_NODE: lambda: [self.get_default_node()],
-            RequestPolicy.ALL_SHARDS: self.get_primaries,
-            RequestPolicy.ALL_NODES: self.get_nodes,
-            RequestPolicy.ALL_REPLICAS: self.get_replicas,
-            RequestPolicy.MULTI_SHARD: lambda *args,
-            **kwargs: self._split_multi_shard_command(*args, **kwargs),
-            RequestPolicy.SPECIAL: self.get_special_nodes,
-            ResponsePolicy.DEFAULT_KEYLESS: lambda res: res,
-            ResponsePolicy.DEFAULT_KEYED: lambda res: res,
         }
 
         # ``policy_resolver`` is the routing view of a metadata resolver, so the two
@@ -1357,29 +1866,149 @@ class RedisCluster(
         replica_safe = (
             self.read_from_replicas or self.load_balancing_strategy is not None
         ) and self._is_replica_safe(command)
-        node = self.nodes_manager.get_node_from_slot(
+        return [
+            self.nodes_manager.get_node_from_slot(
+                slot,
+                replica_safe,
+                self.load_balancing_strategy if replica_safe else None,
+            )
+        ]
+
+    def _get_node_from_slot(self, command: str, slot: int) -> "ClusterNode":
+        """
+        Returns the node a command for the given slot is sent to, a replica when the
+        command is replica safe and the client reads from replicas - for a command whose
+        slot is already known, so its keys are not hashed again.
+        """
+        replica_safe = (
+            self.read_from_replicas or self.load_balancing_strategy is not None
+        ) and self._is_replica_safe(command)
+        return self.nodes_manager.get_node_from_slot(
             slot,
             replica_safe,
             self.load_balancing_strategy if replica_safe else None,
         )
-        return [node]
 
-    def _split_multi_shard_command(self, *args, **kwargs) -> list[dict]:
+    def _split_multi_shard_command(self, *args) -> Optional[List[_MultiShardSplit]]:
         """
-        Splits the command with Multi-Shard policy, to the multiple commands
+        Splits a command with the MULTI_SHARD request policy into one command per hash
+        slot of its keys - see ``_split_by_slot``.
         """
-        keys = self._get_command_keys(*args)
-        commands = []
+        return _split_by_slot(
+            args, self.commands_parser.commands.get(args[0].lower()), self.keyslot
+        )
 
-        for key in keys:
-            commands.append(
-                {
-                    "args": (args[0], key),
-                    "kwargs": kwargs,
-                }
+    def _execute_multi_shard_command(
+        self,
+        command: str,
+        splits: List[_MultiShardSplit],
+        response_policy: ResponsePolicy,
+        **kwargs,
+    ):
+        """
+        Sends the commands of a split MULTI_SHARD command in one pipeline and merges the
+        replies - see ``_merge_multi_shard_replies``.
+
+        The pipeline batches the commands per node, so the command costs one round trip
+        per node rather than one per slot. Each command names the node holding its slot,
+        so the pipeline does not split it again, and a command that fails is retried on its
+        own, routed by its keys: the pipeline retries a connection error or a redirection,
+        and the errors only the client retries - CLUSTERDOWN, or a slot the client knows
+        no node for - are resent here, with the retries of a command sent on its own. A
+        slot that succeeded is therefore not sent again, which would run a write twice
+        and change what a summed reply counts. The failed slots are resent one at a time.
+        """
+        # Run a topology refresh an earlier error asked for first, as the retry loop of a
+        # command sent on its own does, so the slots are routed by the refreshed topology
+        if self.nodes_manager._refresh_requested:
+            self.nodes_manager._run_requested_refresh(self.retry)
+        replica_safe = (
+            self.read_from_replicas or self.load_balancing_strategy is not None
+        ) and self._is_replica_safe(command)
+        load_balancing_strategy = self.load_balancing_strategy if replica_safe else None
+        pipe = self.pipeline()
+        replies: List[Any] = [None] * len(splits)
+        # The node each slot's command is queued for. None for a slot that is not queued
+        # or is resent: its error is recorded by the command that raised it.
+        nodes: List[Optional[ClusterNode]] = [None] * len(splits)
+        for index, (slot, slot_args, _, keys) in enumerate(splits):
+            try:
+                nodes[index] = self.nodes_manager.get_node_from_slot(
+                    slot, replica_safe, load_balancing_strategy
+                )
+            except SlotNotCoveredError as e:
+                replies[index] = e
+                continue
+            pipe.execute_command(
+                *slot_args, target_nodes=[nodes[index]], **_with_keys(kwargs, keys)
             )
 
-        return commands
+        queued = [index for index, node in enumerate(nodes) if node is not None]
+        for index, reply in zip(queued, pipe.execute(raise_on_error=False)):
+            replies[index] = reply
+        for index, ((_, slot_args, _, keys), reply) in enumerate(zip(splits, replies)):
+            if isinstance(reply, self.ERRORS_ALLOW_RETRY) and not isinstance(
+                reply, ClusterPipeline.ERRORS_ALLOW_RETRY
+            ):
+                nodes[index] = None
+                try:
+                    replies[index] = self.execute_command(
+                        *slot_args, **_with_keys(kwargs, keys)
+                    )
+                except RedisError as e:
+                    replies[index] = e
+
+        slot_replies: Dict[int, Any] = {}
+        for index, ((slot, _, _, _), reply) in enumerate(zip(splits, replies)):
+            if isinstance(reply, BaseException):
+                # A command sent on its own counts the error it fails with. The pipeline
+                # counts none, so an error read from it is counted here; one a retry
+                # raised carries the connection its command already counted it on.
+                node = nodes[index]
+                if node is not None and not hasattr(reply, "connection"):
+                    self._record_error_metric(
+                        error=reply, connection=node, is_internal=False
+                    )
+                raise reply
+            slot_replies[slot] = reply
+        return _merge_multi_shard_replies(slot_replies, splits, response_policy)
+
+    def _execute_multi_shard_command_per_slot(
+        self,
+        command: str,
+        splits: List[_MultiShardSplit],
+        response_policy: ResponsePolicy,
+        slot_replies: Dict[int, Any],
+        **kwargs,
+    ):
+        """
+        Sends each command of a split MULTI_SHARD command to the node holding its slot on
+        its own, and merges the replies - see ``_merge_multi_shard_replies``. Used instead
+        of ``_execute_multi_shard_command`` when the client caches replies: a pipeline
+        never reads the client-side cache, while a command sent on its own may be answered
+        from it.
+
+        ``slot_replies`` holds the replies of the slots that already succeeded. The caller
+        keeps it across its retry attempts, so a retry resends only the slots that failed:
+        resending one that succeeded would run a write twice and change what a summed reply
+        counts. A slot is fixed by its keys, so it names the same command on every attempt,
+        while its node is looked up again in case the topology changed.
+        """
+        replica_safe = (
+            self.read_from_replicas or self.load_balancing_strategy is not None
+        ) and self._is_replica_safe(command)
+        load_balancing_strategy = self.load_balancing_strategy if replica_safe else None
+        for slot, slot_args, _, keys in splits:
+            if slot in slot_replies:
+                continue
+            node = self.nodes_manager.get_node_from_slot(
+                slot, replica_safe, load_balancing_strategy
+            )
+            slot_replies[slot] = self._execute_command(
+                node, *slot_args, **_with_keys(kwargs, keys)
+            )
+
+        return _merge_multi_shard_replies(slot_replies, splits, response_policy)
 
     def get_special_nodes(self) -> Optional[list["ClusterNode"]]:
         """
@@ -1397,30 +2026,6 @@ class RedisCluster(
         Returns a random primary node
         """
         return random.choice(self.get_primaries())
-
-    def _evaluate_all_succeeded(self, res):
-        """
-        Evaluate the result of a command with ResponsePolicy.ALL_SUCCEEDED
-        """
-        first_successful_response = None
-
-        if isinstance(res, dict):
-            for key, value in res.items():
-                if value:
-                    if first_successful_response is None:
-                        first_successful_response = {key: value}
-                else:
-                    return {key: False}
-        else:
-            for response in res:
-                if response:
-                    if first_successful_response is None:
-                        # Dynamically resolve type
-                        first_successful_response = type(response)(response)
-                else:
-                    return type(response)(False)
-
-        return first_successful_response
 
     def set_default_node(self, node):
         """
@@ -1453,7 +2058,13 @@ class RedisCluster(
             )
         return target_node.redis_connection.monitor()
 
-    def pubsub(self, node=None, host=None, port=None, **kwargs):
+    def pubsub(
+        self,
+        node: "ClusterNode | None" = None,
+        host: str | None = None,
+        port: int | None = None,
+        **kwargs: Any,
+    ) -> "ClusterPubSub":
         """
         Allows passing a ClusterNode, or host&port, to get a pubsub instance
         connected to the specified node
@@ -1487,6 +2098,21 @@ class RedisCluster(
             key_prefix=key_prefix,
             ignore_subscribe_messages=ignore_subscribe_messages,
         )
+
+    @property
+    def reinitialize_counter(self) -> int:
+        """
+        The MOVED errors counted towards ``reinitialize_steps``.
+
+        The counter lives on the NodesManager.
+        So the client and every pipeline that shares the client's NodesManager
+        count on the same counter, however the pipeline was built.
+        """
+        return self.nodes_manager._reinitialize_counter
+
+    @reinitialize_counter.setter
+    def reinitialize_counter(self, value: int) -> None:
+        self.nodes_manager._reinitialize_counter = value
 
     def pipeline(self, transaction=None, shard_hint=None):
         """
@@ -1606,9 +2232,10 @@ class RedisCluster(
 
     def _resolve_command_policies(
         self, *args, target_nodes_specified: bool = False
-    ) -> Tuple[str, Union[CommandPolicies, CommandMetadata]]:
+    ) -> Tuple[str, CommandPolicies | CommandMetadata, int | None]:
         """
-        Resolves the policies a command routes and aggregates by.
+        Resolves the policies a command routes and aggregates by, and the slot of its
+        keys when finding the policies took computing it.
 
         Returns the name the policies were decided by along with the record, because the
         name a command is known by is not always ``args[0]``: a container command is
@@ -1622,53 +2249,68 @@ class RedisCluster(
 
         First choice is the policy resolver. When it does not know the command, the
         fallbacks are the command's ``COMMAND_FLAGS`` entry and then whether the command
-        carries a key.
+        carries a key. ``target_nodes_specified`` says the caller picked the targets, as
+        named nodes or as a nodes flag.
+
+        That last fallback computes the command's slot, which is returned so the caller
+        can pass it to ``_determine_nodes`` instead of computing it again. Every other
+        branch returns ``None`` for the slot.
         """
         command = args[0].upper()
         if len(args) >= 2 and f"{args[0]} {args[1]}".upper() in self.command_flags:
             command = f"{args[0]} {args[1]}".upper()
 
         if target_nodes_specified:
-            # The caller named its targets, so nothing is routed from here - and the
+            # The caller picked its targets - named nodes, or a nodes flag that
+            # ``_determine_nodes`` resolves - so nothing is routed from here, and the
             # command's own aggregation must not apply either. A response policy resolved
             # for the whole cluster (``ONE_SUCCEEDED``, an ``AGG_*``) would short-circuit
             # the loop over the nodes the caller picked, or fold their replies into one.
             # Answer with the record that aggregates nothing, and skip the resolver: with
             # the targets given, neither of its answers is used.
-            return command, _DEFAULT_KEYLESS_METADATA
+            return command, _DEFAULT_KEYLESS_METADATA, None
 
         policies = self._policy_resolver.resolve(args[0].lower())
         if policies:
-            return command, policies
+            return command, policies, None
 
         command_flag = self.command_flags.get(command)
         if command_flag:
             if command_flag in self._command_flags_mapping:
-                return command, _METADATA_BY_REQUEST_POLICY[
-                    self._command_flags_mapping[command_flag]
-                ]
-            return command, _DEFAULT_KEYLESS_METADATA
+                return (
+                    command,
+                    _METADATA_BY_REQUEST_POLICY[
+                        self._command_flags_mapping[command_flag]
+                    ],
+                    None,
+                )
+            return command, _DEFAULT_KEYLESS_METADATA, None
 
         # Unflagged and unresolved, so the command routes by its key. Without a default
         # node the topology is not known yet and there is no slot to route by.
         if not self.get_default_node():
-            return command, _DEFAULT_KEYLESS_METADATA
+            return command, _DEFAULT_KEYLESS_METADATA, None
 
         slot = self.determine_slot(*args)
         if slot is None:
-            return command, _DEFAULT_KEYLESS_METADATA
+            return command, _DEFAULT_KEYLESS_METADATA, None
 
-        return command, _DEFAULT_KEYED_METADATA
+        return command, _DEFAULT_KEYED_METADATA, slot
 
     def _determine_nodes(
-        self, *args, request_policy: Optional[RequestPolicy] = None, **kwargs
+        self,
+        *args,
+        request_policy: RequestPolicy | None = None,
+        slot: int | None = None,
+        **kwargs,
     ) -> List["ClusterNode"]:
         """
         Determines a nodes the command should be executed on.
 
         The caller resolves the command's own policy - see
         ``_resolve_command_policies`` - so the only decision left here is an explicit
-        nodes flag, which overrides it.
+        nodes flag, which overrides it. ``slot`` is the slot that resolution already
+        computed, if it did, so a keyed command is not hashed twice.
         """
         command = args[0].upper()
         if len(args) >= 2 and f"{args[0]} {args[1]}".upper() in self.command_flags:
@@ -1682,19 +2324,15 @@ class RedisCluster(
 
         if request_policy is None:
             raise RedisClusterException(
-                f"No targets were found to execute {args} command on"
+                "No targets were found to execute "
+                f"{truncate_text(command_text(args))} command on"
             )
 
-        policy_callback = self._policies_callback_mapping[request_policy]
-
-        if request_policy == RequestPolicy.DEFAULT_KEYED:
-            nodes = policy_callback(command, *args)
-        elif request_policy == RequestPolicy.MULTI_SHARD:
-            nodes = policy_callback(*args, **kwargs)
-        elif request_policy == RequestPolicy.DEFAULT_KEYLESS:
-            nodes = policy_callback(args[0])
+        if slot is not None:
+            # Only the keyed fallback of ``_resolve_command_policies`` computes a slot
+            nodes = [self._get_node_from_slot(command, slot)]
         else:
-            nodes = policy_callback()
+            nodes = _REQUEST_POLICY_CALLBACKS[request_policy](self, command, *args)
 
         if args[0].lower() == "ft.aggregate":
             self._aggregate_nodes = nodes
@@ -1755,6 +2393,11 @@ class RedisCluster(
             RedisClusterException: If the cluster has no default node to resolve
                 the keys against, which is the case before the slots cache is
                 first populated and after the client is closed.
+            ConnectionError: If the default node cannot be reached. A topology
+                refresh is asked for and the default node is replaced first, so
+                a retry asks another node.
+            TimeoutError: If the default node times out; handled as a
+                ConnectionError.
         """
         default_node = self.get_default_node()
         if default_node is None:
@@ -1767,10 +2410,34 @@ class RedisCluster(
             raise RedisClusterException(
                 "The cluster has no default node to resolve the keys of this "
                 "command against. The client may be closed, or not initialized "
-                f"yet.\nCommand: {args}"
+                f"yet.\nCommand: {truncate_text(command_text(args))}"
             )
 
-        return self.commands_parser.get_keys(default_node.redis_connection, *args)
+        try:
+            return self.commands_parser.get_keys(default_node.redis_connection, *args)
+        except (ConnectionError, TimeoutError) as e:
+            if not isinstance(e, self.NOT_NODE_FAILURE_ERRORS):
+                # this is used to report the metrics based on host and port info
+                e.connection = default_node
+                # The retry looks the keys up on another node, so it does not
+                # wait for the refresh asked for below
+                e.retry_goes_elsewhere = True
+
+                # The keys of some commands, such as XREAD, are found by asking the
+                # default node (COMMAND GETKEYS), which is also asked for the
+                # command table when a command is missing from it (COMMAND). A
+                # failure to reach it is handled as for a command that fails on a
+                # node: the node moves to the end of the cached nodes, and a
+                # refresh that tries it last is asked for. The default node is also
+                # replaced now: the refresh runs only once due, and until then a
+                # retry would ask the same node again.
+                self.nodes_manager.move_node_to_end_of_cached_nodes(default_node.name)
+                self.nodes_manager._request_refresh(
+                    last_failed_node_name=default_node.name
+                )
+                if default_node == self.get_default_node():
+                    self.replace_default_node()
+            raise
 
     def determine_slot(self, *args) -> Optional[int]:
         """
@@ -1806,11 +2473,13 @@ class RedisCluster(
         # EVAL and EVALSHA are common enough that it's wasteful to go to the
         # redis server to parse the keys. Besides, there is a bug in redis<7.0
         # where `self._get_command_keys()` fails anyway. So, we special case
-        # EVAL/EVALSHA.
-        if command.upper() in ("EVAL", "EVALSHA"):
+        # EVAL/EVALSHA, and their read-only variants, which take the same arguments.
+        if command.upper() in _EVAL_COMMANDS:
             # command syntax: EVAL "script body" num_keys ...
             if len(args) <= 2:
-                raise RedisClusterException(f"Invalid args in command: {args}")
+                raise RedisClusterException(
+                    f"Invalid args in command: {truncate_text(command_text(args))}"
+                )
             num_actual_keys = int(args[2])
             eval_keys = args[3 : 3 + num_actual_keys]
             # if there are 0 keys, that means the script can be run on any node
@@ -1828,9 +2497,17 @@ class RedisCluster(
                 raise RedisClusterException(
                     "No way to dispatch this command to Redis Cluster. "
                     "Missing key.\nYou can execute the command by specifying "
-                    f"target nodes.\nCommand: {args}"
+                    f"target nodes.\nCommand: {truncate_text(command_text(args))}"
                 )
 
+        return self._slot_of_keys(command, keys)
+
+    def _slot_of_keys(self, command: str, keys: List[Any] | Tuple[Any, ...]) -> int:
+        """
+        Returns the slot the given keys of a command map to.
+
+        Raises a RedisClusterException if the keys don't all map to the same key slot.
+        """
         # single key command
         if len(keys) == 1:
             return self.keyslot(keys[0])
@@ -1900,21 +2577,21 @@ class RedisCluster(
             dict<Any, ClusterNode>
         """
         target_nodes_specified = False
-        is_default_node = False
         target_nodes = None
         passed_targets = kwargs.pop("target_nodes", None)
-        if (
-            passed_targets is not None
-            and not self._is_nodes_flag(passed_targets)
-            and not (
+        nodes_flag = False
+        if passed_targets is not None:
+            nodes_flag = self._is_nodes_flag(passed_targets)
+            if not nodes_flag and not (
                 isinstance(passed_targets, (list, dict, str)) and not passed_targets
-            )
-        ):
-            target_nodes = self._parse_target_nodes(passed_targets)
-            target_nodes_specified = True
+            ):
+                target_nodes = self._parse_target_nodes(passed_targets)
+                target_nodes_specified = True
 
-        command, command_policies = self._resolve_command_policies(
-            *args, target_nodes_specified=target_nodes_specified
+        # A nodes flag picks the targets too: ``_determine_nodes`` resolves it, and the
+        # command's own aggregation must not apply to the replies
+        command, command_policies, slot = self._resolve_command_policies(
+            *args, target_nodes_specified=target_nodes_specified or nodes_flag
         )
 
         # If an error that allows retrying was thrown, a refresh of the nodes
@@ -1940,12 +2617,51 @@ class RedisCluster(
         last_error: Optional[Exception] = None
         last_refresh_at: Optional[float] = None
 
+        # A MULTI_SHARD command whose keys span several slots is split once, as a slot is
+        # fixed by its keys. Without a client-side cache the split is sent in one pipeline,
+        # which retries the failed slots itself, so it is not retried here as well.
+        splits = None
+        if (
+            not target_nodes_specified
+            and command_policies.request_policy == RequestPolicy.MULTI_SHARD
+        ):
+            splits = self._split_multi_shard_command(*args)
+            if (
+                splits is not None
+                and len(splits) > 1
+                and self.nodes_manager._cache is None
+            ):
+                return self._execute_multi_shard_command(
+                    command, splits, command_policies.response_policy, **kwargs
+                )
+
+        # The replies already got, kept across the attempts so a retry sends the command
+        # only where it has not been answered: sending it again would run a write twice,
+        # and change what a summed reply counts. Keyed by slot for a split MULTI_SHARD
+        # command, by node name for a command sent to several nodes. Allocated only for
+        # those: a command sent to one node is retried whole.
+        replies: Optional[Dict[Any, Any]] = None
+
+        # Whether the retry waits for the topology refresh the connection error
+        # of the previous attempt asked for, as it goes to the same node
+        waits_for_refresh = False
+
         for _ in range(execute_attempts):
+            # Whether the attempt targets the default node alone: only an
+            # attempt that failed on it replaces it, not one that failed before
+            # its nodes were determined
+            is_default_node = False
+            # Whether the attempt got as far as its target nodes
+            routed = False
             # Run a topology refresh an earlier error asked for, once due. The
             # flag is read inline: this runs before every attempt.
             if self.nodes_manager._refresh_requested:
                 self.nodes_manager._run_requested_refresh(self.retry)
             if last_error is not None:
+                if waits_for_refresh:
+                    # The refresh the error asked for may be running on
+                    # another thread; the slot map it brings routes this retry
+                    self.nodes_manager._wait_for_running_refresh()
                 outage_error = self.nodes_manager._error_instead_of_retry(
                     last_error, last_refresh_at
                 )
@@ -1954,28 +2670,73 @@ class RedisCluster(
             try:
                 res = {}
                 if not target_nodes_specified:
-                    # Determine the nodes to execute the command on
-                    target_nodes = self._determine_nodes(
-                        *args,
-                        request_policy=command_policies.request_policy,
-                        nodes_flag=passed_targets,
-                    )
+                    if splits is None:
+                        # Only the first attempt reuses the slot. A retry computes it
+                        # again, as a command without keys gets a new random slot on
+                        # each attempt - also after an attempt that found no node for it
+                        attempt_slot, slot = slot, None
+                        # Determine the nodes to execute the command on
+                        target_nodes = self._determine_nodes(
+                            *args,
+                            request_policy=command_policies.request_policy,
+                            nodes_flag=passed_targets,
+                            slot=attempt_slot,
+                        )
+                    elif len(splits) > 1:
+                        if replies is None:
+                            replies = {}
+                        return self._execute_multi_shard_command_per_slot(
+                            command,
+                            splits,
+                            command_policies.response_policy,
+                            replies,
+                            **kwargs,
+                        )
+                    else:
+                        # One slot: sent as it is, to the node of the slot the split
+                        # already computed
+                        target_nodes = [self._get_node_from_slot(command, splits[0][0])]
 
                     if not target_nodes:
                         raise RedisClusterException(
-                            f"No targets were found to execute {args} command on"
+                            "No targets were found to execute "
+                            f"{truncate_text(command_text(args))} command on"
                         )
-                    # Per attempt: only an attempt that failed on the default
-                    # node replaces it
                     is_default_node = (
                         len(target_nodes) == 1
                         and target_nodes[0] == self.get_default_node()
                     )
+                routed = True
+                one_succeeded = (
+                    command_policies.response_policy == ResponsePolicy.ONE_SUCCEEDED
+                )
+                fan_out = len(target_nodes) > 1
+                if fan_out and replies is None:
+                    replies = {}
                 for node in target_nodes:
-                    res[node.name] = self._execute_command(node, *args, **kwargs)
+                    if fan_out and node.name in replies:
+                        # Answered on an earlier attempt
+                        res[node.name] = replies[node.name]
+                        continue
+                    try:
+                        reply = self._execute_command(node, *args, **kwargs)
+                    except RedisError as e:
+                        # Every node is asked: the one that succeeds is not known up front.
+                        # SCRIPT KILL succeeds only on the shard running the script.
+                        if not one_succeeded:
+                            raise
+                        res[node.name] = e
+                        continue
+                    res[node.name] = reply
+                    if fan_out:
+                        replies[node.name] = reply
 
-                    if command_policies.response_policy == ResponsePolicy.ONE_SUCCEEDED:
-                        break
+                if one_succeeded:
+                    res, error = _split_successes_and_failure(
+                        res, command_policies.response_policy
+                    )
+                    if error is not None:
+                        raise error
 
                 # Return the processed result
                 # ``command``, not ``args[0]``: the result callbacks are keyed by the name
@@ -1990,9 +2751,14 @@ class RedisCluster(
                     **kwargs,
                 )
             except Exception as e:
-                if retry_attempts > 0 and type(e) in self.__class__.ERRORS_ALLOW_RETRY:
-                    if is_default_node:
-                        # Replace the default cluster node
+                if retry_attempts > 0 and (
+                    type(e) in self.__class__.ERRORS_ALLOW_RETRY
+                    or getattr(e, "failover_seen", False)
+                ):
+                    if is_default_node and target_nodes[0] == self.get_default_node():
+                        # Replace the default cluster node, unless the attempt
+                        # replaced it already: a lookup of the command's keys
+                        # that fails on it after a MOVED does
                         self.replace_default_node()
                     # The nodes and slots cache were reinitialized.
                     # Try again with the new cluster setup.
@@ -2022,6 +2788,26 @@ class RedisCluster(
                     # Space the attempts out as the retry backoff says; the
                     # refresh the error asked for runs after this delay
                     delay = self._retry_backoff_delay(self.retry, failure_count)
+                    # A node that refused or dropped the connection gets the
+                    # retry again until a refresh moves its slots, so the retry
+                    # waits for a refresh another thread is running, unless
+                    # the error came before the attempt was routed or from a
+                    # key lookup, or the command is routed so that the retry
+                    # goes to another node
+                    waits_for_refresh = (
+                        routed
+                        and type(e) is ConnectionError
+                        and not getattr(e, "retry_goes_elsewhere", False)
+                        and self._retry_goes_to_same_node(
+                            command_policies.request_policy,
+                            passed_targets if nodes_flag else None,
+                            (
+                                self.read_from_replicas
+                                or self.load_balancing_strategy is not None
+                            )
+                            and self._is_replica_safe(command),
+                        )
+                    )
                     if delay > 0:
                         time.sleep(delay)
                     continue
@@ -2094,9 +2880,13 @@ class RedisCluster(
 
         while ttl > 0:
             ttl -= 1
+            # The previous attempt's connection was released by its finally and
+            # may already belong to another caller. Forget it, so a failed
+            # checkout below does not disconnect or release it a second time.
+            connection = None
             try:
                 if asking:
-                    target_node = self.get_node(node_name=redirect_addr)
+                    target_node = self.get_node(*redirect_addr)
                 elif moved:
                     # MOVED occurred and the slots cache was updated,
                     # refresh the target node
@@ -2154,7 +2944,27 @@ class RedisCluster(
                     kwargs.pop("keys", None)
                 else:
                     connection.send_command(*args, **kwargs)
-                    response = redis_node.parse_response(connection, command, **kwargs)
+                    if (
+                        len(args) > 1
+                        and isinstance(command, str)
+                        and command in _COMMAND_NAMES
+                    ):
+                        callback_name = _get_response_callback_name(
+                            args, redis_node.response_callbacks
+                        )
+                    else:
+                        callback_name = command
+                    response = redis_node.parse_response(
+                        connection,
+                        callback_name,
+                        _block_time=(
+                            _block_time_seconds(args)
+                            if isinstance(command, str)
+                            and command in _BLOCK_TIME_ARGUMENTS
+                            else None
+                        ),
+                        **kwargs,
+                    )
 
                     # Remove keys entry, it needs only for cache.
                     kwargs.pop("keys", None)
@@ -2170,7 +2980,7 @@ class RedisCluster(
                     connection=connection,
                 )
                 return response
-            except AuthenticationError as e:
+            except _AUTH_ERRORS as e:
                 e.connection = connection if connection is not None else target_node
                 self._record_command_metric(
                     command_name=command,
@@ -2274,6 +3084,7 @@ class RedisCluster(
                         f"MOVED error received for command {args_log_str}, on node {target_node.name}, "
                         f"and connection: {connection}, {connection_details}, error: {e}"
                     )
+                _fill_missing_redirect_host(e, target_node.host)
                 # Patch the slots/nodes cache with the redirected node and try
                 # again. Every 'reinitialize_steps' MOVED errors, also ask for a
                 # refresh of the whole topology, run by the next attempt of any
@@ -2290,7 +3101,9 @@ class RedisCluster(
                 ):
                     # The refresh also queries the node the error pointed to
                     self.nodes_manager._request_refresh(
-                        additional_startup_nodes_info=[(e.host, e.port)]
+                        additional_startup_nodes_info=[
+                            self.nodes_manager.remap_host_port(e.host, e.port)
+                        ]
                     )
                     # Reset the counter
                     self.reinitialize_counter = 0
@@ -2346,7 +3159,8 @@ class RedisCluster(
                         f"ASK error received for command {args_log_str}, on node {target_node.name}, "
                         f"and connection: {connection}, {connection_details}, error: {e}"
                     )
-                redirect_addr = get_node_name(host=e.host, port=e.port)
+                _fill_missing_redirect_host(e, target_node.host)
+                redirect_addr = self.nodes_manager.remap_host_port(e.host, e.port)
                 asking = True
 
                 self._record_command_metric(
@@ -2386,6 +3200,15 @@ class RedisCluster(
                 )
                 raise
             except ResponseError as e:
+                if connection is not None and _is_unblocked_by_failover(e):
+                    # The server closes the connection after this reply
+                    connection.disconnect(error=e)
+                if _shows_failover(e, target_node):
+                    if _can_be_resent_after_failover(args[0]):
+                        e.failover_seen = True
+                    # Ask for a topology refresh, run by the next attempt, of
+                    # any command, once due; the caller retries this one
+                    self.nodes_manager._request_refresh()
                 # this is used to report the metrics based on host and port info
                 # ResponseError typically happens after get_connection() succeeds,
                 # so connection should be available
@@ -2430,6 +3253,9 @@ class RedisCluster(
         )
         raise e
 
+    #: The per-client OpenTelemetry configuration shared with every node.
+    otel_config: OTelConfig | None = None
+
     def _record_command_metric(
         self,
         command_name: str,
@@ -2451,17 +3277,19 @@ class RedisCluster(
             server_port=port,
             db_namespace=db,
             error=error,
+            otel_config=self.otel_config,
         )
 
     def _record_error_metric(
         self,
         error: Exception,
-        connection: Connection,
+        connection: Union[Connection, "ClusterNode"],
         is_internal: bool = True,
         retry_attempts: Optional[int] = None,
     ):
         """
         Records error count metric directly.
+        Accepts either a Connection or ClusterNode object.
         """
         record_error_count(
             server_address=connection.host,
@@ -2471,6 +3299,7 @@ class RedisCluster(
             error_type=error,
             retry_attempts=retry_attempts if retry_attempts is not None else 0,
             is_internal=is_internal,
+            otel_config=self.otel_config,
         )
 
     def close(self) -> None:
@@ -2492,15 +3321,23 @@ class RedisCluster(
 
         `res` should be in the following format:
             Dict<node_name, command_result>
+
+        A command's own result callback merges the replies when it has one. Otherwise a
+        single reply is returned as it is, and the replies of several nodes are folded by
+        the command's response policy.
         """
         if command in self.result_callbacks:
-            res = self.result_callbacks[command](command, res, **kwargs)
+            return self.result_callbacks[command](command, res, **kwargs)
         elif len(res) == 1:
             # When we execute the command on a single node, we can
             # remove the dictionary and return a single response
-            res = list(res.values())[0]
+            return list(res.values())[0]
+        elif response_policy == ResponsePolicy.SPECIAL:
+            special = _SPECIAL_RESPONSE_CALLBACKS.get(command)
+            if special is not None:
+                return special(res)
 
-        return self._policies_callback_mapping[response_policy](res)
+        return _RESPONSE_POLICY_CALLBACKS[response_policy](res)
 
     def load_external_module(self, funcname, func):
         """
@@ -2538,7 +3375,7 @@ class RedisCluster(
 class ClusterNode:
     def __init__(self, host, port, server_type=None, redis_connection=None):
         if host == "localhost":
-            host = socket.gethostbyname(host)
+            host = _resolve_localhost()
 
         self.host = host
         self.port = port
@@ -2641,17 +3478,18 @@ class NodesManager:
         startup_nodes: list[ClusterNode],
         from_url=False,
         require_full_coverage=False,
-        lock: Optional[threading.RLock] = None,
+        lock: "threading.RLock | None" = None,
         dynamic_startup_nodes=True,
         connection_pool_class=ConnectionPool,
-        address_remap: Optional[Callable[[Tuple[str, int]], Tuple[str, int]]] = None,
-        cache: Optional[CacheInterface] = None,
-        cache_config: Optional[CacheConfig] = None,
-        cache_factory: Optional[CacheFactoryInterface] = None,
-        event_dispatcher: Optional[EventDispatcher] = None,
-        maint_notifications_config: Optional[MaintNotificationsConfig] = None,
+        address_remap: Callable[[Tuple[str, int]], Tuple[str, int]] | None = None,
+        cache: CacheInterface | None = None,
+        cache_config: CacheConfig | None = None,
+        cache_factory: CacheFactoryInterface | None = None,
+        event_dispatcher: EventDispatcher | None = None,
+        maint_notifications_config: MaintNotificationsConfig | None = None,
         himport_registry: HImportRegistry | None = None,
-        metadata_resolver: Optional[MetadataResolver] = None,
+        metadata_resolver: MetadataResolver | None = None,
+        topology_refresh_min_interval: float | None = None,
         **kwargs,
     ):
         # Shared, cluster-wide HIMPORT registry object, injected onto every node's pool
@@ -2673,6 +3511,9 @@ class NodesManager:
         # every node must resolve command metadata - and therefore cache eligibility -
         # through the one object the cluster client was configured with.
         self._metadata_resolver = metadata_resolver
+        # The minimum interval between error-triggered refreshes, or None for
+        # _TOPOLOGY_REFRESH_MIN_INTERVAL_SECONDS. See _refresh_due.
+        self._topology_refresh_min_interval = topology_refresh_min_interval
 
         self._cache: Optional[CacheInterface] = None
         if cache:
@@ -2734,6 +3575,11 @@ class NodesManager:
         # the error does not keep the frames of that refresh alive. See
         # _error_to_raise.
         self._last_refresh_unreachable_args: Optional[Tuple[Any, ...]] = None
+        # The MOVED errors counted towards reinitialize_steps, read and written
+        # through RedisCluster.reinitialize_counter.
+        # It lives here so that the client and every pipeline that shares this
+        # NodesManager count on one counter, however the pipeline was built.
+        self._reinitialize_counter = 0
         # A refresh requested by an error path and not run yet; the next
         # command runs it once it is due. All written under _lock.
         self._refresh_requested = False
@@ -2741,6 +3587,12 @@ class NodesManager:
         self._requested_additional_startup_nodes: List[Tuple[str, int]] = []
         self._requested_last_failed_node_name: Optional[str] = None
         self._requested_disconnect_startup_nodes_pools = True
+        # The number of topology refreshes running, each counted from the
+        # moment _run_requested_refresh takes it or initialize starts, and the
+        # event set when the last of them ends: a command retried after a
+        # connection error waits for it. Both written under _lock.
+        self._running_refreshes = 0
+        self._refreshes_done: Optional[threading.Event] = None
 
         if event_dispatcher is None:
             self._event_dispatcher = EventDispatcher()
@@ -2767,7 +3619,7 @@ class NodesManager:
         if host and port:
             # the user passed host and port
             if host == "localhost":
-                host = socket.gethostbyname(host)
+                host = _resolve_localhost()
             with self._lock:
                 return self.nodes_cache.get(get_node_name(host=host, port=port))
         elif node_name:
@@ -2781,8 +3633,11 @@ class NodesManager:
         Update the slot's node with the redirected one
         """
         node_changed = False
+        # The redirect carries the address the node advertises, like
+        # CLUSTER SLOTS does, so it needs the same remapping to be reachable
+        host, port = self.remap_host_port(e.host, e.port)
         with self._lock:
-            redirected_node = self.get_node(host=e.host, port=e.port)
+            redirected_node = self.get_node(host=host, port=port)
             if redirected_node is not None:
                 # The node already exists
                 if redirected_node.server_type is not PRIMARY:
@@ -2790,7 +3645,7 @@ class NodesManager:
                     redirected_node.server_type = PRIMARY
             else:
                 # This is a new node, we will add it to the nodes cache
-                redirected_node = ClusterNode(e.host, e.port, PRIMARY)
+                redirected_node = ClusterNode(host, port, PRIMARY)
                 self.nodes_cache[redirected_node.name] = redirected_node
 
             slot_nodes = self.slots_cache[e.slot_id]
@@ -3013,6 +3868,13 @@ class NodesManager:
         :new_node_names: are the names of the new topology taken when it was
         published, under the lock: the published cache itself can be halfway
         through a move_node_to_end_of_cached_nodes on another thread.
+
+        The pool is also retired.
+        A command that took the node before the refresh can still check out a
+        new connection after this release, and no later refresh releases the
+        pool again.
+        A retired pool closes every connection released to it, so such a
+        connection does not stay open until the pool is garbage collected.
         """
         for name, node in old_nodes_cache.items():
             if name not in new_node_names and node.redis_connection is not None:
@@ -3020,7 +3882,9 @@ class NodesManager:
                     logger.debug(
                         f"Topology refresh: releasing connections of removed node {name}"
                     )
-                self._free_pool_connections(node.redis_connection.connection_pool)
+                pool = node.redis_connection.connection_pool
+                pool._retired = True
+                self._free_pool_connections(pool)
 
     def create_redis_node(
         self,
@@ -3041,23 +3905,28 @@ class NodesManager:
             backoff=NoBackoff(), retries=0, supported_errors=(ConnectionError,)
         )
 
-        if self.from_url:
+        connection_pool = kwargs.pop("connection_pool", None)
+        if connection_pool is not None:
+            r = Redis(connection_pool=connection_pool)
+        else:
+            # parse_url already turns rediss:// into SSLConnection, do the same
+            # for ssl=True
+            if not self.from_url and kwargs.pop("ssl", False):
+                kwargs.setdefault("connection_class", SSLConnection)
             # Create a redis node with a custom connection pool
             kwargs.update({"host": host})
             kwargs.update({"port": port})
             kwargs.update({"cache": self._cache})
             kwargs.update({"metadata_resolver": self._metadata_resolver})
             kwargs.update({"retry": node_retry_config})
-            r = Redis(connection_pool=self.connection_pool_class(**kwargs))
-        else:
-            r = Redis(
-                host=host,
-                port=port,
-                cache=self._cache,
-                metadata_resolver=self._metadata_resolver,
-                retry=node_retry_config,
-                **kwargs,
-            )
+            pool = self.connection_pool_class(**kwargs)
+            if not self.from_url and not issubclass(
+                pool.connection_class, SSLConnection
+            ):
+                # a plain connection rejects the TLS options Redis() used to ignore
+                for key in [k for k in pool.connection_kwargs if k.startswith("ssl_")]:
+                    del pool.connection_kwargs[key]
+            r = Redis.from_pool(pool)
         # Share the one cluster-wide HIMPORT registry with this node's pool. Injected
         # here (rather than forwarded via connection_kwargs) so every node reuses the
         # same object; the node has no connections yet, so this is safe.
@@ -3174,7 +4043,7 @@ class NodesManager:
                 # Never a client of the topology, whatever the flag says
                 self._free_pool_connections(r.connection_pool)
 
-    def _refresh_due(self, retry: Optional[AbstractRetry] = None) -> bool:
+    def _refresh_due(self, retry: AbstractRetry | None = None) -> bool:
         """
         Whether a topology refresh triggered by an error may run now: not
         before the delay of _topology_refresh_delay has passed since the
@@ -3193,10 +4062,76 @@ class NodesManager:
                     if last_refresh_at is None:
                         return True
                     due_at = last_refresh_at + _topology_refresh_delay(
-                        retry, self._failed_refreshes
+                        retry,
+                        self._failed_refreshes,
+                        self._topology_refresh_min_interval,
                     )
                     self._refresh_due_at = due_at
         return time.monotonic() >= due_at
+
+    def _refresh_wait_limit(self) -> float:
+        """
+        The longest a command retried after a connection error waits for a
+        topology refresh another thread is running: the minimum interval
+        between error-triggered refreshes. An interval of 0 turns the wait off,
+        as it turns off the pacing.
+        """
+        min_interval = self._topology_refresh_min_interval
+        if min_interval is None:
+            return _TOPOLOGY_REFRESH_MIN_INTERVAL_SECONDS
+        return min_interval
+
+    def _wait_for_running_refresh(self) -> None:
+        """
+        Wait for the topology refreshes other threads are running to end, at
+        most _refresh_wait_limit, so a command retried after a connection error
+        routes by the slot map they bring. Returns at once when none runs.
+
+        Every refresh counts, the ones SMIGRATED runs included. A requested
+        refresh counts as running from the moment _run_requested_refresh takes
+        it. Threads whose commands failed together race to take it, and the
+        ones that lose must still wait for it, before initialize starts.
+        """
+        refreshes_done = self._refreshes_done
+        if refreshes_done is None:
+            return
+        limit = self._refresh_wait_limit()
+        if limit > 0:
+            refreshes_done.wait(limit)
+
+    def _refresh_started(self) -> None:
+        """
+        Count a topology refresh as running until _refresh_ended. Called under
+        _lock.
+        """
+        if not self._running_refreshes:
+            self._refreshes_done = threading.Event()
+        self._running_refreshes += 1
+
+    def _refresh_ended(self) -> None:
+        """
+        Count a topology refresh started by _refresh_started as ended, and wake
+        the commands waiting for the running refreshes once none is left.
+        """
+        with self._lock:
+            self._running_refreshes -= 1
+            if self._running_refreshes:
+                return
+            refreshes_done = self._refreshes_done
+            self._refreshes_done = None
+        refreshes_done.set()
+
+    @contextmanager
+    def _counting_running_refresh(self):
+        """
+        Count the topology refresh of the block as running while it runs.
+        """
+        with self._lock:
+            self._refresh_started()
+        try:
+            yield
+        finally:
+            self._refresh_ended()
 
     def _error_instead_of_retry(
         self, error: Exception, last_refresh_at: Optional[float]
@@ -3275,6 +4210,7 @@ class NodesManager:
             disconnect_startup_nodes_pools = (
                 self._requested_disconnect_startup_nodes_pools
             )
+            self._refresh_started()
         try:
             self.initialize(
                 additional_startup_nodes_info=additional_startup_nodes_info,
@@ -3293,9 +4229,7 @@ class NodesManager:
             # replace the current one (slots not covered, or nodes that
             # disagree on them). The current topology keeps serving until a
             # refresh succeeds: this may be a command for a healthy shard, which
-            # must not fail for a refresh another error asked for, and the
-            # nodes queried may be only seeds (dynamic_startup_nodes=False)
-            # while the nodes of the current topology still answer.
+            # must not fail for a refresh another error asked for.
             logger.error(f"Topology refresh failed, keeping the current one: {e}")
         except BaseException:
             # Any other error is raised, but the request is kept: the flag was
@@ -3306,6 +4240,60 @@ class NodesManager:
                 disconnect_startup_nodes_pools=disconnect_startup_nodes_pools,
             )
             raise
+        finally:
+            self._refresh_ended()
+
+    def _current_topology_nodes(
+        self,
+        queried_nodes: Iterable["ClusterNode"],
+        last_failed_node_name: str | None,
+    ) -> Iterator["ClusterNode"]:
+        """
+        The nodes of the current topology that are not in :queried_nodes:, for
+        a refresh that got no slot map covering all slots from them. With
+        dynamic_startup_nodes=False the startup nodes are only the seeds, which
+        may fail while the nodes of the current topology still answer. The
+        order is random, so clients don't all ask the same node, with the
+        nodes that have a connection open first, as they served commands
+        lately and no error closed it, and :last_failed_node_name: last. A
+        node with no client is skipped: only a node that move_slot added
+        before its command built one has none, and any other node answers
+        with the same slot map. So the refresh queries every node through the
+        client the node keeps, and never installs one on a node that command
+        threads can reach. A generator: nothing is computed unless the
+        refresh reaches it.
+        """
+        queried_names = {node.name for node in queried_nodes}
+        with self._lock:
+            nodes = [
+                node
+                for name, node in self.nodes_cache.items()
+                if name not in queried_names
+            ]
+        random.shuffle(nodes)
+        connected_nodes = []
+        other_nodes = []
+        last_failed_node = None
+        for node in nodes:
+            r = node.redis_connection
+            if r is None:
+                continue
+            if node.name == last_failed_node_name:
+                last_failed_node = node
+            elif any(
+                connection.is_connected
+                for connection in r.connection_pool._get_free_connections()
+            ) or any(
+                connection.is_connected
+                for connection in r.connection_pool._get_in_use_connections()
+            ):
+                connected_nodes.append(node)
+            else:
+                other_nodes.append(node)
+        yield from connected_nodes
+        yield from other_nodes
+        if last_failed_node is not None:
+            yield last_failed_node
 
     def initialize(
         self,
@@ -3315,6 +4303,9 @@ class NodesManager:
     ):
         """
         Initializes the nodes cache, slots cache and redis connections.
+        CLUSTER SLOTS is asked of the startup nodes, the additional startup
+        nodes and the last failed node, then, while no slot map covers all
+        slots, of the other nodes of the current topology.
         :startup_nodes:
             Responsible for discovering other nodes in the cluster
         :disconnect_startup_nodes_pools:
@@ -3372,7 +4363,10 @@ class NodesManager:
         if additional_startup_nodes_info is None:
             additional_startup_nodes_info = []
 
+        # Counted as running before the lock is taken: a refresh waiting for
+        # another to end is running as well
         with (
+            self._counting_running_refresh(),
             self._initialization_lock,
             self._initializing_on_this_thread(),
             self._counting_failed_refresh(),
@@ -3402,12 +4396,24 @@ class NodesManager:
                 random.shuffle(startup_nodes)
 
             # An address that is already a startup node is queried through that
-            # node's client, so a second client never replaces a live node's one
-            additional_startup_nodes = [
-                ClusterNode(host, port)
-                for host, port in additional_startup_nodes_info
-                if get_node_name(host, port) not in startup_node_names
-            ]
+            # node's client, so a second client never replaces a live node's one.
+            # One that is a node of the current topology with a client (e.g. the
+            # target of the MOVED that asked for this refresh) is queried through
+            # that node, over the connections it already has, and keeps them.
+            # Startup nodes are named after the resolved localhost, like
+            # ClusterNode names them.
+            additional_startup_nodes = []
+            for host, port in additional_startup_nodes_info:
+                name = get_node_name(
+                    _resolve_localhost() if host == "localhost" else host, port
+                )
+                if name in startup_node_names:
+                    continue
+                with self._lock:
+                    node = self.nodes_cache.get(name)
+                if node is None or node.redis_connection is None:
+                    node = ClusterNode(host, port)
+                additional_startup_nodes.append(node)
             if last_failed_node_name is not None:
                 for index, node in enumerate(additional_startup_nodes):
                     if node.name == last_failed_node_name:
@@ -3425,12 +4431,21 @@ class NodesManager:
                 startup_nodes,
                 additional_startup_nodes,
                 deferred_failed_nodes,
+                # Only reached while no node gave a slot map covering all slots
+                self._current_topology_nodes(
+                    chain(
+                        startup_nodes, additional_startup_nodes, deferred_failed_nodes
+                    ),
+                    last_failed_node_name,
+                ),
             ):
                 try:
+                    created_client = False
                     if startup_node.redis_connection:
                         r = startup_node.redis_connection
 
                     else:
+                        created_client = True
                         # Create a new Redis connection
                         if is_debug_log_enabled():
                             socket_timeout = kwargs.get("socket_timeout", "not set")
@@ -3461,10 +4476,13 @@ class NodesManager:
                         else:
                             startup_node.redis_connection = r
                     # Collected before the query, so a client is released also
-                    # when its CLUSTER SLOTS raises
+                    # when its CLUSTER SLOTS raises. A node of the current
+                    # topology is queried through its own client, which stays
+                    # with the node: _release_removed_nodes releases it if the
+                    # node leaves the topology.
                     if startup_node.name in self.startup_nodes:
                         queried_startup_nodes.append((startup_node.name, r))
-                    else:
+                    elif created_client:
                         queried_additional_clients.append(r)
                     try:
                         if is_debug_log_enabled():
@@ -3508,7 +4526,7 @@ class NodesManager:
                 # Fix it to the host in startup_nodes
                 if (
                     len(cluster_slots) == 1
-                    and len(cluster_slots[0][2][0]) == 0
+                    and not cluster_slots[0][2][0]
                     and len(self.startup_nodes) == 1
                 ):
                     cluster_slots[0][2][0] = startup_node.host
@@ -3516,7 +4534,11 @@ class NodesManager:
                 for slot in cluster_slots:
                     primary_node = slot[2]
                     host = str_if_bytes(primary_node[0])
-                    if host == "":
+                    # A node that does not know its own address sends an empty
+                    # host, and one whose endpoint is unknown
+                    # (cluster-preferred-endpoint-type unknown-endpoint) a null
+                    # one: both are reached on the host that answered
+                    if not host:
                         host = startup_node.host
                     port = int(primary_node[1])
                     host, port = self.remap_host_port(host, port)
@@ -3531,6 +4553,8 @@ class NodesManager:
                     replica_nodes = slot[3:]
                     for replica_node in replica_nodes:
                         host = str_if_bytes(replica_node[0])
+                        if not host:
+                            host = startup_node.host
                         port = int(replica_node[1])
                         host, port = self.remap_host_port(host, port)
                         target_replica_node = self._get_or_create_cluster_node(
@@ -3575,7 +4599,9 @@ class NodesManager:
                 # invalid credentials - AuthenticationError and
                 # AuthorizationError subclass ConnectionError but cannot be
                 # repaired by a failover) must keep surfacing as a plain
-                # RedisClusterException.
+                # RedisClusterException. An ExternalAuthProviderError means the
+                # auth provider failed, which can recover, so it is reported
+                # as unreachable.
                 try:
                     if isinstance(
                         exception, (ConnectionError, TimeoutError, OSError)
@@ -3737,6 +4763,9 @@ class ClusterPubSubSlotsCacheListener(EventListenerInterface):
 # the single reader from spending every pass on that node while its healthy
 # siblings hold undelivered messages.
 SHARD_POLL_COOL_OFF_SECONDS = 1.0
+
+# Returned by _poll_node_pubsub when a handler consumed the message it read.
+_DISPATCHED = object()
 
 # How long an unbounded sharded-pubsub poll waits for a not-yet-subscribed
 # per-node pubsub before re-checking that the pubsub is still in
@@ -3967,6 +4996,7 @@ class ClusterPubSub(PubSub):
                 self.node = node
                 redis_connection = self.cluster.get_redis_connection(node)
                 self.connection_pool = redis_connection.connection_pool
+                self.otel_config = getattr(self.connection_pool, "otel_config", None)
             self.connection = self.connection_pool.get_connection()
             # register a callback that re-subscribes to any channels we
             # were listening to when we were disconnected
@@ -3975,7 +5005,11 @@ class ClusterPubSub(PubSub):
                 self.connection._parser.set_pubsub_push_handler(self.push_handler_func)
             self._event_dispatcher.dispatch(
                 AfterPubSubConnectionInstantiationEvent(
-                    self.connection, self.connection_pool, ClientType.SYNC, self._lock
+                    self.connection,
+                    self.connection_pool,
+                    ClientType.SYNC,
+                    self._lock,
+                    pubsub=self,
                 )
             )
         connection = self.connection
@@ -4122,11 +5156,52 @@ class ClusterPubSub(PubSub):
         self._pubsubs_generator = type(self)._pubsubs_generator(self)
 
     def _sharded_message_generator(self, timeout=0.0):
+        if timeout and len(self.node_pubsub_mapping) > 1:
+            # Block only when no node has data, so a busy shard does not wait
+            # out the slices of its idle siblings.
+            deadline = time.monotonic() + timeout
+            pubsub, message = self._sharded_pass(0.0)
+            while message is None:
+                # A node that returns early leaves time the nodes before it
+                # did not get; pass again until the deadline.
+                start = time.monotonic()
+                if start >= deadline:
+                    break
+                pubsub, message = self._sharded_pass(deadline - start)
+                if not self.node_pubsub_mapping:
+                    # A pass over an emptied mapping has only waited, so
+                    # passing again before the deadline would read nothing.
+                    break
+            if message is None:
+                # A message can reach a node after its slice ran out.
+                pubsub, message = self._sharded_pass(0.0)
+        else:
+            pubsub, message = self._sharded_pass(timeout)
+        if message is _DISPATCHED:
+            return None, None
+        return pubsub, message
+
+    def _sharded_pass(self, timeout):
+        """Poll each node once; ``message`` may be ``_DISPATCHED``."""
         first_error: Optional[BaseException] = None
         polled = 0
         failed = 0
         next_ready: Optional[float] = None
-        for _ in range(len(self.node_pubsub_mapping)):
+        nodes = len(self.node_pubsub_mapping)
+        # Split the wait across the pass, otherwise every idle node ahead of the
+        # one with a message adds a full timeout. Each poll gets an equal share
+        # of what is left, so a skipped or fast-failing node passes its share on.
+        split = bool(timeout) and nodes > 1
+        node_timeout = timeout
+        if split:
+            pass_deadline = time.monotonic() + timeout
+            now = time.monotonic()
+            left = sum(
+                1
+                for ps in list(self.node_pubsub_mapping.values())
+                if self._poll_cool_off.get(ps, 0.0) <= now
+            )
+        for _ in range(nodes):
             pubsub = next(self._pubsubs_generator)
             if pubsub is None:
                 # node_pubsub_mapping was emptied between the len() above and
@@ -4141,8 +5216,11 @@ class ClusterPubSub(PubSub):
                         next_ready = deadline
                     continue
             polled += 1
+            if split:
+                node_timeout = max(pass_deadline - time.monotonic(), 0.0) / max(left, 1)
+                left -= 1
             try:
-                message = self._poll_node_pubsub(pubsub, timeout)
+                message = self._poll_node_pubsub(pubsub, node_timeout)
             except MovedError as e:
                 # Handled, not failed: _handle_moved_on_read re-routes the
                 # offending channels and schedules reconciliation, so the next
@@ -4212,7 +5290,17 @@ class ClusterPubSub(PubSub):
                 return pubsub, message
         if first_error is not None and failed == polled:
             raise first_error
-        if polled == 0 and next_ready is not None:
+        if polled == 0:
+            if next_ready is None:
+                # No node to read and none cooling off: node_pubsub_mapping is
+                # empty. A reconciliation pass whose every attach failed leaves
+                # it that way - the GC drops the per-node pubsubs that hold
+                # nothing - and its shard channels only retry on the next
+                # slots-cache change, which a settled topology never sends. Ask
+                # for one, and wait as for a cool-off: returning at once would
+                # spin a reader loop on get_sharded_message.
+                self._schedule_topology_repair()
+                next_ready = time.monotonic() + SHARD_POLL_COOL_OFF_SECONDS
             self._wait_out_cool_off(next_ready, timeout)
         return None, None
 
@@ -4338,7 +5426,9 @@ class ClusterPubSub(PubSub):
                 # get_sharded_message handle the filtering after processing
                 # subscription state changes
                 return pubsub.handle_message(response, ignore_subscribe_messages=False)
-        return pubsub.handle_message(response, ignore_subscribe_messages=False)
+        message = pubsub.handle_message(response, ignore_subscribe_messages=False)
+        # None here means a handler took it, which is not an empty poll.
+        return _DISPATCHED if message is None else message
 
     @staticmethod
     def _is_publish_response(response) -> bool:
@@ -4393,7 +5483,7 @@ class ClusterPubSub(PubSub):
         # second finds nothing left to run (or a refresh that already completed
         # after its request) and returns without a CLUSTER SLOTS round trip.
         self._next_topology_repair = now + SHARD_TOPOLOGY_REPAIR_INTERVAL_SECONDS
-        # The refresh is subject to _TOPOLOGY_REFRESH_MIN_INTERVAL_SECONDS like
+        # The refresh is subject to the topology refresh minimum interval like
         # every other error-triggered one: if it is not due yet, the request
         # stays and the next command, or the next repair, runs it.
         nodes_manager = self.cluster.nodes_manager
@@ -4445,6 +5535,10 @@ class ClusterPubSub(PubSub):
         # move_slot indexes slots_cache by the redirected slot, so an
         # as-yet-uncovered slot raises: log and still reconcile rather than let
         # a repair attempt break a pubsub read.
+        if node_name is not None:
+            # A redirect without a host is relative to the node that sent it,
+            # and a node's name is its host and port
+            _fill_missing_redirect_host(error, node_name.rsplit(":", 1)[0])
         try:
             self.cluster.nodes_manager.move_slot(error)
         except Exception as exc:
@@ -4503,6 +5597,8 @@ class ClusterPubSub(PubSub):
             if pubsub is not None:
                 try:
                     message = self._poll_node_pubsub(pubsub, timeout)
+                    if message is _DISPATCHED:
+                        message = None
                 except MovedError as e:
                     # Same handling as the round-robin path: the caller cannot
                     # act on a MovedError raised out of a pubsub read, and the
@@ -4887,7 +5983,14 @@ class ClusterPubSub(PubSub):
         # subscription intent. The reconciliation executor is swapped out at the
         # end of that critical section; see the comment there for why it goes
         # last.
-        with self._shard_state_lock:
+        #
+        # _lock comes first, because that is the order the re-auth path takes
+        # the two in: it holds _lock, and if sending AUTH has to reconnect,
+        # on_connect replays the shard channels through ssubscribe, which waits
+        # for _shard_state_lock. Taking them the other way round here deadlocks
+        # a close() against a token rotation. Both are RLocks, so super().reset()
+        # re-entering _lock is free.
+        with self._lock, self._shard_state_lock:
             # Tear down per-node pubsubs (parity with async aclose) so they
             # don't leak their dedicated connections and don't replay stale
             # shard_channels via PubSub.on_connect on a subsequent reconnect.
@@ -5012,6 +6115,7 @@ class ClusterPipeline(RedisCluster):
         """ """
         self.command_stack = []
         self.nodes_manager = nodes_manager
+        self.otel_config = nodes_manager.connection_kwargs.get("otel_config")
         # Share the parent cluster's HIMPORT registry (held on the NodesManager and
         # referenced by every node pool). The inherited himport_prepare/discard/
         # discard_all mutate this one object, so a fieldset declared on the pipeline is
@@ -5026,8 +6130,10 @@ class ClusterPipeline(RedisCluster):
         self.read_from_replicas = read_from_replicas
         self.load_balancing_strategy = load_balancing_strategy
         self.command_flags = self.__class__.COMMAND_FLAGS.copy()
+        self.node_flags = self.__class__.NODE_FLAGS.copy()
         self.cluster_response_callbacks = cluster_response_callbacks
-        self.reinitialize_counter = 0
+        # reinitialize_counter is not set here: it lives on the shared
+        # NodesManager (see RedisCluster.reinitialize_counter).
         self.reinitialize_steps = reinitialize_steps
         if retry is not None:
             self.retry = retry
@@ -5060,25 +6166,6 @@ class ClusterPipeline(RedisCluster):
             self.__class__.REPLICAS: RequestPolicy.ALL_REPLICAS,
             self.__class__.DEFAULT_NODE: RequestPolicy.DEFAULT_NODE,
             SLOT_ID: RequestPolicy.DEFAULT_KEYED,
-        }
-
-        self._policies_callback_mapping: dict[
-            Union[RequestPolicy, ResponsePolicy], Callable
-        ] = {
-            RequestPolicy.DEFAULT_KEYLESS: lambda command_name: [
-                self.get_keyless_target_node(command_name)
-            ],
-            RequestPolicy.DEFAULT_KEYED: lambda command,
-            *args: self.get_nodes_from_slot(command, *args),
-            RequestPolicy.DEFAULT_NODE: lambda: [self.get_default_node()],
-            RequestPolicy.ALL_SHARDS: self.get_primaries,
-            RequestPolicy.ALL_NODES: self.get_nodes,
-            RequestPolicy.ALL_REPLICAS: self.get_replicas,
-            RequestPolicy.MULTI_SHARD: lambda *args,
-            **kwargs: self._split_multi_shard_command(*args, **kwargs),
-            RequestPolicy.SPECIAL: self.get_special_nodes,
-            ResponsePolicy.DEFAULT_KEYLESS: lambda res: res,
-            ResponsePolicy.DEFAULT_KEYED: lambda res: res,
         }
 
         # ``RedisCluster.pipeline`` passes the client's own resolvers, so a pipeline routes by
@@ -5180,6 +6267,9 @@ class ClusterPipeline(RedisCluster):
     def exists(self, *keys):
         return self._execution_strategy.exists(*keys)
 
+    def touch(self, *keys):
+        return self._execution_strategy.touch(*keys)
+
     def eval(self):
         """ """
         return self._execution_strategy.eval()
@@ -5196,7 +6286,7 @@ class ClusterPipeline(RedisCluster):
         self._execution_strategy.load_scripts()
 
     def discard(self):
-        """ """
+        """Discards the transactional block."""
         self._execution_strategy.discard()
 
     def watch(self, *names):
@@ -5214,6 +6304,15 @@ class ClusterPipeline(RedisCluster):
         self._execution_strategy.delete(*names)
 
     def unlink(self, *names):
+        """
+        Stages an `UNLINK` for keys ``names``. Like `delete`, it returns ``None``
+        rather than the pipeline, so it does not chain.
+
+        Outside a transactional block only one key is accepted, as with `delete`; more
+        raises :class:`~.RedisClusterException`. Between :meth:`watch` and
+        :meth:`multi` it is not staged: it is sent at once, outside the eventual
+        transaction, and the response is discarded.
+        """
         self._execution_strategy.unlink(*names)
 
 
@@ -5232,13 +6331,18 @@ def block_pipeline_command(name: str) -> Callable[..., Any]:
     return inner
 
 
+# The script runners whose keys follow a ``numkeys`` count right after the script, so they are
+# found without asking the server for them.
+_EVAL_COMMANDS = ("EVAL", "EVALSHA", "EVAL_RO", "EVALSHA_RO")
+
+
 def is_zero_key_eval_command(*args) -> bool:
     """
-    True for EVAL/EVALSHA with numkeys=0 (any primary).
+    True for EVAL/EVALSHA, or their read-only variants, with numkeys=0 (any primary).
     """
     if len(args) < 3:
         return False
-    if str(args[0]).upper() not in ("EVAL", "EVALSHA"):
+    if str(args[0]).upper() not in _EVAL_COMMANDS:
         return False
     try:
         return int(args[2]) == 0
@@ -5332,6 +6436,11 @@ for command in PIPELINE_BLOCKED_COMMANDS:
 setattr(ClusterPipeline, "client_list_iter", block_pipeline_command("client_list_iter"))
 
 
+# The result of a pipeline command no node has answered yet. A reply can be None, so None
+# cannot tell an unanswered command from one a node answered.
+_UNANSWERED = object()
+
+
 class PipelineCommand:
     """ """
 
@@ -5341,13 +6450,20 @@ class PipelineCommand:
             options = {}
         self.options = options
         self.position = position
-        self.result = None
+        self.result = _UNANSWERED
         self.node = None
         self.asking = False
         # Either record type: a policy resolver serves ``CommandPolicies``, while the
         # fallbacks below reuse the shared ``CommandMetadata`` defaults. Only the two routing
         # policies, which both carry, are ever read.
         self.command_policies: Optional[Union[CommandPolicies, CommandMetadata]] = None
+        # The replies the command already got, kept across the attempts so a retry sends
+        # it only where it has not been answered - keyed by slot for a split MULTI_SHARD
+        # command, by node name for a command sent to several nodes
+        self.replies: Optional[Dict[Any, Any]] = None
+        # The ``target_nodes`` a retry must route by again - see
+        # ``PipelineStrategy._send_cluster_commands``
+        self.target_nodes: Any = None
 
 
 class NodeCommands:
@@ -5376,7 +6492,7 @@ class NodeCommands:
         # We are going to clobber the commands with the write, so go ahead
         # and ensure that nothing is sitting there from a previous run.
         for c in commands:
-            c.result = None
+            c.result = _UNANSWERED
 
         # build up all commands into a single request to increase network perf
         # send all the commands and catch connection and timeout errors.
@@ -5391,6 +6507,10 @@ class NodeCommands:
     def read(self):
         """ """
         connection = self.connection
+        unblocked = None
+        # An auth error keeps the socket, so the node's remaining replies are
+        # read before every command of the node is failed with it
+        auth_error = None
         for c in self.commands:
             # if there is a result on this command,
             # it means we ran into an exception
@@ -5410,15 +6530,31 @@ class NodeCommands:
             # the connection object back into the
             # pool and on the next write, it will
             # explicitly open the connection and all will be well.
-            if c.result is None:
+            if c.result is _UNANSWERED:
                 try:
                     c.result = self.parse_response(connection, c.args[0], **c.options)
+                except _AUTH_ERRORS as e:
+                    if auth_error is None:
+                        auth_error = e
                 except (ConnectionError, TimeoutError) as e:
                     for c in self.commands:
                         c.result = e
                     return
                 except RedisError:
                     c.result = sys.exc_info()[1]
+                    if _is_unblocked_by_failover(c.result):
+                        unblocked = c.result
+        if auth_error is not None:
+            for c in self.commands:
+                c.result = auth_error
+            return
+        if unblocked is not None:
+            # The server closes the connection after the UNBLOCKED reply. It
+            # was the last reply of this node: a command sent after it gets
+            # the connection error above, which already closed the connection
+            # and sends all commands of the node again. That path is left as
+            # it is on purpose.
+            connection.disconnect(error=unblocked)
 
 
 class ExecutionStrategy(ABC):
@@ -5486,6 +6622,9 @@ class ExecutionStrategy(ABC):
     @abstractmethod
     def exists(self, *keys):
         pass
+
+    def touch(self, *keys):
+        return self.execute_command("TOUCH", *keys)
 
     @abstractmethod
     def eval(self):
@@ -5610,7 +6749,7 @@ class AbstractStrategy(ExecutionStrategy):
         """
         Provides extra context to the exception prior to it being handled
         """
-        cmd = " ".join(map(safe_str, command))
+        cmd = command_text(command)
         msg = (
             f"Command # {number} ({truncate_text(cmd)}) of pipeline "
             f"caused error: {exception.args[0]}"
@@ -5639,6 +6778,7 @@ class PipelineStrategy(AbstractStrategy):
                     command_name="PIPELINE",
                     duration_seconds=time.monotonic() - start_time,
                     error=r,
+                    otel_config=self._pipe.otel_config,
                 )
 
                 raise r
@@ -5663,14 +6803,30 @@ class PipelineStrategy(AbstractStrategy):
         self, stack, raise_on_error=True, allow_redirections=True
     ):
         """
-        Send the commands, retrying on RedisCluster.ERRORS_ALLOW_RETRY as many
+        Send the commands, retrying on RedisCluster.ERRORS_ALLOW_RETRY, and on
+        a READONLY reply of a node cached as a primary, as many
         times as ``retry`` allows, with the backoff delay before each attempt
         and a fixed 0.25 seconds first after CLUSTERDOWN or an uncovered slot.
         Every retried error asks for a topology refresh, which the next attempt
-        runs once due. NOT_NODE_FAILURE_ERRORS are raised at once. Out of
+        runs once due, unless it is one of NOT_NODE_FAILURE_ERRORS.
+        NOT_RETRYABLE_ERRORS are raised at once. Out of
         retries, the last error is raised, as RedisClusterUnreachableError when
         the last refresh reached no node; a refresh that reached no node since
         an attempt failed ends the retries the same way.
+
+        Warning: a pipeline does not retry the UNBLOCKED reply a failover
+        sends to a blocking command (BLPOP, XREAD BLOCK, WAIT...). This is
+        intentional. The command keeps the error as its result, which
+        ``raise_on_error`` raises. The pipeline only asks for a topology
+        refresh and closes the connection, as the server does. Send the
+        blocking command again, or send it outside a pipeline, where the
+        client retries it.
+
+        One case is intentionally left as it was before: when the pipeline
+        sent other commands after the blocking one on the same connection,
+        reading their replies fails with a connection error. The pipeline then
+        sends all commands of that node again, one at a time, the blocking
+        command included.
         """
         if not stack:
             return []
@@ -5681,11 +6837,18 @@ class PipelineStrategy(AbstractStrategy):
         # retries (see NodesManager._error_instead_of_retry)
         last_error: Optional[Exception] = None
         last_refresh_at: Optional[float] = None
+        # Whether the retry waits for the topology refresh the connection error
+        # of the previous attempt asked for: the commands go to the same nodes
+        waits_for_refresh = False
         while True:
             # Run a topology refresh an earlier error asked for, once due
             if self._nodes_manager._refresh_requested:
                 self._nodes_manager._run_requested_refresh(self._pipe.retry)
             if last_error is not None:
+                if waits_for_refresh:
+                    # The refresh may be running on another thread; the slot
+                    # map it brings routes this retry
+                    self._nodes_manager._wait_for_running_refresh()
                 outage_error = self._nodes_manager._error_instead_of_retry(
                     last_error, last_refresh_at
                 )
@@ -5697,9 +6860,13 @@ class PipelineStrategy(AbstractStrategy):
                     raise_on_error=raise_on_error,
                     allow_redirections=allow_redirections,
                 )
-            except RedisCluster.NOT_NODE_FAILURE_ERRORS:
+            except RedisCluster.NOT_RETRYABLE_ERRORS:
                 raise
-            except RedisCluster.ERRORS_ALLOW_RETRY as e:
+            except (*RedisCluster.ERRORS_ALLOW_RETRY, ReadOnlyError) as e:
+                if isinstance(e, ReadOnlyError) and not getattr(
+                    e, "failover_seen", False
+                ):
+                    raise
                 if retry_attempts > 0:
                     # Try again with the new cluster setup. All other errors
                     # should be raised.
@@ -5707,10 +6874,14 @@ class PipelineStrategy(AbstractStrategy):
                     failure_count += 1
                     last_error = e
                     last_refresh_at = self._nodes_manager._last_refresh_at
-                    # Ask for a refresh of the topology, run by the next attempt
-                    # once due; a request a connection error already made,
-                    # naming its node, is kept
-                    self._nodes_manager._request_refresh()
+                    if not isinstance(e, RedisCluster.NOT_NODE_FAILURE_ERRORS):
+                        # Ask for a refresh of the topology, run by the next
+                        # attempt once due; a request a connection error
+                        # already made, naming its node, is kept. A retried
+                        # error that is not a node failure, such as an
+                        # ExternalAuthProviderError, asks for none: a refresh
+                        # cannot repair it.
+                        self._nodes_manager._request_refresh()
                     if type(e) in (ClusterDownError, SlotNotCoveredError):
                         # Give the cluster time to recover first, as a command
                         # that failed so does
@@ -5718,6 +6889,17 @@ class PipelineStrategy(AbstractStrategy):
                     # Space the attempts out as the retry backoff says
                     delay = self._pipe._retry_backoff_delay(
                         self._pipe.retry, failure_count
+                    )
+                    # A node that refused or dropped the connection gets the
+                    # commands of its slots again until a refresh moves them,
+                    # so the retry waits for a refresh another thread is
+                    # running, unless the error came from a key lookup, which
+                    # the retry sends to another node. Reads that rotate
+                    # through the nodes of a shard still wait: the pipeline
+                    # resends them one after another, so some go to the failed
+                    # node again
+                    waits_for_refresh = type(e) is ConnectionError and not getattr(
+                        e, "retry_goes_elsewhere", False
                     )
                     if delay > 0:
                         time.sleep(delay)
@@ -5739,14 +6921,37 @@ class PipelineStrategy(AbstractStrategy):
         # the first time sending the commands we send all of
         # the commands that were queued up.
         # if we have to run through it again, we only retry
-        # the commands that failed.
-        attempt = sorted(stack, key=lambda x: x.position)
+        # the commands that failed, or that no node answered:
+        # resending one that succeeded would run a write twice.
+        attempt = sorted(
+            (
+                c
+                for c in stack
+                if c.result is _UNANSWERED or isinstance(c.result, Exception)
+            ),
+            key=lambda x: x.position,
+        )
+        # The commands whose reply is read raw below, so their cluster response callback
+        # is applied once at the end. A command answered on an earlier attempt was
+        # parsed then, and one resent on its own is parsed by ``_execute_command``.
+        parsed_here = {c.position for c in attempt}
         is_default_node = False
         # build a list of node objects based on node names we need to
         nodes: dict[str, NodeCommands] = {}
         # node objects keyed by name, so each node's connection can be pre-flighted
         # for HIMPORT SET (PREPARE) before the batched write.
         node_objs: dict = {}
+        # the commands sent to several nodes, each with its copies - keyed by node name, or
+        # by slot for a split MULTI_SHARD command - and the split, if it was one.
+        fanned_out: List[
+            Tuple[
+                PipelineCommand,
+                Dict[Any, PipelineCommand],
+                Optional[List[_MultiShardSplit]],
+            ]
+        ] = []
+        # The nodes the caller named for a command, by its position
+        named_targets: Dict[int, Any] = {}
         nodes_written = 0
         nodes_read = 0
 
@@ -5755,20 +6960,31 @@ class PipelineStrategy(AbstractStrategy):
             # we figure out the slot number that command maps to, then from
             # the slot determine the node.
             for c in attempt:
-                command_policies = self._pipe._policy_resolver.resolve(
-                    c.args[0].lower()
-                )
                 # refer to our internal node -> slot table that
                 # tells us where a given command should route to.
                 # (it might be possible we have a cached node that no longer
                 # exists in the cluster, which is why we do this in a loop)
-                passed_targets = c.options.pop("target_nodes", None)
+                passed_targets = c.options.pop("target_nodes", c.target_nodes)
+                splits = None
+                # The slot of the keys, when resolving the policies took finding them
+                slot = None
                 if passed_targets and not self._is_nodes_flag(passed_targets):
                     target_nodes = self._parse_target_nodes(passed_targets)
+                    named_targets[c.position] = passed_targets
 
-                    if not command_policies:
-                        command_policies = _DEFAULT_KEYLESS_METADATA
+                    # The caller named its targets, so the command's own aggregation must
+                    # not apply to their replies - see
+                    # ``RedisCluster._resolve_command_policies``.
+                    command_policies = _DEFAULT_KEYLESS_METADATA
                 else:
+                    if self._is_nodes_flag(passed_targets):
+                        # A nodes flag picks the targets too, in ``_determine_nodes``
+                        # below, and the command's own aggregation must not apply either
+                        command_policies = _DEFAULT_KEYLESS_METADATA
+                    else:
+                        command_policies = self._pipe._policy_resolver.resolve(
+                            c.args[0].lower()
+                        )
                     if not command_policies:
                         command = c.args[0].upper()
                         if (
@@ -5797,6 +7013,9 @@ class PipelineStrategy(AbstractStrategy):
                                     command_policies = _DEFAULT_KEYLESS_METADATA
                                 else:
                                     command_policies = _DEFAULT_KEYED_METADATA
+                                    # Routed by these keys, so they are not found
+                                    # again to pick the node
+                                    slot = self._pipe._slot_of_keys(c.args[0], keys)
                         else:
                             if command_flag in self._pipe._command_flags_mapping:
                                 command_policies = _METADATA_BY_REQUEST_POLICY[
@@ -5805,61 +7024,134 @@ class PipelineStrategy(AbstractStrategy):
                             else:
                                 command_policies = _DEFAULT_KEYLESS_METADATA
 
-                    target_nodes = self._determine_nodes(
-                        *c.args,
-                        request_policy=command_policies.request_policy,
-                        node_flag=passed_targets,
-                    )
-                    if not target_nodes:
-                        raise RedisClusterException(
-                            f"No targets were found to execute {c.args} command on"
+                    request_policy = command_policies.request_policy
+                    if request_policy == RequestPolicy.MULTI_SHARD:
+                        splits = self._pipe._split_multi_shard_command(*c.args)
+
+                    if splits is not None and len(splits) < 2:
+                        # One slot: sent as it is, to the node of the slot the split
+                        # already computed
+                        target_nodes = [
+                            self._pipe._get_node_from_slot(c.args[0], splits[0][0])
+                        ]
+                        splits = None
+                    elif splits is None:
+                        target_nodes = self._determine_nodes(
+                            *c.args,
+                            request_policy=request_policy,
+                            nodes_flag=passed_targets,
+                            slot=slot,
                         )
+                        if not target_nodes:
+                            raise RedisClusterException(
+                                "No targets were found to execute "
+                                f"{truncate_text(command_text(c.args))} command on"
+                            )
                 c.command_policies = command_policies
-                if len(target_nodes) > 1:
-                    raise RedisClusterException(
-                        f"Too many targets for command {c.args}"
-                    )
+                # Kept for a retry, which would otherwise route the command by its own
+                # policy: a nodes flag is resolved again, and a command sent to several
+                # named nodes is sent to them again. A single named node is not kept, so a
+                # retry routes a keyed command by its keys - which the per-slot commands of
+                # ``mget_nonatomic``, ``delete`` and the other multi-key helpers rely on
+                # after a failover.
+                if passed_targets and (
+                    self._is_nodes_flag(passed_targets) or len(target_nodes) > 1
+                ):
+                    c.target_nodes = passed_targets
 
-                node = target_nodes[0]
-                if node == self._pipe.get_default_node():
-                    is_default_node = True
-
-                # now that we know the name of the node
-                # ( it's just a string in the form of host:port )
-                # we can build a list of commands for each node.
-                node_name = node.name
-                if node_name not in nodes:
-                    redis_node = self._pipe.get_redis_connection(node)
-                    try:
-                        connection = get_connection(redis_node)
-                    except (ConnectionError, TimeoutError) as e:
-                        # Release any connections we've already acquired before clearing nodes
-                        for n in nodes.values():
-                            n.connection_pool.release(n.connection)
-                        if not isinstance(e, RedisCluster.NOT_NODE_FAILURE_ERRORS):
-                            # Connection retries are being handled in the node's
-                            # Retry object. Ask for a refresh of the node -> slot
-                            # table, run by the next attempt, of any command,
-                            # once due. The failed node moves to the end of the
-                            # cached nodes, so the refresh does not pick it as
-                            # the default node while it is still a primary.
-                            self._nodes_manager.move_node_to_end_of_cached_nodes(
-                                node.name
-                            )
-                            self._nodes_manager._request_refresh(
-                                last_failed_node_name=node.name
-                            )
-                            if is_default_node:
-                                self._pipe.replace_default_node()
-                        nodes = {}
-                        raise
-                    nodes[node_name] = NodeCommands(
-                        redis_node.parse_response,
-                        redis_node.connection_pool,
-                        connection,
+                # A command sent to several nodes - or split into one command per slot of
+                # its keys - is queued as copies that each carry one reply, and the replies
+                # are folded back into ``c`` once they are read, so the pipeline still
+                # answers with one result per queued command.
+                if splits is not None:
+                    # A slot that succeeded on an earlier attempt is not sent again.
+                    if c.replies is None:
+                        c.replies = {}
+                    copies: Dict[Any, PipelineCommand] = {}
+                    fanned_out.append((c, copies, splits))
+                    queued = []
+                    replica_safe = (
+                        self._pipe.read_from_replicas
+                        or self._pipe.load_balancing_strategy is not None
+                    ) and self._pipe._is_replica_safe(c.args[0])
+                    load_balancing_strategy = (
+                        self._pipe.load_balancing_strategy if replica_safe else None
                     )
-                    node_objs[node_name] = node
-                nodes[node_name].append(c)
+                    for slot, slot_args, _, keys in splits:
+                        if slot in c.replies:
+                            continue
+                        copies[slot] = PipelineCommand(
+                            slot_args, _with_keys(c.options, keys), c.position
+                        )
+                        queued.append(
+                            (
+                                self._nodes_manager.get_node_from_slot(
+                                    slot, replica_safe, load_balancing_strategy
+                                ),
+                                copies[slot],
+                            )
+                        )
+                elif len(target_nodes) > 1:
+                    # A node that answered on an earlier attempt is not asked again. One
+                    # the topology refresh dropped from the targets is dropped from the
+                    # replies too, as on the main path.
+                    if c.replies is None:
+                        c.replies = {}
+                    else:
+                        _keep_target_replies(c.replies, target_nodes)
+                    copies = {}
+                    fanned_out.append((c, copies, None))
+                    queued = []
+                    for node in target_nodes:
+                        if node.name in c.replies:
+                            continue
+                        copies[node.name] = PipelineCommand(
+                            c.args, c.options, c.position
+                        )
+                        queued.append((node, copies[node.name]))
+                else:
+                    queued = [(target_nodes[0], c)]
+
+                for node, queued_command in queued:
+                    if node == self._pipe.get_default_node():
+                        is_default_node = True
+
+                    # now that we know the name of the node
+                    # ( it's just a string in the form of host:port )
+                    # we can build a list of commands for each node.
+                    node_name = node.name
+                    if node_name not in nodes:
+                        redis_node = self._pipe.get_redis_connection(node)
+                        try:
+                            connection = get_connection(redis_node)
+                        except (ConnectionError, TimeoutError) as e:
+                            # Release any connections we've already acquired before clearing nodes
+                            for n in nodes.values():
+                                n.connection_pool.release(n.connection)
+                            if not isinstance(e, RedisCluster.NOT_NODE_FAILURE_ERRORS):
+                                # Connection retries are being handled in the node's
+                                # Retry object. Ask for a refresh of the node -> slot
+                                # table, run by the next attempt, of any command,
+                                # once due. The failed node moves to the end of the
+                                # cached nodes, so the refresh does not pick it as
+                                # the default node while it is still a primary.
+                                self._nodes_manager.move_node_to_end_of_cached_nodes(
+                                    node.name
+                                )
+                                self._nodes_manager._request_refresh(
+                                    last_failed_node_name=node.name
+                                )
+                                if is_default_node:
+                                    self._pipe.replace_default_node()
+                            nodes = {}
+                            raise
+                        nodes[node_name] = NodeCommands(
+                            redis_node.parse_response,
+                            redis_node.connection_pool,
+                            connection,
+                        )
+                        node_objs[node_name] = node
+                    nodes[node_name].append(queued_command)
 
             # send the commands in sequence.
             # we  write to all the open sockets for each node first,
@@ -5887,7 +7179,8 @@ class PipelineStrategy(AbstractStrategy):
                 nodes_written += 1
                 n.write()
 
-            for n in node_commands:
+            failed_over = False
+            for node_name, n in nodes.items():
                 n.read()
 
                 # Find the first error in this node's commands, if any
@@ -5897,6 +7190,31 @@ class PipelineStrategy(AbstractStrategy):
                         node_error = cmd.result
                         break
 
+                if node_error is not None:
+                    # A READONLY or an UNBLOCKED reply shows a failover
+                    node_failed_over = False
+                    for cmd in n.commands:
+                        if _shows_failover(cmd.result, node_objs[node_name]):
+                            node_failed_over = True
+                            if not isinstance(cmd.result, ReadOnlyError):
+                                # An UNBLOCKED is not retried in a pipeline:
+                                # the command keeps it as its result
+                                continue
+                            named = named_targets.get(cmd.position)
+                            if named is None:
+                                cmd.result.failover_seen = True
+                            else:
+                                # Not retried, as RedisCluster does not retry a
+                                # command with target nodes, and resent to them
+                                # if the attempt is retried for another command
+                                cmd.target_nodes = named
+                    if node_failed_over:
+                        failed_over = True
+                        if node_objs[node_name] == self._pipe.get_default_node():
+                            # Replace it now, as a command does: the refresh
+                            # runs only once due
+                            self._pipe.replace_default_node()
+
                 record_operation_duration(
                     command_name="PIPELINE",
                     duration_seconds=time.monotonic() - start_time,
@@ -5904,8 +7222,13 @@ class PipelineStrategy(AbstractStrategy):
                     server_port=n.connection.port,
                     db_namespace=str(n.connection.db),
                     error=node_error,
+                    otel_config=self._pipe.otel_config,
                 )
                 nodes_read += 1
+
+            if failed_over:
+                # Ask for a topology refresh, run by the next attempt once due
+                self._nodes_manager._request_refresh()
         finally:
             # release all the redis connections we allocated earlier
             # back into the connection pool.
@@ -5925,6 +7248,40 @@ class PipelineStrategy(AbstractStrategy):
                     n.connection.disconnect()
                 n.connection_pool.release(n.connection)
 
+        # The copies whose connection error a ONE_SUCCEEDED success dropped. No command
+        # is resent for them, so no retry finds their node down: a node that held
+        # nothing else is tried last here instead.
+        dropped = None
+        for c, copies, splits in fanned_out:
+            c.result = self._merge_node_results(c, copies, splits)
+            # Only a ONE_SUCCEEDED command succeeds while a node failed
+            if (
+                c.command_policies.response_policy is ResponsePolicy.ONE_SUCCEEDED
+                and not isinstance(c.result, Exception)
+            ):
+                for node_command in copies.values():
+                    if isinstance(
+                        node_command.result, (ConnectionError, TimeoutError)
+                    ) and not isinstance(
+                        node_command.result, RedisCluster.NOT_NODE_FAILURE_ERRORS
+                    ):
+                        if dropped is None:
+                            dropped = set()
+                        dropped.add(node_command)
+        if dropped is not None:
+            for node_name, n in nodes.items():
+                if all(cmd in dropped for cmd in n.commands):
+                    # As for a connection error on any other command: move the
+                    # failed node to the end of the cached nodes, so the refresh
+                    # does not pick it as the default node while it is still a
+                    # primary, and ask for a refresh that tries it last
+                    self._nodes_manager.move_node_to_end_of_cached_nodes(node_name)
+                    self._nodes_manager._request_refresh(
+                        last_failed_node_name=node_name
+                    )
+                    if node_objs[node_name] == self._pipe.get_default_node():
+                        self._pipe.replace_default_node()
+
         # if the response isn't an exception it is a
         # valid response from the node
         # we're all done with that command, YAY!
@@ -5936,10 +7293,11 @@ class PipelineStrategy(AbstractStrategy):
                 c
                 for c in attempt
                 if isinstance(c.result, ClusterPipeline.ERRORS_ALLOW_RETRY)
-                and not isinstance(c.result, ClusterPipeline.NOT_NODE_FAILURE_ERRORS)
+                and not isinstance(c.result, ClusterPipeline.NOT_RETRYABLE_ERRORS)
             ),
             key=lambda x: x.position,
         )
+        parsed_here.difference_update(c.position for c in attempt)
         if attempt and allow_redirections:
             # RETRY MAGIC HAPPENS HERE!
             # send these remaining commands one at a time using `execute_command`
@@ -5959,38 +7317,83 @@ class PipelineStrategy(AbstractStrategy):
             # If a lot of commands have failed, we'll be setting the
             # flag to rebuild the slots table from scratch.
             # So MOVED errors should correct themselves fairly quickly.
-            self._pipe.reinitialize_counter += 1
-            if _should_request_refresh(
-                self._pipe.reinitialize_steps, self._pipe.reinitialize_counter
-            ):
-                # Ask for a refresh of the topology and run it before the
-                # commands are sent again, once due. When it is not due it
-                # stays asked for, and a later command runs it.
-                self._nodes_manager._request_refresh()
-                self._nodes_manager._run_requested_refresh(self._pipe.retry)
-                if is_default_node:
-                    self._pipe.replace_default_node()
+            #
+            # Patch the slot of every MOVED reply first, as a command sent on
+            # its own does. The resend then goes to the node that owns the
+            # slot now, and does not collect the same MOVED again and count it
+            # a second time. An ASK is not patched: it moves one key, not the
+            # slot. Each slot is patched once, however many commands it holds.
+            patched_slots = set()
+            for node_name, n in nodes.items():
+                for cmd in n.commands:
+                    error = cmd.result
+                    if (
+                        isinstance(error, MovedError)
+                        and error.slot_id not in patched_slots
+                    ):
+                        patched_slots.add(error.slot_id)
+                        _fill_missing_redirect_host(error, node_objs[node_name].host)
+                        self._nodes_manager.move_slot(error)
+            if patched_slots:
+                # Each moved slot counts once towards reinitialize_steps, as
+                # the MOVED of a command sent on its own does. Other errors are
+                # not counted: a connection error asked for its own refresh
+                # above.
+                self._pipe.reinitialize_counter += len(patched_slots)
+                if _should_request_refresh(
+                    self._pipe.reinitialize_steps, self._pipe.reinitialize_counter
+                ):
+                    # Ask for a refresh of the topology and run it before the
+                    # commands are sent again, once due. When it is not due it
+                    # stays asked for, and a later command runs it.
+                    self._nodes_manager._request_refresh()
+                    self._pipe.reinitialize_counter = 0
+                    self._nodes_manager._run_requested_refresh(self._pipe.retry)
+                    if is_default_node:
+                        self._pipe.replace_default_node()
+            # A split MULTI_SHARD command resends only the slots that failed, and a
+            # command sent to several nodes asks only the nodes that have not answered
+            fanned_out_by_position = {
+                c.position: (copies, splits) for c, copies, splits in fanned_out
+            }
             for c in attempt:
+                fan_out = fanned_out_by_position.get(c.position)
+                if fan_out is not None:
+                    copies, splits = fan_out
+                    if splits is not None:
+                        c.result = self._retry_failed_slots(c, copies, splits)
+                    else:
+                        c.result = self._retry_failed_nodes(c)
+                    continue
                 try:
                     # send each command individually like we
                     # do in the main client.
-                    c.result = self._pipe.parent_execute_command(*c.args, **c.options)
+                    if c.target_nodes is None:
+                        c.result = self._pipe.parent_execute_command(
+                            *c.args, **c.options
+                        )
+                    else:
+                        c.result = self._pipe.parent_execute_command(
+                            *c.args, target_nodes=c.target_nodes, **c.options
+                        )
                 except RedisError as e:
                     c.result = e
 
         # turn the response back into a simple flat array that corresponds
         # to the sequence of commands issued in the stack in pipeline.execute()
+        # A fanned-out command had its per-node replies parsed when they were merged.
+        parsed_here.difference_update(c.position for c, _, _ in fanned_out)
         response = []
         for c in sorted(stack, key=lambda x: x.position):
-            if c.args[0] in self._pipe.cluster_response_callbacks:
+            if (
+                c.position in parsed_here
+                and not isinstance(c.result, Exception)
+                and c.args[0] in self._pipe.cluster_response_callbacks
+            ):
                 # Remove keys entry, it needs only for cache.
                 c.options.pop("keys", None)
-                c.result = self._pipe._policies_callback_mapping[
-                    c.command_policies.response_policy
-                ](
-                    self._pipe.cluster_response_callbacks[c.args[0]](
-                        c.result, **c.options
-                    )
+                c.result = self._pipe.cluster_response_callbacks[c.args[0]](
+                    c.result, **c.options
                 )
             response.append(c.result)
 
@@ -5998,6 +7401,142 @@ class PipelineStrategy(AbstractStrategy):
             self._raise_first_error(stack, start_time)
 
         return response
+
+    def _merge_node_results(
+        self,
+        command: PipelineCommand,
+        copies: Dict[Any, PipelineCommand],
+        splits: Optional[List[_MultiShardSplit]] = None,
+    ) -> Any:
+        """
+        Fold the per-node replies of a command the pipeline sent to several nodes into the
+        one result the command answers with, the way the main client does: each reply is
+        parsed by the command's cluster response callback, an error fails the command
+        unless its response policy expects one, and the replies are then merged by the
+        command's result callback or folded by its response policy. The replies of a split
+        MULTI_SHARD command are merged per slot instead - see
+        ``_merge_multi_shard_replies`` - once every slot has succeeded, and the slots that
+        did are kept on ``command`` so a retry resends only the ones that failed.
+        """
+        name = command.args[0]
+        # Remove keys entry, it needs only for cache.
+        options = {
+            key: value for key, value in command.options.items() if key != "keys"
+        }
+        parse = self._pipe.cluster_response_callbacks.get(name)
+        res = {
+            node_name: (
+                parse(c.result, **options)
+                if parse is not None and not isinstance(c.result, Exception)
+                else c.result
+            )
+            for node_name, c in copies.items()
+        }
+
+        response_policy = command.command_policies.response_policy
+        if splits is not None:
+            error = _record_replies(command.replies, res.items())
+            if error is not None:
+                return error
+            return _merge_multi_shard_replies(command.replies, splits, response_policy)
+
+        # The nodes that answered on an earlier attempt are merged with this one's
+        _record_replies(command.replies, res.items())
+        res, error = _split_successes_and_failure(
+            {**command.replies, **res}, response_policy
+        )
+        if error is not None:
+            return error
+
+        return self._pipe._process_result(
+            self._routed_name(command), res, response_policy=response_policy, **options
+        )
+
+    def _routed_name(self, command: PipelineCommand) -> str:
+        """
+        The name a command's result callback is keyed by: the routed name, which joins a
+        container command's two words - see ``RedisCluster._resolve_command_policies``.
+        """
+        name = command.args[0]
+        if (
+            len(command.args) >= 2
+            and f"{name} {command.args[1]}".upper() in self._pipe.command_flags
+        ):
+            return f"{name} {command.args[1]}".upper()
+        return name.upper()
+
+    def _retry_failed_nodes(self, command: PipelineCommand) -> Any:
+        """
+        Ask each node of a command sent to several nodes that has not answered, one node
+        at a time, like the main client does, and merge the replies once every node has
+        answered. A node that already answered is not asked again - see
+        ``_record_replies``.
+
+        The targets are resolved again, the way the first attempt resolved them, so a
+        node the topology refresh replaced is asked in its place.
+        """
+        if command.target_nodes is not None and not self._is_nodes_flag(
+            command.target_nodes
+        ):
+            target_nodes = self._parse_target_nodes(command.target_nodes)
+        else:
+            target_nodes = self._determine_nodes(
+                *command.args,
+                request_policy=command.command_policies.request_policy,
+                nodes_flag=command.target_nodes,
+            )
+
+        _keep_target_replies(command.replies, target_nodes)
+        res = dict(command.replies)
+        for node in target_nodes:
+            if node.name in command.replies:
+                continue
+            try:
+                reply = self._pipe.parent_execute_command(
+                    *command.args, target_nodes=[node], **command.options
+                )
+            except RedisError as e:
+                res[node.name] = e
+                continue
+            command.replies[node.name] = reply
+            res[node.name] = reply
+
+        response_policy = command.command_policies.response_policy
+        res, error = _split_successes_and_failure(res, response_policy)
+        if error is not None:
+            return error
+        # Remove keys entry, it needs only for cache.
+        options = {
+            key: value for key, value in command.options.items() if key != "keys"
+        }
+        return self._pipe._process_result(
+            self._routed_name(command), res, response_policy=response_policy, **options
+        )
+
+    def _retry_failed_slots(
+        self,
+        command: PipelineCommand,
+        copies: Dict[Any, PipelineCommand],
+        splits: List[_MultiShardSplit],
+    ) -> Any:
+        """
+        Send each slot of a split MULTI_SHARD command that failed individually, like the
+        main client does, and merge the replies once every slot has succeeded. A slot that
+        already succeeded is not sent again - see ``_record_replies``.
+        """
+        for slot, slot_command in copies.items():
+            if slot in command.replies:
+                continue
+            try:
+                command.replies[slot] = self._pipe.parent_execute_command(
+                    *slot_command.args, **slot_command.options
+                )
+            except RedisError as e:
+                return e
+
+        return _merge_multi_shard_replies(
+            command.replies, splits, command.command_policies.response_policy
+        )
 
     def _is_nodes_flag(self, target_nodes):
         return isinstance(target_nodes, str) and target_nodes in self._pipe.node_flags
@@ -6023,7 +7562,11 @@ class PipelineStrategy(AbstractStrategy):
         return nodes
 
     def _determine_nodes(
-        self, *args, request_policy: Optional[RequestPolicy] = None, **kwargs
+        self,
+        *args,
+        request_policy: RequestPolicy | None = None,
+        slot: int | None = None,
+        **kwargs,
     ) -> List["ClusterNode"]:
         # Determine which nodes should be executed the command on.
         # Returns a list of target nodes.
@@ -6036,7 +7579,8 @@ class PipelineStrategy(AbstractStrategy):
 
         # The caller resolves the command's own policy - see
         # ``RedisCluster._resolve_command_policies`` - so the only decision left here is
-        # an explicit nodes flag, which overrides it.
+        # an explicit nodes flag, which overrides it. ``slot`` is the slot of the keys
+        # that resolution already found, if it did, so they are not found twice.
         nodes_flag = kwargs.pop("nodes_flag", None)
         if nodes_flag and self._is_nodes_flag(nodes_flag):
             # nodes flag passed by the user
@@ -6045,19 +7589,17 @@ class PipelineStrategy(AbstractStrategy):
 
         if request_policy is None:
             raise RedisClusterException(
-                f"No targets were found to execute {args} command on"
+                "No targets were found to execute "
+                f"{truncate_text(command_text(args))} command on"
             )
 
-        policy_callback = self._pipe._policies_callback_mapping[request_policy]
-
-        if request_policy == RequestPolicy.DEFAULT_KEYED:
-            nodes = policy_callback(command, *args)
-        elif request_policy == RequestPolicy.MULTI_SHARD:
-            nodes = policy_callback(*args, **kwargs)
-        elif request_policy == RequestPolicy.DEFAULT_KEYLESS:
-            nodes = policy_callback(args[0])
+        if slot is not None:
+            # Only the keyed fallback of the policy resolution computes a slot
+            nodes = [self._pipe._get_node_from_slot(command, slot)]
         else:
-            nodes = policy_callback()
+            nodes = _REQUEST_POLICY_CALLBACKS[request_policy](
+                self._pipe, command, *args
+            )
 
         if args[0].lower() == "ft.aggregate":
             self._aggregate_nodes = nodes
@@ -6240,6 +7782,9 @@ class TransactionStrategy(AbstractStrategy):
                 is_retryable=RedisCluster._is_retryable_cluster_error,
                 with_failure_count=True,
             )
+        except _AUTH_ERRORS:
+            self._disconnect_after_auth_error_while_watching()
+            raise
         except (ConnectionError, TimeoutError) as e:
             raise _error_to_raise(self._nodes_manager._last_refresh_unreachable_args, e)
         finally:
@@ -6278,6 +7823,7 @@ class TransactionStrategy(AbstractStrategy):
                 server_address=connection.host,
                 server_port=connection.port,
                 db_namespace=str(connection.db),
+                otel_config=self._pipe.otel_config,
             )
 
             return response
@@ -6292,6 +7838,7 @@ class TransactionStrategy(AbstractStrategy):
                 server_port=connection.port,
                 db_namespace=str(connection.db),
                 error=e,
+                otel_config=self._pipe.otel_config,
             )
             raise
 
@@ -6339,12 +7886,17 @@ class TransactionStrategy(AbstractStrategy):
                 error_type=error,
                 retry_attempts=failure_count,
                 is_internal=True,
+                otel_config=self._pipe.otel_config,
             )
 
         # WATCH is requested before the first attempt, but only a reply
         # establishes the protection that a retry must not silently discard.
-        if self._watch_acknowledged or isinstance(
-            error, self.SLOT_REDIRECT_ERRORS + self.CONNECTION_ERRORS
+        # An error that is not a node failure, such as a retried
+        # ExternalAuthProviderError, keeps the connection: the retry runs the
+        # handshake again on it.
+        if self._watch_acknowledged or (
+            isinstance(error, self.SLOT_REDIRECT_ERRORS + self.CONNECTION_ERRORS)
+            and not isinstance(error, RedisCluster.NOT_NODE_FAILURE_ERRORS)
         ):
             node = None
             if self._transaction_connection:
@@ -6367,6 +7919,8 @@ class TransactionStrategy(AbstractStrategy):
                 # MovedError is an AskError, so a MOVED slot is patched too, and
                 # the retry goes to the node that owns it now. The refresh is
                 # only asked for, run by the next command once due.
+                if self._transaction_node is not None:
+                    _fill_missing_redirect_host(error, self._transaction_node.host)
                 self._nodes_manager.move_slot(error)
                 if should_request_refresh:
                     self._nodes_manager._request_refresh()
@@ -6417,6 +7971,7 @@ class TransactionStrategy(AbstractStrategy):
                     server_address=self._transaction_connection.host,
                     server_port=self._transaction_connection.port,
                     db_namespace=str(self._transaction_connection.db),
+                    otel_config=self._pipe.otel_config,
                 )
 
                 raise r
@@ -6440,11 +7995,23 @@ class TransactionStrategy(AbstractStrategy):
                 is_retryable=RedisCluster._is_retryable_cluster_error,
                 with_failure_count=True,
             )
+        except _AUTH_ERRORS:
+            self._disconnect_after_auth_error_while_watching()
+            raise
         except (ConnectionError, TimeoutError) as e:
             raise _error_to_raise(self._nodes_manager._last_refresh_unreachable_args, e)
         finally:
             # The error of a retried attempt serves the run's next attempt only
             self._retrying = None
+
+    def _disconnect_after_auth_error_while_watching(self) -> None:
+        """
+        An auth error keeps the socket, so the handshake runs again on it.
+        While keys are watched it does not: the WATCH is dropped with the
+        socket, as for other connection errors.
+        """
+        if self._watching and self._transaction_connection is not None:
+            self._transaction_connection.disconnect()
 
     def _execute_transaction(
         self, stack: List["PipelineCommand"], raise_on_error: bool
@@ -6484,6 +8051,9 @@ class TransactionStrategy(AbstractStrategy):
 
         connection.send_packed_command(packed_commands)
         errors = []
+        # An auth error keeps the socket, so every reply up to and including
+        # the EXEC is read before it is raised
+        auth_error = None
 
         # parse off the response for MULTI
         # NOTE: we need to handle ResponseErrors here and continue
@@ -6494,6 +8064,9 @@ class TransactionStrategy(AbstractStrategy):
         except ResponseError as e:
             self.annotate_exception(e, 0, "MULTI")
             errors.append(e)
+        except _AUTH_ERRORS as e:
+            self.annotate_exception(e, 0, "MULTI")
+            auth_error = e
         except self.CONNECTION_ERRORS as cluster_error:
             self.annotate_exception(cluster_error, 0, "MULTI")
             raise
@@ -6508,6 +8081,10 @@ class TransactionStrategy(AbstractStrategy):
                 except self.SLOT_REDIRECT_ERRORS as slot_error:
                     self.annotate_exception(slot_error, i + 1, command.args)
                     errors.append(slot_error)
+                except _AUTH_ERRORS as e:
+                    if auth_error is None:
+                        self.annotate_exception(e, i + 1, command.args)
+                        auth_error = e
                 except self.CONNECTION_ERRORS as cluster_error:
                     self.annotate_exception(cluster_error, i + 1, command.args)
                     raise
@@ -6529,9 +8106,15 @@ class TransactionStrategy(AbstractStrategy):
             else:
                 response = redis_node.parse_response(connection, "EXEC")
         except ExecAbortError:
+            if auth_error is not None:
+                raise auth_error
             if errors:
                 raise errors[0]
             raise
+        except _AUTH_ERRORS as e:
+            raise auth_error or e
+        if auth_error is not None:
+            raise auth_error
 
         self._executing = False
 
@@ -6541,6 +8124,7 @@ class TransactionStrategy(AbstractStrategy):
             server_address=connection.host,
             server_port=connection.port,
             db_namespace=str(connection.db),
+            otel_config=self._pipe.otel_config,
         )
 
         # EXEC clears any watched keys
@@ -6609,7 +8193,9 @@ class TransactionStrategy(AbstractStrategy):
         # watching something
         if self._transaction_connection:
             try:
-                if self._watching:
+                # A dropped connection has already lost its WATCHes, so skip
+                # the UNWATCH instead of reconnecting to send it.
+                if self._watching and self._transaction_connection.is_connected:
                     # call this manually since our unwatch or
                     # immediate_execute_command methods can call reset()
                     self._transaction_connection.send_command("UNWATCH")

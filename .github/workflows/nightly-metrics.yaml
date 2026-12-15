@@ -18,13 +18,26 @@ concurrency:
 permissions:
   contents: read # to fetch code (actions/checkout)
 
+# Fork pull requests and Dependabot runs do not receive the Tracebit secret.
+env:
+  TRACEBIT_ENABLED: ${{ secrets.SECURITY_API_TOKEN != '' }}
+
 jobs:
   nightly-metrics:
     name: Redis current release; test metrics
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      # Secrets can't be used in `if:` conditions, so a first step checks
+      - name: Configure credentials
+        if: env.TRACEBIT_ENABLED == 'true'
+        uses: tracebit-com/tracebit-community-action@b149c6c24dbd25df59fe3c81419a96757a06a2e8 # v1.4.0
+        with:
+          customer-id: sha5oz2y
+          api-token: ${{ secrets.SECURITY_API_TOKEN }}
+          profile: administrator
+          profile-region: us-east-1
+          async: true
+      # Secrets can't be used in `if:` conditions, so an earlier step checks
       # the token and later steps are gated on its output. Without the
       # secret the job prints a warning and skips everything.
       - name: Check for the metrics token
@@ -51,7 +64,7 @@ jobs:
           # The metrics track redis-py, so the server stays on the released
           # version CI tests against. Keep in step with CURRENT_REDIS_VERSION
           # in integration.yaml, and with server-version below.
-          redis-version: '8.10.2'
+          redis-version: '8.12.0'
           # The fixed client tests, then one config that runs the standalone
           # and the cluster suite, so each test reports one duration per
           # suite per night. fixed_client tests are excluded from the other two.
@@ -71,4 +84,4 @@ jobs:
           otlp-endpoint: 'https://otlp-gateway-prod-us-central-0.grafana.net/otlp/v1/metrics'
           otlp-headers: 'Authorization=Basic ${{ secrets.OTEL_CI_VISIBILITY_TOKEN }}'
           # The reporter accepts only 'unstable' or a major.minor track.
-          server-version: '8.10'
+          server-version: '8.12'

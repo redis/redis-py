@@ -11,6 +11,7 @@ CacheImpl
 cancelling
 CAS
 CFCommands
+changelog
 CMSCommands
 CLI
 ClusterNode
@@ -20,11 +21,13 @@ ClusterPubSub
 ConnectionPool
 config
 CoreCommands
+CPython
 CSC
 DatabaseConfig
 desynchronises
 DNS
 EchoHealthCheck
+Entra
 EntraID
 EVAL
 EVALSHA
@@ -46,6 +49,8 @@ JSONCommands
 JSONPath
 Jaeger
 JWT
+KiB
+LDAP
 Ludovico
 Magnocavallo
 MeterProvider
@@ -72,7 +77,10 @@ otlp
 OTLPMetricExporter
 PeriodicExportingMetricReader
 proto
+PRs
 PubSub
+PyPy
+README
 READONLY
 RediSearch
 RedisBloom
@@ -94,6 +102,7 @@ SpanKind
 Specfiying
 StatusCode
 subclasses
+symlink
 TCP
 TemporaryUnavailableException
 TLS
@@ -200,6 +209,8 @@ repo
 resharding
 resolver's
 resolvers
+retryability
+retryable
 runtime
 sedrik
 serializers

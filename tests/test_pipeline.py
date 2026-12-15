@@ -1,10 +1,12 @@
 from contextlib import closing
+import time
 from unittest import mock
 
 import pytest
 from redis import RedisClusterException
 import redis
 from redis._parsers import Encoder
+from redis.backoff import NoBackoff
 from redis.client import (
     NEVER_DECODE,
     Pipeline,
@@ -14,8 +16,13 @@ from redis.client import (
 from redis.observability import recorder
 from redis.observability.config import OTelConfig, MetricGroup
 from redis.observability.metrics import RedisMetricsCollector
+from redis.retry import Retry
 
-from .conftest import skip_if_server_version_lt, wait_for_command
+from .conftest import (
+    skip_if_redis_enterprise,
+    skip_if_server_version_lt,
+    wait_for_command,
+)
 
 
 class TestPipeline:
@@ -68,6 +75,23 @@ class TestPipeline:
             assert r["c"] == b"c1"
 
     @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
+    def test_info_in_transaction(self, decoded_r):
+        with decoded_r.pipeline() as pipe:
+            pipe.info("server")
+            (info,) = pipe.execute()
+            assert "redis_version" in info
+
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
+    def test_info_in_transaction_with_custom_callback(self, decoded_r):
+        decoded_r.set_response_callback("INFO", lambda response, **options: response)
+        with decoded_r.pipeline() as pipe:
+            pipe.info("server")
+            (info,) = pipe.execute()
+            assert "redis_version:" in info
+
+    @pytest.mark.onlynoncluster
     def test_pipeline_no_transaction_watch(self, r):
         r["a"] = 0
 
@@ -78,6 +102,29 @@ class TestPipeline:
             pipe.multi()
             pipe.set("a", int(a) + 1)
             assert pipe.execute() == [True]
+
+    @pytest.mark.onlynoncluster
+    def test_reset_does_not_reconnect_for_unwatch_on_dropped_connection(self, r):
+        """
+        A dropped connection already cleared the server-side WATCH, so reset()
+        must not reconnect just to send UNWATCH.
+        """
+        r["a"] = 0
+
+        pool = r.connection_pool
+        pipe = r.pipeline()
+        pipe.watch("a")
+        leased = pipe.connection
+        leased.disconnect()
+
+        with mock.patch.object(leased, "connect", wraps=leased.connect) as connect:
+            pipe.reset()
+
+        connect.assert_not_called()
+        assert not leased.is_connected
+        assert pipe.watching is False
+        assert pipe.connection is None
+        assert leased not in pool._in_use_connections
 
     @pytest.mark.onlynoncluster
     def test_pipeline_no_transaction_watch_failure(self, r):
@@ -396,6 +443,27 @@ class TestPipeline:
 
         assert r[key] == b"1"
 
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("6.0.0")
+    def test_exec_error_in_pipeline_redacts_credentials(self, r, request):
+        request.addfinalizer(lambda: r.acl_deluser("redis-py-user"))
+        with r.pipeline(transaction=False) as pipe:
+            pipe.acl_setuser(
+                "redis-py-user",
+                enabled=True,
+                passwords=["+pipeline-secret"],
+                commands=["+nosuchcommand"],
+            )
+
+            with pytest.raises(redis.ResponseError) as ex:
+                pipe.execute()
+
+        assert "pipeline-secret" not in str(ex.value)
+        assert str(ex.value).startswith(
+            "Command # 1 (ACL SETUSER <REDACTED>) of pipeline caused error: "
+        )
+
     def test_exec_error_in_pipeline_truncated(self, r):
         key = "a" * 50
         a_value = "a" * 20
@@ -618,9 +686,7 @@ class TestPipelineMetricsRecording:
             collector = RedisMetricsCollector(mock_meter, config)
 
         # Patch the recorder to use our collector
-        with mock.patch.object(
-            recorder, "_get_or_create_collector", return_value=collector
-        ):
+        with mock.patch.object(recorder, "_metrics_collector", collector):
             # Create pipeline with mocked connection pool
             pipeline = Pipeline(
                 connection_pool=mock_connection_pool,
@@ -689,9 +755,7 @@ class TestPipelineMetricsRecording:
         with mock.patch("redis.observability.metrics.OTEL_AVAILABLE", True):
             collector = RedisMetricsCollector(mock_meter, config)
 
-        with mock.patch.object(
-            recorder, "_get_or_create_collector", return_value=collector
-        ):
+        with mock.patch.object(recorder, "_metrics_collector", collector):
             # Create pipeline with transaction=False
             pipeline = Pipeline(
                 connection_pool=mock_connection_pool,
@@ -730,9 +794,7 @@ class TestPipelineMetricsRecording:
         with mock.patch("redis.observability.metrics.OTEL_AVAILABLE", True):
             collector = RedisMetricsCollector(mock_meter, config)
 
-        with mock.patch.object(
-            recorder, "_get_or_create_collector", return_value=collector
-        ):
+        with mock.patch.object(recorder, "_metrics_collector", collector):
             pipeline = Pipeline(
                 connection_pool=mock_connection_pool,
                 response_callbacks={},
@@ -792,9 +854,7 @@ class TestPipelineMetricsRecording:
         with mock.patch("redis.observability.metrics.OTEL_AVAILABLE", True):
             collector = RedisMetricsCollector(mock_meter, config)
 
-        with mock.patch.object(
-            recorder, "_get_or_create_collector", return_value=collector
-        ):
+        with mock.patch.object(recorder, "_metrics_collector", collector):
             # First pipeline execution
             pipeline1 = Pipeline(
                 connection_pool=mock_connection_pool,
@@ -837,9 +897,7 @@ class TestPipelineMetricsRecording:
         with mock.patch("redis.observability.metrics.OTEL_AVAILABLE", True):
             collector = RedisMetricsCollector(mock_meter, config)
 
-        with mock.patch.object(
-            recorder, "_get_or_create_collector", return_value=collector
-        ):
+        with mock.patch.object(recorder, "_metrics_collector", collector):
             pipeline = Pipeline(
                 connection_pool=mock_connection_pool,
                 response_callbacks={},
@@ -902,9 +960,7 @@ class TestPipelineMetricsRecording:
         with mock.patch("redis.observability.metrics.OTEL_AVAILABLE", True):
             collector = RedisMetricsCollector(mock_meter, config)
 
-        with mock.patch.object(
-            recorder, "_get_or_create_collector", return_value=collector
-        ):
+        with mock.patch.object(recorder, "_metrics_collector", collector):
             pipeline = Pipeline(
                 connection_pool=mock_connection_pool,
                 response_callbacks={},
@@ -992,9 +1048,7 @@ class TestPipelineMetricsRecording:
         with mock.patch("redis.observability.metrics.OTEL_AVAILABLE", True):
             collector = RedisMetricsCollector(mock_meter, config)
 
-        with mock.patch.object(
-            recorder, "_get_or_create_collector", return_value=collector
-        ):
+        with mock.patch.object(recorder, "_metrics_collector", collector):
             pipeline = Pipeline(
                 connection_pool=mock_connection_pool,
                 response_callbacks={},
@@ -1032,3 +1086,138 @@ class TestPipelineMetricsRecording:
             assert "error.type" in error_attrs
 
         recorder.reset_collector()
+
+
+@pytest.mark.fixed_client
+class TestPipelineRetryChecker:
+    """A retry-level checker rejection must still run the pipeline's fail hook."""
+
+    class FakeConnection:
+        host = "localhost"
+        port = 6379
+        db = 0
+        _resp2_fallback = False
+
+        def __init__(self, retry):
+            self.retry = retry
+            self.disconnected = False
+
+        @property
+        def is_connected(self):
+            return not self.disconnected
+
+        def send_command(self, *args, **kwargs):
+            if args[0] == "GET":
+                raise redis.TimeoutError("boom")
+            return None
+
+        def read_response(self):
+            return True
+
+        def disconnect(self, *args, **kwargs):
+            self.disconnected = True
+
+        def extract_connection_details(self):
+            # Read by the failure debug log, which runs with DEBUG logging on.
+            return f"{self.host}:{self.port}"
+
+    class FakeConnectionPool:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def get_connection(self):
+            return self.connection
+
+        def release(self, connection):
+            pass
+
+    def test_retry_checker_rejection_resets_watching_pipeline(self):
+        retry = Retry(NoBackoff(), 3, is_retryable=lambda error: False)
+        connection = self.FakeConnection(retry)
+        pipeline = Pipeline(self.FakeConnectionPool(connection), {}, True, None)
+
+        pipeline.watch("foo")
+        assert pipeline.watching
+
+        with pytest.raises(redis.WatchError):
+            pipeline.get("foo")
+
+        assert not pipeline.watching
+        assert connection.disconnected
+
+
+@pytest.mark.fixed_client
+class TestPipelineAuthErrorDrain:
+    """
+    An auth error keeps the socket, so every reply of the batch is read
+    before it is raised.
+    """
+
+    COMMANDS = [(("SET", "a", "1"), {}), (("GET", "a"), {})]
+
+    @staticmethod
+    def _pipeline(replies):
+        pipe = redis.Redis().pipeline()
+        pipe.parse_response = mock.Mock(side_effect=replies)
+        connection = mock.Mock()
+        return pipe, connection
+
+    def test_pipeline_reads_every_reply(self):
+        auth_error = redis.AuthenticationError("NOAUTH")
+        pipe, connection = self._pipeline([auth_error, b"OK"])
+
+        with pytest.raises(redis.AuthenticationError) as excinfo:
+            pipe._execute_pipeline(connection, self.COMMANDS, raise_on_error=False)
+
+        assert excinfo.value is auth_error
+        assert pipe.parse_response.call_count == 2
+        connection.disconnect.assert_not_called()
+
+    def test_transaction_reads_every_reply_up_to_the_exec(self):
+        # NOAUTH on the MULTI, on every queued command and on the EXEC
+        auth_error = redis.AuthenticationError("NOAUTH")
+        replies = [auth_error] + [redis.AuthenticationError("NOAUTH")] * 3
+        pipe, connection = self._pipeline(replies)
+
+        with pytest.raises(redis.AuthenticationError) as excinfo:
+            pipe._execute_transaction(connection, self.COMMANDS, raise_on_error=True)
+
+        assert excinfo.value is auth_error
+        assert pipe.parse_response.call_count == 4
+        connection.disconnect.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "callback",
+        ["_on_execute_failure", "_on_immediate_command_failure"],
+    )
+    def test_auth_error_while_watching_disconnects(self, callback):
+        pipe = redis.Redis().pipeline()
+        pipe.watching = True
+        conn = mock.Mock(retry=Retry(NoBackoff(), 1))
+
+        with pytest.raises(redis.WatchError):
+            getattr(pipe, callback)(
+                conn, redis.AuthenticationError("NOAUTH"), 1, time.monotonic(), "GET"
+            )
+
+        conn.disconnect.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "callback",
+        ["_on_execute_failure", "_on_immediate_command_failure"],
+    )
+    @pytest.mark.parametrize(
+        "error",
+        [
+            redis.AuthenticationError("NOAUTH"),
+            redis.exceptions.ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
+    def test_auth_error_without_watch_keeps_the_socket(self, callback, error):
+        pipe = redis.Redis().pipeline()
+        conn = mock.Mock(retry=Retry(NoBackoff(), 1))
+
+        getattr(pipe, callback)(conn, error, 1, time.monotonic(), "GET")
+
+        conn.disconnect.assert_not_called()

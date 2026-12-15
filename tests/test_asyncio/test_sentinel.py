@@ -7,6 +7,8 @@ from redis.asyncio.client import StrictRedis
 
 import redis.asyncio.sentinel
 from redis import exceptions
+from redis.asyncio.retry import Retry
+from redis.backoff import ExponentialBackoff
 from redis.asyncio.sentinel import (
     MasterNotFoundError,
     ReplicaNotFoundError,
@@ -14,6 +16,11 @@ from redis.asyncio.sentinel import (
     SentinelConnectionPool,
     SlaveNotFoundError,
 )
+
+from tests.conftest import skip_if_redis_enterprise
+
+# Redis Enterprise has no Sentinel.
+pytestmark = skip_if_redis_enterprise()
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="module")
@@ -29,6 +36,7 @@ class SentinelTestClient:
     async def sentinel_masters(self):
         self.cluster.connection_error_if_down(self)
         self.cluster.timeout_if_down(self)
+        self.cluster.response_error_if_down(self)
         return {self.cluster.service_name: self.cluster.master}
 
     async def sentinel_slaves(self, master_name):
@@ -60,6 +68,7 @@ class SentinelTestCluster:
         self.slaves = []
         self.nodes_down = set()
         self.nodes_timeout = set()
+        self.nodes_response_error = set()
 
     def connection_error_if_down(self, node):
         if node.id in self.nodes_down:
@@ -68,6 +77,12 @@ class SentinelTestCluster:
     def timeout_if_down(self, node):
         if node.id in self.nodes_timeout:
             raise exceptions.TimeoutError
+
+    def response_error_if_down(self, node):
+        if node.id in self.nodes_response_error:
+            raise exceptions.ResponseError(
+                "unknown command 'SENTINEL', with args beginning with: 'masters'"
+            )
 
     def client(self, host, port, **kwargs):
         return SentinelTestClient(self, (host, port))
@@ -147,6 +162,26 @@ async def test_discover_master_sentinel_timeout(cluster, sentinel, master_ip):
     assert address == (master_ip, 6379)
     # 'bar' is now first sentinel
     assert sentinel.sentinels[0].id == ("bar", 26379)
+
+
+@pytest.mark.onlynoncluster
+async def test_discover_master_sentinel_response_error(cluster, sentinel, master_ip):
+    # 'foo' answers SENTINEL MASTERS with an error reply (a node that is not a
+    # sentinel, or an ACL that denies the command): try 'bar' instead
+    cluster.nodes_response_error.add(("foo", 26379))
+    address = await sentinel.discover_master("mymaster")
+    assert address == (master_ip, 6379)
+    # 'bar' is now first sentinel
+    assert sentinel.sentinels[0].id == ("bar", 26379)
+
+
+@pytest.mark.onlynoncluster
+async def test_discover_master_error_names_response_error(cluster, sentinel):
+    cluster.nodes_response_error.update({("foo", 26379), ("bar", 26379)})
+    with pytest.raises(
+        MasterNotFoundError, match="ResponseError: unknown command 'SENTINEL'"
+    ):
+        await sentinel.discover_master("mymaster")
 
 
 @pytest.mark.onlynoncluster
@@ -304,6 +339,58 @@ async def test_replica_round_robin(cluster, sentinel, master_ip):
     assert await rotator.__anext__() == (master_ip, 6379)
     with pytest.raises(ReplicaNotFoundError):
         await rotator.__anext__()
+
+
+@pytest.mark.fixed_client
+async def test_master_failover_does_not_reuse_connection_to_old_master():
+    master_a = ("master-a", 6379)
+    master_b = ("master-b", 6379)
+
+    class FakeConnection:
+        def __init__(self, **kwargs):
+            self.connection_pool = kwargs["connection_pool"]
+            self.host = self.port = None
+            self._should_reconnect = False
+
+        async def connect(self):
+            if self.host is None:
+                self.host, self.port = await self.connection_pool.get_master_address()
+
+        async def disconnect(self):
+            self.host = self.port = None
+            self._should_reconnect = False
+
+        async def can_read(self):
+            return False
+
+        async def re_auth(self):
+            pass
+
+        def mark_for_reconnect(self):
+            self._should_reconnect = True
+
+        def should_reconnect(self):
+            return self._should_reconnect
+
+    sentinel_manager = mock.AsyncMock()
+    sentinel_manager.discover_master.return_value = master_a
+    pool = SentinelConnectionPool(
+        "mymaster", sentinel_manager, connection_class=FakeConnection
+    )
+
+    in_use = await pool.get_connection()
+    assert (in_use.host, in_use.port) == master_a
+
+    # Sentinel reports a new master while in_use is checked out. The next new
+    # connection learns about it, which disconnects only the idle connections.
+    sentinel_manager.discover_master.return_value = master_b
+    other = await pool.get_connection()
+    assert (other.host, other.port) == master_b
+    await pool.release(other)
+    await pool.release(in_use)
+
+    connections = [await pool.get_connection() for _ in range(2)]
+    assert [(c.host, c.port) for c in connections] == [master_b, master_b]
 
 
 @pytest.mark.onlynoncluster
@@ -538,3 +625,36 @@ async def test_himport_prepare_set_survives_reconnect(deployed_sentinel):
     await master.delete("himport:sentinel:async:2")
     await master.himport_set("himport:sentinel:async:2", "users", ["bob", "b@x.com"])
     assert await master.hget("himport:sentinel:async:2", "email") == "b@x.com"
+
+
+@pytest.mark.onlynoncluster
+def test_sentinel_clients_do_not_retry_by_default():
+    # Master discovery moves on to the next sentinel by itself; retrying an
+    # unreachable sentinel with the client default policy multiplies its timeout.
+    sentinel = Sentinel([("localhost", 26379), ("localhost", 26380)])
+    assert [s.get_retry().get_retries() for s in sentinel.sentinels] == [0, 0]
+
+
+@pytest.mark.onlynoncluster
+def test_sentinel_clients_retry_once_on_error_when_asked():
+    sentinel = Sentinel(
+        [("localhost", 26379)],
+        sentinel_kwargs={"retry_on_error": [exceptions.ConnectionError]},
+    )
+    assert sentinel.sentinels[0].get_retry().get_retries() == 1
+
+
+@pytest.mark.onlynoncluster
+def test_sentinel_clients_use_the_given_retry():
+    sentinel = Sentinel(
+        [("localhost", 26379)],
+        sentinel_kwargs={"retry": Retry(ExponentialBackoff(), 2)},
+    )
+    assert sentinel.sentinels[0].get_retry().get_retries() == 2
+
+
+@pytest.mark.onlynoncluster
+def test_sentinel_kwargs_are_not_modified():
+    sentinel_kwargs = {"socket_timeout": 1}
+    Sentinel([("localhost", 26379)], sentinel_kwargs=sentinel_kwargs)
+    assert sentinel_kwargs == {"socket_timeout": 1}

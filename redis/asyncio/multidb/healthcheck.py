@@ -124,6 +124,15 @@ class HealthCheck(ABC):
         """
         pass
 
+    async def close(self) -> None:
+        """
+        Release resources held by this health check (clients, connections).
+
+        The default implementation is a no-op for health checks that hold no
+        resources of their own.
+        """
+        return None
+
 
 def relaxed_health_check_budget(
     health_check: HealthCheck, relaxed_timeout: Number
@@ -271,6 +280,10 @@ class HealthCheckPolicy(ABC):
         """
         Get a health check client for the database.
         """
+        pass
+
+    async def close_client(self, database) -> None:
+        """Close the health check client of the given database, if there is one."""
         pass
 
     @abstractmethod
@@ -449,6 +462,12 @@ class AbstractHealthCheckPolicy(HealthCheckPolicy):
                     # drops, so without this the probe would speak plaintext
                     # to a TLS port and mark a healthy database unavailable.
                     filtered_kwargs["ssl"] = True
+                if conn_kwargs.get("path"):
+                    # Unix sockets are carried as path=... with
+                    # connection_class=UnixDomainSocketConnection, neither of
+                    # which survives the filter; without this the probe would
+                    # connect to localhost:6379 instead of the socket.
+                    filtered_kwargs["unix_socket_path"] = conn_kwargs["path"]
                 filtered_kwargs["maint_notifications_config"] = (
                     self._probe_maint_notifications_config(db_id, database.client)
                 )
@@ -489,6 +508,9 @@ class AbstractHealthCheckPolicy(HealthCheckPolicy):
                         ],
                         dynamic_startup_nodes=nodes_manager._dynamic_startup_nodes,
                         address_remap=nodes_manager.address_remap,
+                        topology_refresh_min_interval=(
+                            nodes_manager._topology_refresh_min_interval
+                        ),
                         require_full_coverage=require_full_coverage,
                         retry=database.client.retry,
                         **filtered_kwargs,
@@ -502,6 +524,13 @@ class AbstractHealthCheckPolicy(HealthCheckPolicy):
             self._clients[db_id] = client
 
         return client
+
+    async def close_client(self, database) -> None:
+        db_id = id(database)
+        self._maintenance_trackers.pop(db_id, None)
+        client = self._clients.pop(db_id, None)
+        if client is not None:
+            await client.aclose()
 
     async def close(self) -> None:
         """Close all health check clients."""
@@ -724,6 +753,7 @@ class LagAwareHealthCheck(AbstractHealthCheck):
 
     def __init__(
         self,
+        rest_api_url: str,
         rest_api_port: int = 9443,
         lag_aware_tolerance: int = DEFAULT_LAG_AWARE_TOLERANCE,
         http_timeout: float = DEFAULT_TIMEOUT,
@@ -746,6 +776,9 @@ class LagAwareHealthCheck(AbstractHealthCheck):
         Initialize LagAwareHealthCheck with the specified parameters.
 
         Args:
+            rest_api_url: URL of the Redis Enterprise REST API of the cluster that
+                hosts the database, without the port. Cluster FQDN is typically
+                used on public Redis Enterprise endpoints.
             rest_api_port: Port number for Redis Enterprise REST API (default: 9443)
             lag_aware_tolerance: Tolerance in lag between databases in MS (default: 100)
             http_timeout: Request timeout in seconds (default: DEFAULT_TIMEOUT)
@@ -772,6 +805,7 @@ class LagAwareHealthCheck(AbstractHealthCheck):
                 client_key_password=client_key_password,
             )
         )
+        self._rest_api_url = rest_api_url
         self._rest_api_port = rest_api_port
         self._lag_aware_tolerance = lag_aware_tolerance
         super().__init__(
@@ -779,6 +813,10 @@ class LagAwareHealthCheck(AbstractHealthCheck):
             health_check_delay=health_check_delay,
             health_check_timeout=health_check_timeout,
         )
+
+    async def close(self) -> None:
+        """Shut down the HTTP client thread pool used for REST API calls."""
+        await self._http_client.aclose()
 
     @staticmethod
     def _database_hosts(database) -> set[str]:
@@ -830,19 +868,8 @@ class LagAwareHealthCheck(AbstractHealthCheck):
         relies on the REST API instead of Redis protocol. The client is
         accepted for interface compatibility.
         """
-        if database.health_check_url is None:
-            raise ValueError(
-                "Database health check url is not set. Please check DatabaseConfig for the current database."
-            )
-
         db_hosts = self._database_hosts(database)
-
-        # Absolute URLs, rather than a base_url set on the HTTP client: one
-        # LagAwareHealthCheck instance serves every database and MultiDBClient
-        # checks them concurrently, so a base_url assignment made here would be
-        # overwritten by another database's check while this one is awaiting its
-        # response - sending the second request to the wrong cluster.
-        base_url = f"{database.health_check_url}:{self._rest_api_port}"
+        base_url = f"{self._rest_api_url}:{self._rest_api_port}"
 
         # Find bdb matching to the current database host. The per-request
         # deadline stays the client's configured http_timeout; the whole check

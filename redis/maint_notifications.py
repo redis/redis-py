@@ -874,6 +874,30 @@ class MaintNotificationsPoolHandler:
     def set_connection(self, connection: "MaintNotificationsAbstractConnection"):
         self.connection = connection
 
+    def reset_after_fork(self) -> None:
+        """
+        Drop the state inherited from the parent process.
+
+        The lock may have been held by a parent thread at fork time, so it is
+        replaced. The timers belong to threads that do not exist in the child:
+        they are cancelled and the pending handoffs are cleaned up as
+        ``close()`` does, so the child starts without the temporary host and
+        relaxed timeouts of an active MOVING.
+        """
+        self._lock = threading.RLock()
+        self.cancel_scheduled_tasks()
+        # A fork between update_connection_kwargs() and the handoff
+        # registration leaves the MOVING kwargs with no handoff to clean up
+        connection_kwargs = self.pool.connection_kwargs
+        if connection_kwargs.get("maintenance_state") == MaintenanceState.MOVING:
+            self.pool.update_connection_kwargs(
+                **_build_moving_cleanup_connection_kwargs(
+                    connection_kwargs,
+                    connection_kwargs.get("maintenance_notification_hash"),
+                )
+            )
+        self._processed_notifications.clear()
+
     def get_handler_for_connection(self):
         # Copy all data that should be shared between connections
         # but each connection should have its own pool handler
@@ -989,6 +1013,7 @@ class MaintNotificationsPoolHandler:
 
             record_connection_handoff(
                 pool_name=get_pool_name(self.pool),
+                otel_config=getattr(self.pool, "otel_config", None),
             )
 
             self._processed_notifications.add(notification)
@@ -1182,6 +1207,7 @@ class MaintNotificationsConnectionHandler:
             network_peer_address=self.connection.host,
             network_peer_port=self.connection.port,
             maint_notification=maint_notification,
+            otel_config=getattr(self.connection, "otel_config", None),
         )
 
         if notification_type is None:
@@ -1222,6 +1248,7 @@ class MaintNotificationsConnectionHandler:
             connection_name=self._get_pool_name(),
             maint_notification=maint_notification,
             relaxed=True,
+            otel_config=getattr(self.connection, "otel_config", None),
         )
 
         _dispatch_maintenance_event(
@@ -1268,6 +1295,7 @@ class MaintNotificationsConnectionHandler:
                 connection_name=self._get_pool_name(),
                 maint_notification=maint_notification,
                 relaxed=False,
+                otel_config=getattr(self.connection, "otel_config", None),
             )
 
         if was_relaxed:
@@ -1411,7 +1439,8 @@ class OSSMaintNotificationsHandler:
                             record_connection_handoff(
                                 pool_name=get_pool_name(
                                     current_node.redis_connection.connection_pool
-                                )
+                                ),
+                                otel_config=self.cluster_client.otel_config,
                             )
                             handoff_recorded = True
                         else:
@@ -1435,7 +1464,8 @@ class OSSMaintNotificationsHandler:
                                 record_connection_handoff(
                                     pool_name=get_pool_name(
                                         current_node.redis_connection.connection_pool
-                                    )
+                                    ),
+                                    otel_config=self.cluster_client.otel_config,
                                 )
 
                 # mark the notification as processed

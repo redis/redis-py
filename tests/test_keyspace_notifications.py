@@ -7,7 +7,10 @@ import time
 from unittest.mock import MagicMock, Mock, PropertyMock
 
 from redis.exceptions import ConnectionError
-from tests.conftest import skip_if_server_version_lt
+from tests.conftest import (
+    skip_if_redis_enterprise_cluster,
+    skip_if_server_version_lt,
+)
 from redis.keyspace_notifications import (
     SubkeyeventChannel,
     SubkeyspaceChannel,
@@ -348,6 +351,43 @@ class TestKeyNotification:
         assert notification.key_starts_with("user:") is True
         assert notification.key_starts_with("cache:") is False
         assert notification.key_starts_with(b"user:") is True
+
+    @pytest.mark.parametrize("as_bytes", [False, True])
+    @pytest.mark.parametrize("key", ["user:alice\n", "user:al\nice", "\n"])
+    def test_keyspace_key_with_newline(self, key, as_bytes):
+        """A newline in the key is part of the key, not the end of the channel."""
+        channel = f"__keyspace@0__:{key}"
+        notification = KeyNotification.try_parse(
+            channel.encode() if as_bytes else channel,
+            b"set" if as_bytes else "set",
+        )
+        assert notification is not None
+        assert notification.key == key
+
+    @pytest.mark.parametrize("as_bytes", [False, True])
+    @pytest.mark.parametrize(
+        ("channel", "data", "subkeys"),
+        [
+            ("__keyspace@0__:", "set", []),
+            ("__subkeyspace@0__:", "hset|5:field", ["field"]),
+        ],
+    )
+    def test_empty_keyspace_key(self, channel, data, subkeys, as_bytes):
+        notification = KeyNotification.try_parse(
+            channel.encode() if as_bytes else channel,
+            data.encode() if as_bytes else data,
+        )
+        assert notification is not None
+        assert notification.key == ""
+        assert notification.subkeys == subkeys
+        assert notification.is_keyspace is True
+
+    def test_keyspace_key_with_trailing_newline_and_prefix(self):
+        notification = KeyNotification.try_parse(
+            "__keyspace@0__:user:alice\n", "set", key_prefix="user:"
+        )
+        assert notification is not None
+        assert notification.key == "alice\n"
 
     def test_database_wildcard(self):
         """Test parsing channel with wildcard database."""
@@ -788,6 +828,9 @@ class TestClusterKeyspaceNotifications:
     The r_with_keyspace_notifications fixture handles this configuration automatically.
     """
 
+    # Redis Enterprise delivers keyspace notifications on every node subscription,
+    # so a cluster client receives each event once per node.
+    @skip_if_redis_enterprise_cluster()
     def test_keyspace_subscribe(self, r_with_keyspace_notifications):
         r = r_with_keyspace_notifications
         notifications = ClusterKeyspaceNotifications(r)
@@ -810,6 +853,9 @@ class TestClusterKeyspaceNotifications:
 
         notifications.close()
 
+    # Redis Enterprise delivers keyspace notifications on every node subscription,
+    # so a cluster client receives each event once per node.
+    @skip_if_redis_enterprise_cluster()
     def test_keyspace_subscribe_with_handler(self, r_with_keyspace_notifications):
         """Use a handler in a background thread with run_in_thread()."""
         r = r_with_keyspace_notifications
@@ -1588,6 +1634,19 @@ class TestSubkeyNotificationParsing:
         )
         assert n is None
 
+    @pytest.mark.parametrize("key", ["myhash\n", "my\nhash"])
+    def test_subkey_channels_key_with_newline(self, key):
+        n = KeyNotification.try_parse(f"__subkeyspace@0__:{key}", "hset|5:field")
+        assert n is not None
+        assert n.key == key
+        assert n.subkeys == ["field"]
+
+        n = KeyNotification.try_parse(f"__subkeyspaceevent@0__:hset|{key}", "5:field")
+        assert n is not None
+        assert n.key == key
+        assert n.event_type == "hset"
+        assert n.subkeys == ["field"]
+
     # --- from_message integration ---
 
     def test_from_message_subkeyspace(self):
@@ -1785,6 +1844,9 @@ class TestSubkeyNotifications:
         notifications.close()
         r.delete("test:hash6")
 
+    # Redis Enterprise delivers keyspace notifications on every node subscription,
+    # so a cluster client receives each event once per node.
+    @skip_if_redis_enterprise_cluster()
     def test_subkeyspace_pattern_subscription(self, r_with_subkey_notifications):
         """Subscribe to a subkeyspace pattern and verify notifications are
         received for matching keys."""
@@ -1809,6 +1871,9 @@ class TestSubkeyNotifications:
         notifications.close()
         r.delete("test:pattern:hash1", "test:pattern:hash2")
 
+    # Redis Enterprise delivers keyspace notifications on every node subscription,
+    # so a cluster client receives each event once per node.
+    @skip_if_redis_enterprise_cluster()
     def test_subkeyevent_pattern_subscription(self, r_with_subkey_notifications):
         """Subscribe to a subkeyevent pattern for all hash events and
         verify notifications are received."""
@@ -1856,6 +1921,9 @@ class TestSubkeyNotifications:
         notifications.close()
         r.delete("test:hash8")
 
+    # Redis Enterprise delivers keyspace notifications on every node subscription,
+    # so a cluster client receives each event once per node.
+    @skip_if_redis_enterprise_cluster()
     def test_combined_keyspace_and_subkeyspace(self, r_with_subkey_notifications):
         """Subscribe to both keyspace and subkeyspace on the same key and
         verify that both types of notifications are received."""
@@ -1885,6 +1953,9 @@ class TestSubkeyNotifications:
         notifications.close()
         r.delete("test:hash9")
 
+    # Redis Enterprise delivers keyspace notifications on every node subscription,
+    # so a cluster client receives each event once per node.
+    @skip_if_redis_enterprise_cluster()
     def test_subkeyspaceitem_pattern_receives_matching_fields(
         self, r_with_subkey_notifications
     ):
