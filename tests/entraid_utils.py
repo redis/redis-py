@@ -9,7 +9,6 @@ from redis_entraid.cred_provider import (
     DEFAULT_EXPIRATION_REFRESH_RATIO,
     DEFAULT_LOWER_REFRESH_BOUND_MILLIS,
     DEFAULT_MAX_ATTEMPTS,
-    DEFAULT_TOKEN_REQUEST_EXECUTION_TIMEOUT_IN_MS,
     EntraIdCredentialsProvider,
 )
 from redis_entraid.identity_provider import (
@@ -160,7 +159,6 @@ def get_entra_id_credentials_provider(request, cred_provider_kwargs):
     token_mgr_config = TokenManagerConfig(
         expiration_refresh_ratio=expiration_refresh_ratio,
         lower_refresh_bound_millis=lower_refresh_bound_millis,
-        token_request_execution_timeout_in_ms=DEFAULT_TOKEN_REQUEST_EXECUTION_TIMEOUT_IN_MS,  # noqa
         retry_policy=RetryPolicy(
             max_attempts=max_attempts,
             delay_in_ms=delay_in_ms,

@@ -8,8 +8,12 @@ from typing import Any, Awaitable, Callable, Union
 from redis.auth.err import RequestTokenErr, TokenRenewalErr
 from redis.auth.idp import IdentityProviderInterface
 from redis.auth.token import TokenResponse
+from redis.utils import SENTINEL, deprecated_args, deprecated_function
 
 logger = logging.getLogger(__name__)
+
+# The default deadline of each attempt to get a token.
+DEFAULT_REQUEST_TIMEOUT_IN_MS = 30000
 
 
 class CredentialsListener:
@@ -62,19 +66,76 @@ class RetryPolicy:
 
 
 class TokenManagerConfig:
+    """
+    Configuration of a :class:`TokenManager`.
+
+    Args:
+        expiration_refresh_ratio: The ratio of a token's lifetime at which a
+            refresh is triggered.
+        lower_refresh_bound_millis: The minimum time in milliseconds before
+            token expiration to trigger a refresh.
+        token_request_execution_timeout_in_ms: Deprecated and not enforced.
+            Use ``request_timeout_in_ms`` instead.
+        retry_policy: The retry policy for token requests. Required.
+        request_timeout_in_ms: The deadline in milliseconds for each attempt
+            to get a token in ``TokenManager.acquire_token_async``.
+            The values mean:
+
+            - Not passed: ``DEFAULT_REQUEST_TIMEOUT_IN_MS`` (30 seconds).
+            - ``None``: no deadline.
+            - A value greater than 0: the deadline of each attempt.
+            - 0 or a negative value: the same as not passed.
+
+            An attempt that does not finish in time fails with
+            ``RequestTokenErr``, and the retry policy applies to it as to any
+            other failed attempt.
+            With a deadline, the longest wait in ``acquire_token_async`` is
+            ``(max_attempts + 1) * request_timeout_in_ms`` plus
+            ``max_attempts * delay_in_ms``.
+            The deadline ends only the wait. The request keeps running in its
+            worker thread until the identity provider returns, so give the
+            identity provider its own HTTP timeout to end the request itself.
+            A request that never returns keeps a thread of the default executor
+            of the event loop, and ``asyncio.run()`` waits for that thread when
+            it shuts down.
+            The sync ``TokenManager.acquire_token`` does not apply this
+            deadline. It relies on the HTTP timeout of the identity provider.
+    """
+
+    @deprecated_args(
+        args_to_warn=["token_request_execution_timeout_in_ms"],
+        reason="Use 'request_timeout_in_ms' instead. "
+        "The value of 'token_request_execution_timeout_in_ms' is not enforced.",
+        version="9.0.0",
+    )
     def __init__(
         self,
         expiration_refresh_ratio: float,
         lower_refresh_bound_millis: int,
-        token_request_execution_timeout_in_ms: int,
-        retry_policy: RetryPolicy,
+        token_request_execution_timeout_in_ms: int | object = SENTINEL,
+        retry_policy: RetryPolicy | object = SENTINEL,
+        *,
+        request_timeout_in_ms: float | None | object = SENTINEL,
     ):
+        if retry_policy is SENTINEL:
+            raise TypeError(
+                "TokenManagerConfig.__init__() missing required argument: "
+                "'retry_policy'"
+            )
         self._expiration_refresh_ratio = expiration_refresh_ratio
         self._lower_refresh_bound_millis = lower_refresh_bound_millis
         self._token_request_execution_timeout_in_ms = (
-            token_request_execution_timeout_in_ms
+            None
+            if token_request_execution_timeout_in_ms is SENTINEL
+            else token_request_execution_timeout_in_ms
         )
         self._retry_policy = retry_policy
+        if request_timeout_in_ms is None:
+            self._request_timeout_in_ms = None
+        elif request_timeout_in_ms is SENTINEL or request_timeout_in_ms <= 0:
+            self._request_timeout_in_ms = DEFAULT_REQUEST_TIMEOUT_IN_MS
+        else:
+            self._request_timeout_in_ms = request_timeout_in_ms
 
     def get_expiration_refresh_ratio(self) -> float:
         """
@@ -100,14 +161,28 @@ class TokenManagerConfig:
         """
         return self._lower_refresh_bound_millis
 
-    def get_token_request_execution_timeout_in_ms(self) -> int:
+    @deprecated_function(
+        reason="Use 'get_request_timeout_in_ms' instead. "
+        "The value of 'token_request_execution_timeout_in_ms' is not enforced.",
+        version="9.0.0",
+    )
+    def get_token_request_execution_timeout_in_ms(self) -> int | None:
         """
-        Represents the maximum time in milliseconds to wait
-        for a token request to complete.
+        Deprecated and not enforced. Use :meth:`get_request_timeout_in_ms`.
 
-        :return: int
+        :return: The value passed as ``token_request_execution_timeout_in_ms``,
+            or None when it was not passed.
         """
         return self._token_request_execution_timeout_in_ms
+
+    def get_request_timeout_in_ms(self) -> float | None:
+        """
+        Represents the deadline in milliseconds for each attempt to get a token
+        in ``TokenManager.acquire_token_async``.
+
+        :return: The deadline, or None when no deadline is applied.
+        """
+        return self._request_timeout_in_ms
 
     def get_retry_policy(self) -> RetryPolicy:
         """
@@ -246,10 +321,26 @@ class TokenManager:
                 sleep(retry_policy.get_delay_in_ms() / 1000)
 
     async def acquire_token_async(self, force_refresh=False) -> TokenResponse:
+        timeout_in_ms = self._config.get_request_timeout_in_ms()
+        timeout = None if timeout_in_ms is None else timeout_in_ms / 1000
         retries = 0
         while True:
             try:
-                token = self._idp.request_token(force_refresh)
+                # The identity providers are sync, so the request runs in a
+                # worker thread and does not block the event loop.
+                try:
+                    async with asyncio.timeout(timeout) as deadline:
+                        token = await asyncio.to_thread(
+                            self._idp.request_token, force_refresh
+                        )
+                except TimeoutError as e:
+                    # A TimeoutError of the identity provider itself is not
+                    # a deadline.
+                    if not deadline.expired():
+                        raise
+                    raise RequestTokenErr(
+                        f"Token request timed out after {timeout_in_ms} ms"
+                    ) from e
                 return TokenResponse(token)
             except RequestTokenErr:
                 retry_policy = self._config.get_retry_policy()
