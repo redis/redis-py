@@ -9,6 +9,7 @@ from redis.auth.err import RequestTokenErr, TokenRenewalErr
 from redis.auth.idp import IdentityProviderInterface
 from redis.auth.token import SimpleToken
 from redis.auth.token_manager import (
+    DEFAULT_REQUEST_TIMEOUT_IN_MS,
     CredentialsListener,
     RetryPolicy,
     TokenManager,
@@ -1083,15 +1084,24 @@ class TestTokenManager:
     async def test_async_concurrent_acquire_token_uses_independent_retry_budgets(self):
         now = datetime.now(timezone.utc).timestamp() * 1000
         token = SimpleToken("value", now + 60000, now, {"oid": "test"})
+        lock = threading.Lock()
+        # Requests run in worker threads, so each failing round waits for both
+        # tasks. Thus neither task can use up the errors of the other.
+        round_barrier = threading.Barrier(2, timeout=5)
+        calls = 0
+
+        def request_token(_force_refresh=False):
+            nonlocal calls
+            with lock:
+                calls += 1
+                call = calls
+            if call <= 4:
+                round_barrier.wait()
+                raise RequestTokenErr(f"attempt {call}")
+            return token
+
         mock_provider = Mock(spec=IdentityProviderInterface)
-        mock_provider.request_token.side_effect = [
-            RequestTokenErr("t1 attempt 1"),
-            RequestTokenErr("t2 attempt 1"),
-            RequestTokenErr("t1 attempt 2"),
-            RequestTokenErr("t2 attempt 2"),
-            token,
-            token,
-        ]
+        mock_provider.request_token.side_effect = request_token
         config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(2, 0))
         mgr = TokenManager(mock_provider, config)
 
@@ -1158,3 +1168,271 @@ class TestTokenManager:
         assert len(results) == 2
         assert all(res.get_token() is token for res in results)
         assert mock_provider.request_token.call_count == 6
+
+
+def _valid_token():
+    now = datetime.now(timezone.utc).timestamp() * 1000
+    return SimpleToken("value", now + 60000, now, {"oid": "test"})
+
+
+async def _heartbeat(ticks, stop):
+    while not stop.is_set():
+        ticks.append(monotonic())
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.fixed_client
+class TestTokenManagerRequestTimeout:
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    async def test_async_hung_request_times_out_on_each_attempt(self):
+        release = threading.Event()
+        loop_thread = threading.get_ident()
+        request_threads = []
+
+        def request_token(_force_refresh=False):
+            request_threads.append(threading.get_ident())
+            release.wait(5)
+            return _valid_token()
+
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = request_token
+        config = TokenManagerConfig(
+            0.9, 0, retry_policy=RetryPolicy(2, 0), request_timeout_in_ms=50
+        )
+        mgr = TokenManager(mock_provider, config)
+
+        ticks = []
+        stop = asyncio.Event()
+        heartbeat = asyncio.create_task(_heartbeat(ticks, stop))
+        try:
+            started = monotonic()
+            with pytest.raises(RequestTokenErr) as exc_info:
+                await mgr.acquire_token_async()
+            elapsed = monotonic() - started
+        finally:
+            release.set()
+            stop.set()
+            await heartbeat
+
+        assert isinstance(exc_info.value.__cause__, TimeoutError)
+        assert "timed out after 50 ms" in str(exc_info.value)
+        # Each attempt starts a new request: 1 attempt + 2 retries.
+        assert mock_provider.request_token.call_count == 3
+        assert loop_thread not in request_threads
+        # On time: the deadline of each attempt plus 100 milliseconds.
+        assert elapsed < 3 * (0.05 + 0.1)
+        # The event loop stayed responsive during the wait.
+        assert len(ticks) >= 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    async def test_async_timed_out_attempt_is_retried(self):
+        release = threading.Event()
+        token = _valid_token()
+        calls = 0
+
+        def request_token(_force_refresh=False):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                release.wait(5)
+            return token
+
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = request_token
+        config = TokenManagerConfig(
+            0.9, 0, retry_policy=RetryPolicy(1, 0), request_timeout_in_ms=50
+        )
+        mgr = TokenManager(mock_provider, config)
+
+        try:
+            res = await mgr.acquire_token_async()
+        finally:
+            release.set()
+
+        assert res.get_token() is token
+        assert mock_provider.request_token.call_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    async def test_async_provider_timeout_error_is_not_a_deadline(self):
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = TimeoutError("provider")
+        config = TokenManagerConfig(
+            0.9, 0, retry_policy=RetryPolicy(2, 0), request_timeout_in_ms=1000
+        )
+        mgr = TokenManager(mock_provider, config)
+
+        with pytest.raises(TimeoutError, match="provider"):
+            await mgr.acquire_token_async()
+        assert mock_provider.request_token.call_count == 1
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    async def test_async_no_deadline(self):
+        token = _valid_token()
+
+        def request_token(_force_refresh=False):
+            sleep(0.2)
+            return token
+
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = request_token
+        config = TokenManagerConfig(
+            0.9, 0, retry_policy=RetryPolicy(0, 0), request_timeout_in_ms=None
+        )
+        mgr = TokenManager(mock_provider, config)
+
+        res = await mgr.acquire_token_async()
+        assert res.get_token() is token
+        assert config.get_request_timeout_in_ms() is None
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    async def test_async_default_deadline(self, monkeypatch):
+        release = threading.Event()
+
+        def request_token(_force_refresh=False):
+            release.wait(5)
+            return _valid_token()
+
+        monkeypatch.setattr(
+            "redis.auth.token_manager.DEFAULT_REQUEST_TIMEOUT_IN_MS", 50
+        )
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = request_token
+        config = TokenManagerConfig(0.9, 0, retry_policy=RetryPolicy(0, 0))
+        mgr = TokenManager(mock_provider, config)
+
+        try:
+            with pytest.raises(RequestTokenErr, match="timed out after 50 ms"):
+                await mgr.acquire_token_async()
+        finally:
+            release.set()
+
+    def test_default_request_timeout_is_30_seconds(self):
+        assert DEFAULT_REQUEST_TIMEOUT_IN_MS == 30000
+        config = TokenManagerConfig(0.9, 0, retry_policy=RetryPolicy(0, 0))
+        assert config.get_request_timeout_in_ms() == DEFAULT_REQUEST_TIMEOUT_IN_MS
+
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            (None, None),
+            (0, DEFAULT_REQUEST_TIMEOUT_IN_MS),
+            (-1, DEFAULT_REQUEST_TIMEOUT_IN_MS),
+            (-0.5, DEFAULT_REQUEST_TIMEOUT_IN_MS),
+            (250, 250),
+            (0.5, 0.5),
+        ],
+    )
+    def test_request_timeout_values(self, value, expected):
+        config = TokenManagerConfig(
+            0.9, 0, retry_policy=RetryPolicy(0, 0), request_timeout_in_ms=value
+        )
+        assert config.get_request_timeout_in_ms() == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(5)
+    async def test_async_renewal_with_hung_request_keeps_loop_responsive(self):
+        release = threading.Event()
+
+        def request_token(_force_refresh=False):
+            release.wait(5)
+            return _valid_token()
+
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = request_token
+        mock_listener = Mock(spec=CredentialsListener)
+        mock_listener.on_next = AsyncMock()
+        mock_listener.on_error = AsyncMock()
+        config = TokenManagerConfig(
+            0.9, 0, retry_policy=RetryPolicy(0, 0), request_timeout_in_ms=50
+        )
+        mgr = TokenManager(mock_provider, config)
+
+        ticks = []
+        stop = asyncio.Event()
+        heartbeat = asyncio.create_task(_heartbeat(ticks, stop))
+        try:
+            await mgr.start_async(mock_listener, block_for_initial=True)
+        finally:
+            release.set()
+            stop.set()
+            await heartbeat
+            mgr.stop()
+
+        mock_listener.on_next.assert_not_called()
+        mock_listener.on_error.assert_awaited_once()
+        error = mock_listener.on_error.await_args.args[0]
+        assert isinstance(error, RequestTokenErr)
+        assert isinstance(error.__cause__, TimeoutError)
+        assert len(ticks) >= 2
+
+    @pytest.mark.timeout(5)
+    def test_sync_acquire_token_does_not_apply_deadline(self):
+        token = _valid_token()
+
+        def request_token(_force_refresh=False):
+            sleep(0.2)
+            return token
+
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = request_token
+        config = TokenManagerConfig(
+            0.9, 0, retry_policy=RetryPolicy(0, 0), request_timeout_in_ms=50
+        )
+        mgr = TokenManager(mock_provider, config)
+
+        assert mgr.acquire_token().get_token() is token
+        assert mock_provider.request_token.call_count == 1
+
+
+class TestTokenManagerConfigDeprecation:
+    def test_positional_deprecated_timeout_warns(self):
+        with pytest.warns(
+            DeprecationWarning, match="token_request_execution_timeout_in_ms"
+        ):
+            config = TokenManagerConfig(0.9, 0, 100, RetryPolicy(1, 10))
+        assert config.get_retry_policy().get_max_attempts() == 1
+        assert config.get_request_timeout_in_ms() == DEFAULT_REQUEST_TIMEOUT_IN_MS
+
+    def test_keyword_deprecated_timeout_warns(self):
+        with pytest.warns(
+            DeprecationWarning, match="token_request_execution_timeout_in_ms"
+        ):
+            TokenManagerConfig(
+                0.9,
+                0,
+                token_request_execution_timeout_in_ms=100,
+                retry_policy=RetryPolicy(1, 10),
+            )
+
+    def test_deprecated_timeout_is_not_enforced(self):
+        with pytest.warns(DeprecationWarning):
+            config = TokenManagerConfig(0.9, 0, 100, RetryPolicy(1, 10))
+        # The default applies, not the deprecated value.
+        assert config.get_request_timeout_in_ms() == DEFAULT_REQUEST_TIMEOUT_IN_MS
+
+    def test_without_deprecated_timeout_does_not_warn(self, recwarn):
+        TokenManagerConfig(
+            0.9, 0, retry_policy=RetryPolicy(1, 10), request_timeout_in_ms=100
+        )
+        assert not [w for w in recwarn if w.category is DeprecationWarning]
+
+    def test_deprecated_getter_warns(self):
+        config = TokenManagerConfig(0.9, 0, retry_policy=RetryPolicy(1, 10))
+        with pytest.warns(
+            DeprecationWarning, match="get_token_request_execution_timeout_in_ms"
+        ):
+            assert config.get_token_request_execution_timeout_in_ms() is None
+
+        with pytest.warns(DeprecationWarning):
+            config = TokenManagerConfig(0.9, 0, 100, RetryPolicy(1, 10))
+        with pytest.warns(DeprecationWarning):
+            assert config.get_token_request_execution_timeout_in_ms() == 100
+
+    def test_missing_retry_policy_raises(self):
+        with pytest.raises(TypeError, match="retry_policy"):
+            TokenManagerConfig(0.9, 0)
