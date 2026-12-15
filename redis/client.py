@@ -139,9 +139,9 @@ def _decode_nested(encoder, value):
     return value
 
 
-# Transactional pipelines have always returned FT.SEARCH and FT.HYBRID replies
-# decoded, so their NEVER_DECODE option is not applied inside MULTI/EXEC.
-_TRANSACTION_DECODED_COMMANDS = frozenset(("FT.SEARCH", "FT.HYBRID"))
+# Transactional pipelines have always returned INFO, FT.SEARCH and FT.HYBRID
+# replies decoded, so their NEVER_DECODE option is not applied inside MULTI/EXEC.
+_TRANSACTION_DECODED_COMMANDS = frozenset(("INFO", "FT.SEARCH", "FT.HYBRID"))
 
 
 def _keeps_raw_reply(args, options) -> bool:

@@ -575,12 +575,21 @@ class TestPipeline:
 def test_decode_transaction_replies():
     encoder = Encoder("utf-8", "strict", decode_responses=True)
     error = redis.ResponseError("WRONGTYPE")
-    response = [b"\xff raw", b"v", [b"a", [b"b", 1]], {b"k": [b"v", 1.5]}, error, None]
+    response = [
+        b"\xff raw",
+        b"v",
+        [b"a", [b"b", 1]],
+        {b"k": [b"v", 1.5]},
+        b"redis_version:8",
+        error,
+        None,
+    ]
     commands = [
         (("DUMP", "k"), {NEVER_DECODE: []}),
         (("GET", "k"), {}),
         (("LRANGE", "l", 0, -1), {}),
         (("FT.SEARCH", "idx", "*"), {NEVER_DECODE: True}),
+        (("INFO", "server"), {NEVER_DECODE: []}),
         (("LPUSH", "k", "x"), {}),
         (("GET", "missing"), {}),
     ]
@@ -589,6 +598,7 @@ def test_decode_transaction_replies():
         "v",
         ["a", ["b", 1]],
         {"k": ["v", 1.5]},
+        "redis_version:8",
         error,
         None,
     ]
@@ -604,6 +614,8 @@ def test_transaction_never_decode_checks_decode_responses_first():
     commands = [(("GET", "k"), {}), (("DUMP", "k"), {NEVER_DECODE: []})]
     assert _transaction_never_decode({"decode_responses": True}, commands)
     assert not _transaction_never_decode({"decode_responses": True}, commands[:1])
+    info = [(("INFO", "server"), {NEVER_DECODE: []})]
+    assert not _transaction_never_decode({"decode_responses": True}, info)
 
 
 @pytest.mark.fixed_client
