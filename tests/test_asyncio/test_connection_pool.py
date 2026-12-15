@@ -459,6 +459,51 @@ class TestConnectionPool:
             assert pool._available_connections == [connection]
 
     @pytest.mark.fixed_client
+    async def test_re_auth_restores_a_newer_token_after_a_reconnect(self):
+        """
+        A newer rotation that starts during the retry of an older AUTH defers
+        its token. A reconnect in that retry runs the handshake, which clears
+        the pending token, and the older AUTH then replaces the newer
+        credentials, so the newer token is set pending again.
+        """
+        async with self.get_pool(connection_class=DummyConnection) as pool:
+            connection = mock.Mock(
+                spec=Connection,
+                retry=Retry(NoBackoff(), 1),
+                _needs_auth=False,
+                **{
+                    "should_reconnect.return_value": False,
+                    "read_response.return_value": b"OK",
+                },
+            )
+            pool._available_connections.append(connection)
+            older = mock.Mock(**{"try_get.return_value": "default"})
+            older.get_value.return_value = "older"
+            newer = mock.Mock(**{"try_get.return_value": "default"})
+            newer.get_value.return_value = "newer"
+
+            async def send_command(*args):
+                if connection.send_command.await_count == 1:
+                    # The send fails, and a newer rotation starts before the
+                    # retry
+                    await pool.re_auth_callback(newer)
+                    raise redis.ConnectionError("connection lost")
+                # The retry reconnects, and the handshake clears the pending
+                # token
+                connection.set_re_auth_token(None)
+
+            connection.send_command.side_effect = send_command
+
+            await pool.re_auth_callback(older)
+
+            assert connection.send_command.await_args_list == [
+                mock.call("AUTH", "default", "older"),
+                mock.call("AUTH", "default", "older"),
+            ]
+            assert connection.set_re_auth_token.call_args_list[-1] == mock.call(newer)
+            assert pool._available_connections == [connection]
+
+    @pytest.mark.fixed_client
     async def test_re_auth_closes_a_connection_marked_meanwhile(self):
         """
         While its AUTH is out, the connection counts as in use, so a
@@ -925,6 +970,38 @@ class TestBlockingConnectionPool:
 
             assert pool._available_connections == [second]
             await pool.release(first)
+
+    @pytest.mark.fixed_client
+    async def test_re_auth_does_not_take_the_connection_of_a_waiting_checkout(self):
+        """
+        A checkout that found a free connection gets it, even when a rotation
+        waits for the pool lock ahead of it, instead of raising
+        MaxConnectionsError.
+        """
+        async with self.get_pool(max_connections=1) as pool:
+            connection = await pool.get_connection()
+            await pool.release(connection)
+            connection.retry = Retry(NoBackoff(), 0)
+            connection.send_command = AsyncMock()
+            connection.read_response = AsyncMock(return_value=b"OK")
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+
+            # The pool lock is busy, so the rotation and then the checkout
+            # queue on it
+            await pool._lock.acquire()
+            refresh = asyncio.create_task(pool.re_auth_callback(token))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            acquire = asyncio.create_task(pool.get_connection())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            pool._lock.release()
+
+            assert await asyncio.wait_for(acquire, timeout=5) is connection
+            await refresh
+            await pool.release(connection)
 
     @pytest.mark.fixed_client
     async def test_re_auth_cancelled_before_waking_a_checkout_still_wakes_it(self):

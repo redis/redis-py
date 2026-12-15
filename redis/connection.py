@@ -4846,8 +4846,8 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         AUTH cannot be sent.
 
         A free connection whose AUTH fails keeps ``token`` pending, like an
-        in-use one. One whose AUTH succeeds keeps a newer token pending that a
-        rotation started meanwhile set. The first error is raised after every
+        in-use one. One whose AUTH succeeds gets the newer token pending when a
+        newer rotation started meanwhile. The first error is raised after every
         connection is handled, an ``AuthenticationError`` or
         ``ExternalAuthProviderError`` first.
         """
@@ -4901,7 +4901,8 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         reply is read, or at once when its AUTH cannot be sent.
 
         A connection whose AUTH fails keeps its pending token, like an in-use
-        one. One whose AUTH succeeds keeps it too when a newer rotation set it.
+        one. One whose AUTH succeeds gets the newer token pending when a newer
+        rotation started meanwhile.
         The first error is raised after every connection is handled, an
         ``AuthenticationError`` or ``ExternalAuthProviderError`` first.
         """
@@ -4946,10 +4947,15 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                         first_error = e
                 else:
                     with self._lock:
-                        # A rotation that started meanwhile set its newer
-                        # token pending, and this AUTH must not clear it
                         if self._latest_re_auth_token is token:
                             conn.set_re_auth_token(None)
+                        else:
+                            # A rotation that started meanwhile set its newer
+                            # token pending. Set it again: a reconnect in this
+                            # AUTH's retry ran the handshake, which clears the
+                            # pending token, and this older AUTH then replaced
+                            # the newer credentials.
+                            conn.set_re_auth_token(self._latest_re_auth_token)
                 done += 1
                 # Back as soon as its reply is read, so it can serve commands
                 # while the other replies are pending
@@ -5478,9 +5484,9 @@ class BlockingConnectionPool(ConnectionPool):
         AUTH cannot be sent.
 
         A free connection whose AUTH fails keeps ``token`` pending, like a
-        checked-out one. One whose AUTH succeeds keeps a newer token pending
-        that a rotation started meanwhile set. The first error is raised after
-        every connection is handled, an ``AuthenticationError`` or
+        checked-out one. One whose AUTH succeeds gets the newer token pending
+        when a newer rotation started meanwhile. The first error is raised
+        after every connection is handled, an ``AuthenticationError`` or
         ``ExternalAuthProviderError`` first.
         """
         with self._lock:

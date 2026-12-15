@@ -1,3 +1,4 @@
+import asyncio
 import socket
 from unittest import mock
 
@@ -702,4 +703,45 @@ async def test_re_auth_disconnects_a_connection_to_a_replaced_master(master_chan
         connection.disconnect.assert_awaited_once_with(nowait=True)
     else:
         connection.disconnect.assert_not_awaited()
+    assert pool._available_connections == [connection]
+
+
+@pytest.mark.fixed_client
+async def test_re_auth_checks_master_ownership_under_the_pool_lock():
+    """
+    A master change while a re-authenticated connection waits for a busy pool
+    lock still disconnects it: get_master_address() does not take that lock,
+    so the ownership check runs once the lock is held.
+    """
+    pool = SentinelConnectionPool("mymaster", mock.MagicMock())
+    pool.master_address = ("master-a", 6379)
+    connection = mock.Mock(
+        spec=redis.asyncio.connection.Connection,
+        host="master-a",
+        port=6379,
+        retry=Retry(ExponentialBackoff(), 0),
+        _needs_auth=False,
+        **{"should_reconnect.return_value": False},
+    )
+    pool._available_connections.append(connection)
+
+    async def read_auth_response():
+        # Busy when the connection goes back
+        await pool._lock.acquire()
+        return b"OK"
+
+    connection.read_response.side_effect = read_auth_response
+
+    refresh = asyncio.create_task(pool.re_auth_callback(mock.Mock()))
+    for _ in range(10):
+        await asyncio.sleep(0)
+    assert pool._lock.locked()
+    assert not refresh.done()
+    # What get_master_address() does on a master change, without the lock
+    pool.master_address = ("master-b", 6379)
+    await pool.disconnect(inuse_connections=False)
+    pool._lock.release()
+    await refresh
+
+    connection.disconnect.assert_awaited_once_with(nowait=True)
     assert pool._available_connections == [connection]

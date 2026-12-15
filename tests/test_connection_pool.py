@@ -544,6 +544,50 @@ class TestConnectionPool:
         assert pool._available_connections == [connection]
 
     @pytest.mark.fixed_client
+    def test_re_auth_restores_a_newer_token_after_a_reconnect(self):
+        """
+        A newer rotation that starts during the retry of an older AUTH defers
+        its token. A reconnect in that retry runs the handshake, which clears
+        the pending token, and the older AUTH then replaces the newer
+        credentials, so the newer token is set pending again.
+        """
+        pool = self.get_pool(connection_class=DummyConnection)
+        connection = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 1),
+            _needs_auth=False,
+            **{
+                "should_reconnect.return_value": False,
+                "read_response.return_value": b"OK",
+            },
+        )
+        pool._available_connections.append(connection)
+        older = mock.Mock(**{"try_get.return_value": "default"})
+        older.get_value.return_value = "older"
+        newer = mock.Mock(**{"try_get.return_value": "default"})
+        newer.get_value.return_value = "newer"
+
+        def send_command(*args):
+            if connection.send_command.call_count == 1:
+                # The send fails, and a newer rotation starts before the retry
+                pool.re_auth_callback(newer)
+                raise redis.ConnectionError("connection lost")
+            # The retry reconnects, and the handshake clears the pending token
+            connection.set_re_auth_token(None)
+
+        connection.send_command.side_effect = send_command
+
+        pool.re_auth_callback(older)
+
+        assert connection.send_command.call_args_list == [
+            mock.call("AUTH", "default", "older"),
+            mock.call("AUTH", "default", "older"),
+        ]
+        assert connection.set_re_auth_token.call_args_list[-1] == mock.call(newer)
+        assert pool._available_connections == [connection]
+
+    @pytest.mark.fixed_client
     @pytest.mark.parametrize("cause", ["marked", "retired"])
     def test_re_auth_closes_a_connection_marked_or_retired_meanwhile(self, cause):
         """
