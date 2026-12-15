@@ -3296,6 +3296,9 @@ class ConnectionPool(
         self._in_use_connections: Set[AbstractConnection] = set()
         self.encoder_class = self.connection_kwargs.get("encoder_class", Encoder)
         self._lock = asyncio.Lock()
+        # The token of the latest re_auth_callback, so an older rotation that
+        # finishes later does not clear the newer token of a connection
+        self._latest_re_auth_token: TokenInterface | None = None
         self._background_releases: Set[asyncio.Task] = set()
         self._event_dispatcher = self.connection_kwargs.get("event_dispatcher", None)
         if self._event_dispatcher is None:
@@ -3693,71 +3696,133 @@ class ConnectionPool(
         Send AUTH with ``token`` on every connected free connection, and defer
         it to the next release of every in-use one.
 
+        The free connections to send AUTH on are checked out for the round
+        trip, without the pool lock. Each goes back as soon as its AUTH reply
+        is read, or at once when its AUTH cannot be sent.
+
         A free connection whose AUTH fails keeps ``token`` pending, like an
-        in-use one. The first error is raised after every connection is
-        handled, an ``AuthenticationError`` or ``ExternalAuthProviderError``
-        first.
+        in-use one. One whose AUTH succeeds keeps a newer token pending that a
+        rotation started meanwhile set. The first error is raised after every
+        connection is handled, an ``AuthenticationError`` or
+        ``ExternalAuthProviderError`` first.
         """
         auth_error = None
         first_error = None
         async with self._lock:
-            # Send every AUTH before reading any reply, so the pool lock is
-            # held for about one round trip instead of one per connection
-            sent = []
-            # Replies read so far, in send order
-            done = 0
-            try:
-                for conn in self._available_connections:
-                    if not conn.is_connected or conn._needs_auth:
-                        # It authenticates with current credentials when it
-                        # connects, or when it runs the handshake again after an
-                        # auth error. Sending AUTH would do either here, under
-                        # the pool lock.
-                        continue
-                    # Pending until the AUTH below succeeds
-                    conn.set_re_auth_token(token)
-                    try:
-                        await conn.retry.call_with_retry(
-                            lambda: conn.send_command(
-                                "AUTH", token.try_get("oid"), token.get_value()
-                            ),
-                            lambda error: self._mock(error),
-                        )
-                    except Exception as e:
-                        if first_error is None:
-                            first_error = e
-                    else:
-                        sent.append(conn)
-                for conn in sent:
-                    try:
-                        await conn.retry.call_with_retry(
-                            lambda: conn.read_response(),
-                            lambda error: self._mock(error),
-                            is_retryable=lambda error: not isinstance(
-                                error, _AUTH_ERRORS
-                            ),
-                        )
-                    except _AUTH_ERRORS as e:
-                        if auth_error is None:
-                            auth_error = e
-                    except Exception as e:
-                        if first_error is None:
-                            first_error = e
-                    else:
-                        conn.set_re_auth_token(None)
-                    done += 1
-            except BaseException:
-                # Interrupted, for example cancelled: the replies not read yet
-                # would be read by the next command on those connections
-                for conn in sent[done:]:
-                    conn._force_disconnect()
-                raise
+            self._latest_re_auth_token = token
             for conn in self._in_use_connections:
                 conn.set_re_auth_token(token)
+            # The free connections to send AUTH on are checked out for the
+            # round trip, so the pool lock is not held during it, and they
+            # still count against max_connections
+            free_connections = []
+            available = []
+            for conn in self._available_connections:
+                if conn.is_connected and not conn._needs_auth:
+                    # Pending until its AUTH succeeds
+                    conn.set_re_auth_token(token)
+                    free_connections.append(conn)
+                else:
+                    # It authenticates with current credentials when it
+                    # connects, or when it runs the handshake again after an
+                    # auth error
+                    available.append(conn)
+            self._available_connections = available
+            self._in_use_connections.update(free_connections)
+        # Send every AUTH before reading any reply, so the replies arrive in
+        # about one round trip instead of one per connection
+        sent = []
+        # Replies read so far, in send order
+        done = 0
+        # Connections the send loop is done with, sent or returned
+        handled = 0
+        try:
+            for conn in free_connections:
+                try:
+                    await conn.retry.call_with_retry(
+                        lambda: conn.send_command(
+                            "AUTH", token.try_get("oid"), token.get_value()
+                        ),
+                        lambda error: self._mock(error),
+                    )
+                except Exception as e:
+                    if first_error is None:
+                        first_error = e
+                    handled += 1
+                    await self._return_re_authed_connections([conn])
+                else:
+                    sent.append(conn)
+                    handled += 1
+            for conn in sent:
+                try:
+                    await conn.retry.call_with_retry(
+                        lambda: conn.read_response(),
+                        lambda error: self._mock(error),
+                        is_retryable=lambda error: not isinstance(error, _AUTH_ERRORS),
+                    )
+                except _AUTH_ERRORS as e:
+                    if auth_error is None:
+                        auth_error = e
+                except Exception as e:
+                    if first_error is None:
+                        first_error = e
+                else:
+                    # A rotation that started meanwhile set its newer token
+                    # pending, and this AUTH must not clear it
+                    if self._latest_re_auth_token is token:
+                        conn.set_re_auth_token(None)
+                done += 1
+                # Back as soon as its reply is read, so it can serve commands
+                # while the other replies are pending
+                await self._return_re_authed_connections([conn])
+        except BaseException:
+            # Interrupted, for example cancelled: the replies not read yet
+            # would be read by the next command on those connections
+            for conn in sent[done:]:
+                conn._force_disconnect()
+            leftover = sent[done:] + free_connections[handled:]
+            if leftover:
+                # Returned in the background, so a second cancellation while
+                # waiting for the pool lock cannot lose them
+                self._run_in_background(self._return_re_authed_connections(leftover))
+            raise
         if auth_error is not None:
             raise auth_error
         if first_error is not None:
             raise first_error
+
+    async def _return_re_authed_connections(
+        self, connections: list[AbstractConnection]
+    ) -> None:
+        """
+        Return connections that ``re_auth_callback`` checked out for its AUTH
+        round trip to the free connections.
+
+        A connection marked for reconnect meanwhile is disconnected first, as
+        ``release`` does. No release listener runs and no metric changes: for
+        those, the connections stayed idle.
+        """
+        for conn in connections:
+            if conn.should_reconnect():
+                # Its replies are all read, so there is nothing to wait for,
+                # and a close without waiting does not suspend
+                await conn.disconnect(nowait=True)
+        locked = False
+        try:
+            async with self._lock:
+                locked = True
+                for conn in connections:
+                    try:
+                        self._in_use_connections.remove(conn)
+                    except KeyError:
+                        # No longer tracked by the pool
+                        continue
+                    self._available_connections.append(conn)
+        except asyncio.CancelledError:
+            if not locked and asyncio.current_task() not in self._background_releases:
+                # Cancelled while waiting for a contended lock: don't leak.
+                self._run_in_background(self._return_re_authed_connections(connections))
+            raise
 
     async def _mock(self, error: RedisError):
         """
@@ -3947,9 +4012,25 @@ class BlockingConnectionPool(ConnectionPool):
                 self._run_in_background(self._notify_waiter())
                 raise
 
-    async def _notify_waiter(self) -> None:
+    async def _notify_waiter(self, n: int = 1) -> None:
         async with self._condition:
-            self._condition.notify()
+            self._condition.notify(n)
+
+    async def _return_re_authed_connections(
+        self, connections: list[AbstractConnection]
+    ) -> None:
+        # Wake one waiting checkout per returned connection, as release() does
+        try:
+            await super()._return_re_authed_connections(connections)
+        finally:
+            try:
+                async with self._condition:
+                    self._condition.notify(len(connections))
+            except asyncio.CancelledError:
+                # Cancelled while waiting for the condition: still wake the
+                # waiters, or they can miss the returned connections
+                self._run_in_background(self._notify_waiter(len(connections)))
+                raise
 
 
 def __getattr__(name: str):
