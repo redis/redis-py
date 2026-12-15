@@ -8,7 +8,13 @@ from ..exceptions import (
 )
 from ..typing import EncodableT
 from ..utils import SENTINEL
-from .base import _AsyncRESPBase, _parse_int, _RESPBase
+from .base import (
+    MAX_NESTING_DEPTH,
+    MAX_NESTING_DEPTH_EXCEEDED,
+    _AsyncRESPBase,
+    _parse_int,
+    _RESPBase,
+)
 from .socket import SERVER_CLOSED_CONNECTION_ERROR
 
 
@@ -23,6 +29,15 @@ class _RESP2Parser(_RESPBase):
             result = self._read_response(
                 disable_decoding=disable_decoding, timeout=timeout
             )
+        except RecursionError:
+            # The reply nests deeper than the interpreter stack allows
+            # parsing (the depth bound in _read_response is above the
+            # recursion limit of a default process): report it as the
+            # protocol error it is, not as a RecursionError.
+            if self._buffer:
+                self._buffer.rewind(pos)
+            self._auth_error = None
+            raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED) from None
         except BaseException as e:
             if self._buffer:
                 self._buffer.rewind(pos)
@@ -40,7 +55,10 @@ class _RESP2Parser(_RESPBase):
             return result
 
     def _read_response(
-        self, disable_decoding=False, timeout: Union[float, object] = SENTINEL
+        self,
+        disable_decoding=False,
+        timeout: Union[float, object] = SENTINEL,
+        _depth: int = 0,
     ):
         raw = self._buffer.readline(timeout=timeout)
         if not raw:
@@ -83,8 +101,14 @@ class _RESP2Parser(_RESPBase):
         elif byte == b"*" and response == b"-1":
             return None
         elif byte == b"*":
+            if _depth >= MAX_NESTING_DEPTH:
+                raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED)
             response = [
-                self._read_response(disable_decoding=disable_decoding, timeout=timeout)
+                self._read_response(
+                    disable_decoding=disable_decoding,
+                    timeout=timeout,
+                    _depth=_depth + 1,
+                )
                 for i in range(_parse_int(response, raw))
             ]
         else:
@@ -108,6 +132,13 @@ class _AsyncRESP2Parser(_AsyncRESPBase):
         self._pos = 0
         try:
             response = await self._read_response(disable_decoding=disable_decoding)
+        except RecursionError:
+            # The reply nests deeper than the interpreter stack allows
+            # parsing (the depth bound in _read_response is above the
+            # recursion limit of a default process): report it as the
+            # protocol error it is, not as a RecursionError.
+            self._auth_error = None
+            raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED) from None
         except BaseException as e:
             if self._auth_error is not None:
                 if e is self._auth_error:
@@ -123,7 +154,7 @@ class _AsyncRESP2Parser(_AsyncRESPBase):
         return response
 
     async def _read_response(
-        self, disable_decoding: bool = False
+        self, disable_decoding: bool = False, _depth: int = 0
     ) -> Union[EncodableT, ResponseError, None]:
         raw = await self._readline()
         response: Any
@@ -165,8 +196,10 @@ class _AsyncRESP2Parser(_AsyncRESPBase):
         elif byte == b"*" and response == b"-1":
             return None
         elif byte == b"*":
+            if _depth >= MAX_NESTING_DEPTH:
+                raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED)
             response = [
-                (await self._read_response(disable_decoding))
+                (await self._read_response(disable_decoding, _depth=_depth + 1))
                 for _ in range(_parse_int(response, raw))  # noqa
             ]
         else:

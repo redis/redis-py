@@ -10,6 +10,8 @@ from ..exceptions import (
 from ..typing import EncodableT
 from ..utils import SENTINEL
 from .base import (
+    MAX_NESTING_DEPTH,
+    MAX_NESTING_DEPTH_EXCEEDED,
     AsyncPushNotificationsParser,
     PushNotificationsParser,
     _AsyncRESPBase,
@@ -49,6 +51,15 @@ class _RESP3Parser(_RESPBase, PushNotificationsParser):
                 push_request=push_request,
                 timeout=timeout,
             )
+        except RecursionError:
+            # The reply nests deeper than the interpreter stack allows
+            # parsing (the depth bound in _read_response is above the
+            # recursion limit of a default process): report it as the
+            # protocol error it is, not as a RecursionError.
+            if self._buffer is not None:
+                self._buffer.rewind(pos)
+            self._auth_error = None
+            raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED) from None
         except BaseException as e:
             if self._buffer is not None:
                 self._buffer.rewind(pos)
@@ -79,6 +90,7 @@ class _RESP3Parser(_RESPBase, PushNotificationsParser):
         disable_decoding=False,
         push_request=False,
         timeout: Union[float, object] = SENTINEL,
+        _depth: int = 0,
     ):
         while True:
             raw = self._buffer.readline(timeout=timeout)
@@ -136,45 +148,61 @@ class _RESP3Parser(_RESPBase, PushNotificationsParser):
                 )[4:]
             # array response
             elif byte == b"*":
+                if _depth >= MAX_NESTING_DEPTH:
+                    raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED)
                 response = [
                     self._read_response(
-                        disable_decoding=disable_decoding, timeout=timeout
+                        disable_decoding=disable_decoding,
+                        timeout=timeout,
+                        _depth=_depth + 1,
                     )
                     for _ in range(_parse_int(response, raw))
                 ]
             # set response
             elif byte == b"~":
+                if _depth >= MAX_NESTING_DEPTH:
+                    raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED)
                 # redis can return unhashable types (like dict) in a set,
                 # so we return sets as list, all the time, for predictability
                 response = [
                     self._read_response(
-                        disable_decoding=disable_decoding, timeout=timeout
+                        disable_decoding=disable_decoding,
+                        timeout=timeout,
+                        _depth=_depth + 1,
                     )
                     for _ in range(_parse_int(response, raw))
                 ]
             # map response
             elif byte == b"%":
+                if _depth >= MAX_NESTING_DEPTH:
+                    raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED)
                 # We cannot use a dict-comprehension to parse stream.
                 # Evaluation order of key:val expression in dict comprehension only
                 # became defined to be left-right in version 3.8
                 resp_dict = {}
                 for _ in range(_parse_int(response, raw)):
                     key = self._read_response(
-                        disable_decoding=disable_decoding, timeout=timeout
+                        disable_decoding=disable_decoding,
+                        timeout=timeout,
+                        _depth=_depth + 1,
                     )
                     resp_dict[key] = self._read_response(
                         disable_decoding=disable_decoding,
                         push_request=push_request,
                         timeout=timeout,
+                        _depth=_depth + 1,
                     )
                 response = resp_dict
             # push response
             elif byte == b">":
+                if _depth >= MAX_NESTING_DEPTH:
+                    raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED)
                 response = [
                     self._read_response(
                         disable_decoding=disable_decoding,
                         push_request=push_request,
                         timeout=timeout,
+                        _depth=_depth + 1,
                     )
                     for _ in range(_parse_int(response, raw))
                 ]
@@ -229,6 +257,13 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
             response = await self._read_response(
                 disable_decoding=disable_decoding, push_request=push_request
             )
+        except RecursionError:
+            # The reply nests deeper than the interpreter stack allows
+            # parsing (the depth bound in _read_response is above the
+            # recursion limit of a default process): report it as the
+            # protocol error it is, not as a RecursionError.
+            self._auth_error = None
+            raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED) from None
         except BaseException as e:
             if self._auth_error is not None:
                 if e is self._auth_error:
@@ -244,7 +279,10 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
         return response
 
     async def _read_response(
-        self, disable_decoding: bool = False, push_request: bool = False
+        self,
+        disable_decoding: bool = False,
+        push_request: bool = False,
+        _depth: int = 0,
     ) -> Union[EncodableT, ResponseError, None]:
         while True:
             if not self._stream or not self.encoder:
@@ -302,36 +340,58 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
                 response = (await self._read(_parse_int(response, raw)))[4:]
             # array response
             elif byte == b"*":
+                if _depth >= MAX_NESTING_DEPTH:
+                    raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED)
                 response = [
-                    (await self._read_response(disable_decoding=disable_decoding))
+                    (
+                        await self._read_response(
+                            disable_decoding=disable_decoding, _depth=_depth + 1
+                        )
+                    )
                     for _ in range(_parse_int(response, raw))
                 ]
             # set response
             elif byte == b"~":
+                if _depth >= MAX_NESTING_DEPTH:
+                    raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED)
                 # redis can return unhashable types (like dict) in a set,
                 # so we always convert to a list, to have predictable return types
                 response = [
-                    (await self._read_response(disable_decoding=disable_decoding))
+                    (
+                        await self._read_response(
+                            disable_decoding=disable_decoding, _depth=_depth + 1
+                        )
+                    )
                     for _ in range(_parse_int(response, raw))
                 ]
             # map response
             elif byte == b"%":
+                if _depth >= MAX_NESTING_DEPTH:
+                    raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED)
                 # We cannot use a dict-comprehension to parse stream.
                 # Evaluation order of key:val expression in dict comprehension only
                 # became defined to be left-right in version 3.8
                 resp_dict = {}
                 for _ in range(_parse_int(response, raw)):
-                    key = await self._read_response(disable_decoding=disable_decoding)
+                    key = await self._read_response(
+                        disable_decoding=disable_decoding, _depth=_depth + 1
+                    )
                     resp_dict[key] = await self._read_response(
-                        disable_decoding=disable_decoding, push_request=push_request
+                        disable_decoding=disable_decoding,
+                        push_request=push_request,
+                        _depth=_depth + 1,
                     )
                 response = resp_dict
             # push response
             elif byte == b">":
+                if _depth >= MAX_NESTING_DEPTH:
+                    raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED)
                 response = [
                     (
                         await self._read_response(
-                            disable_decoding=disable_decoding, push_request=push_request
+                            disable_decoding=disable_decoding,
+                            push_request=push_request,
+                            _depth=_depth + 1,
                         )
                     )
                     for _ in range(_parse_int(response, raw))

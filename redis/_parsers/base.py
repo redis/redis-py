@@ -55,8 +55,10 @@ from .socket import SERVER_CLOSED_CONNECTION_ERROR, SocketBuffer
 #   only after the payload has been consumed (decode_responses=True subscriber
 #   receiving a binary PUBLISH payload).
 # - RecursionError: deeply nested aggregate replies exhaust the stack in the
-#   pure-Python parsers. #4144 turns this into InvalidResponse at a bounded
-#   depth; until then, catching it here is what stops the loop.
+#   pure-Python parsers. The parsers bound nesting at MAX_NESTING_DEPTH and
+#   convert any RecursionError that still escapes (a process whose recursion
+#   limit is reached before the depth bound) into InvalidResponse, so this
+#   entry is a safety net for recursion outside the parsers' own descent.
 #
 # Malformed numeric frames (`:abc\r\n`, `$xyz\r\n`, `*abc\r\n`) are converted to
 # InvalidResponse by the pure-Python parsers (_parse_int/_parse_float below), so
@@ -64,6 +66,15 @@ from .socket import SERVER_CLOSED_CONNECTION_ERROR, SocketBuffer
 # user push handler may raise it after the frame was fully consumed, and that
 # must not tear down a healthy connection.
 UNRECOVERABLE_PARSE_ERRORS = (InvalidResponse, UnicodeDecodeError, RecursionError)
+
+# The deepest aggregate nesting the pure-Python parsers accept, matching the
+# limit hiredis >= 3.4.1 enforces in C. A reply nested deeper than this is a
+# protocol error (InvalidResponse), never a RecursionError: the parsers check
+# the depth as they descend, and convert a RecursionError into the same
+# InvalidResponse when the interpreter's recursion limit is hit first.
+MAX_NESTING_DEPTH = 1024
+
+MAX_NESTING_DEPTH_EXCEEDED = "Protocol Error: max nesting depth exceeded"
 
 
 def _parse_int(value: bytes, raw: bytes) -> int:
@@ -265,6 +276,13 @@ class _RESPBase(BaseParser):
                 self._reading_past_auth_error = True
                 try:
                     self._read_response(**read_kwargs)
+                except RecursionError:
+                    # The reply nests deeper than the interpreter stack
+                    # allows re-reading: report it like the depth bound in
+                    # _read_response does, not as a RecursionError.
+                    if self._buffer is not None:
+                        self._buffer.rewind(pos)
+                    raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED) from None
                 except BaseException:
                     # Interrupted again: the next read starts the reply over
                     if self._buffer is not None:
@@ -707,6 +725,11 @@ class _AsyncRESPBase(AsyncBaseParser):
                 self._reading_past_auth_error = True
                 try:
                     await self._read_response(**read_kwargs)
+                except RecursionError:
+                    # The reply nests deeper than the interpreter stack
+                    # allows re-reading: report it like the depth bound in
+                    # _read_response does, not as a RecursionError.
+                    raise InvalidResponse(MAX_NESTING_DEPTH_EXCEEDED) from None
                 finally:
                     self._reading_past_auth_error = False
                 # The whole reply is read: drop it from the parsing buffer
