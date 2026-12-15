@@ -4666,6 +4666,8 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
             self.release(connection)
             raise
 
+        self._re_auth_on_checkout(connection)
+
         if is_created:
             record_connection_create_time(
                 connection_pool=self,
@@ -4701,6 +4703,29 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                 and not self.maint_notifications_enabled()
             ):
                 raise ConnectionError("Connection not ready")
+
+    def _re_auth_on_checkout(self, connection: "Connection") -> None:
+        """
+        Send the AUTH a token renewal deferred on a checked-out connection.
+
+        release() runs the deferred AUTH before it takes the pool lock, so a
+        rotation that sets the token in between leaves the connection free
+        with the token pending. Apply it before handing the connection out.
+        """
+        try:
+            connection.re_auth()
+        except Exception as e:
+            # The AUTH is not what the caller asked for, and the socket is
+            # still authenticated with the previous credentials, so this must
+            # not fail its command: log it and leave the token pending, as
+            # ReAuthConnectionListener does on release.
+            _log_re_auth_failure(connection, e)
+        except BaseException:
+            # Interrupted, for example cancelled: the AUTH reply was not read,
+            # so the socket must not serve the next command.
+            connection.disconnect()
+            self.release(connection)
+            raise
 
     def get_encoder(self) -> Encoder:
         "Return an encoder based on encoding settings"
@@ -4859,7 +4884,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
     def re_auth_callback(self, token: ReAuthCredentialsT):
         """
         Send AUTH with ``token`` on every connected free connection, and defer
-        it to the next release of every in-use one.
+        it to the next release or checkout of every in-use one.
 
         The free connections to send AUTH on are checked out for the round
         trip, without the pool lock unless the pool has a client-side cache.
@@ -5343,23 +5368,7 @@ class BlockingConnectionPool(ConnectionPool):
             self.release(connection)
             raise
 
-        # release() does not take the lock, so a connection released while
-        # re_auth_callback() is running can reach the queue before its
-        # deferred re-auth token is set. Apply it before handing it out.
-        try:
-            connection.re_auth()
-        except Exception as e:
-            # The AUTH is not what the caller asked for, and the socket is
-            # still authenticated with the previous credentials, so this must
-            # not fail its command: log it and leave the token pending, as
-            # ReAuthConnectionListener does on release.
-            _log_re_auth_failure(connection, e)
-        except BaseException:
-            # Interrupted, for example cancelled: the AUTH reply was not read,
-            # so the socket must not serve the next command.
-            connection.disconnect()
-            self.release(connection)
-            raise
+        self._re_auth_on_checkout(connection)
 
         if is_created:
             record_connection_create_time(
