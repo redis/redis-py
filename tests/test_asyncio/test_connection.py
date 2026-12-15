@@ -5,6 +5,7 @@ import os
 import platform
 import socket
 import ssl
+import sys
 import threading
 import time
 import types
@@ -22,6 +23,7 @@ from redis._parsers import (
     _AsyncRESP3Parser,
     _AsyncRESPBase,
 )
+from redis._parsers.base import MAX_NESTING_DEPTH
 from redis._parsers.hiredis import NOT_ENOUGH_DATA
 from redis.asyncio import ConnectionPool, Redis
 from redis.asyncio.connection import (
@@ -365,6 +367,64 @@ def _push_burst_connection(parser_class, data):
     conn._reader.feed_eof()
     conn._parser.on_connect(conn)
     return conn
+
+
+def _deeply_nested_reply(depth):
+    # Matches what Redis emits for a Lua table nested `depth` levels deep:
+    # `depth` one-element arrays around an innermost empty array.
+    return b"*1\r\n" * depth + b"*0\r\n"
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "parser_class,protocol",
+    [(_AsyncRESP2Parser, 2), (_AsyncRESP3Parser, 3)],
+    ids=["AsyncRESP2Parser", "AsyncRESP3Parser"],
+)
+async def test_deeply_nested_reply_raises_invalid_response(parser_class, protocol):
+    # The async pure-Python parsers bound nesting at MAX_NESTING_DEPTH like
+    # the sync ones (and like hiredis): past it the caller sees
+    # InvalidResponse, never a RecursionError.
+    conn = Connection(protocol=protocol, parser_class=parser_class)
+    conn._reader = asyncio.StreamReader(limit=2**30)
+    conn._reader.feed_data(_deeply_nested_reply(3000))
+    conn._reader.feed_eof()
+    conn._parser.on_connect(conn)
+
+    with pytest.raises(InvalidResponse):
+        await conn._parser.read_response()
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "parser_class,protocol",
+    [(_AsyncRESP2Parser, 2), (_AsyncRESP3Parser, 3)],
+    ids=["AsyncRESP2Parser", "AsyncRESP3Parser"],
+)
+async def test_nesting_at_the_limit_parses_and_past_it_fails(parser_class, protocol):
+    # _deeply_nested_reply(n) nests n + 1 aggregates, so
+    # MAX_NESTING_DEPTH - 1 wrappers is the deepest reply that parses.
+    # Parsing it needs stack headroom past the default recursion limit, so
+    # raise the limit for this test only.
+    def parser_with(data):
+        conn = Connection(protocol=protocol, parser_class=parser_class)
+        conn._reader = asyncio.StreamReader(limit=2**30)
+        conn._reader.feed_data(data)
+        conn._reader.feed_eof()
+        conn._parser.on_connect(conn)
+        return conn._parser
+
+    at_limit = parser_with(_deeply_nested_reply(MAX_NESTING_DEPTH - 1))
+    past_limit = parser_with(_deeply_nested_reply(MAX_NESTING_DEPTH))
+
+    old_limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(old_limit + MAX_NESTING_DEPTH + 1000)
+    try:
+        await at_limit.read_response()
+        with pytest.raises(InvalidResponse):
+            await past_limit.read_response()
+    finally:
+        sys.setrecursionlimit(old_limit)
 
 
 @pytest.mark.fixed_client
