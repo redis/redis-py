@@ -3798,15 +3798,11 @@ class ConnectionPool(
         Return connections that ``re_auth_callback`` checked out for its AUTH
         round trip to the free connections.
 
-        A connection marked for reconnect meanwhile is disconnected first, as
-        ``release`` does. No release listener runs and no metric changes: for
-        those, the connections stayed idle.
+        As ``release`` does, and under the pool lock like it, a connection
+        marked for reconnect meanwhile is disconnected first. It stays in the
+        pool and reconnects on its next use. No release listener runs and no
+        metric changes: for those, the connections stayed idle.
         """
-        for conn in connections:
-            if conn.should_reconnect():
-                # Its replies are all read, so there is nothing to wait for,
-                # and a close without waiting does not suspend
-                await conn.disconnect(nowait=True)
         locked = False
         try:
             async with self._lock:
@@ -3817,6 +3813,16 @@ class ConnectionPool(
                     except KeyError:
                         # No longer tracked by the pool
                         continue
+                    if conn.should_reconnect():
+                        try:
+                            # Its replies are all read, so there is nothing to
+                            # wait for, and a close without waiting does not
+                            # suspend
+                            await conn.disconnect(nowait=True)
+                        except Exception:
+                            # Not known to be closed: close it so its next use
+                            # reconnects
+                            conn._force_disconnect()
                     self._available_connections.append(conn)
         except asyncio.CancelledError:
             if not locked and asyncio.current_task() not in self._background_releases:

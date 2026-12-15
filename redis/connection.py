@@ -4841,8 +4841,9 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         it to the next release of every in-use one.
 
         The free connections to send AUTH on are checked out for the round
-        trip, without the pool lock. Each goes back as soon as its AUTH reply
-        is read, or at once when its AUTH cannot be sent.
+        trip, without the pool lock unless the pool has a client-side cache.
+        Each goes back as soon as its AUTH reply is read, or at once when its
+        AUTH cannot be sent.
 
         A free connection whose AUTH fails keeps ``token`` pending, like an
         in-use one. One whose AUTH succeeds keeps a newer token pending that a
@@ -4871,9 +4872,19 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                     available.append(conn)
             self._available_connections = available
             self._in_use_connections.update(free_connections)
-        self._re_auth_connections(
-            free_connections, token, self._return_re_authed_connections
-        )
+        if self.cache is None:
+            self._re_auth_connections(
+                free_connections, token, self._return_re_authed_connections
+            )
+        else:
+            # A cache hit on another connection drains the connection that
+            # stored the entry under the pool lock, and the drain reads
+            # ordinary replies too, so the AUTH replies must not be in flight
+            # outside it, as in CacheProxyConnection.re_auth()
+            with self._lock:
+                self._re_auth_connections(
+                    free_connections, token, self._return_re_authed_connections
+                )
 
     def _re_auth_connections(
         self,
@@ -4962,13 +4973,13 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         Return connections that ``re_auth_callback`` checked out for its AUTH
         round trip to the free connections.
 
-        A connection marked for reconnect meanwhile, or released to a retired
-        pool, is disconnected first, as ``release`` does. No release listener
-        runs and no metric changes: for those, the connections stayed idle.
+        As ``release`` does, and under the pool lock like it, a connection is
+        disconnected first when it was marked for reconnect meanwhile, the pool
+        was retired, or the pool no longer owns it (a Sentinel pool whose
+        master changed). It stays in the pool and reconnects on its next use.
+        No release listener runs and no metric changes: for those, the
+        connections stayed idle.
         """
-        for conn in connections:
-            if self._retired or conn.should_reconnect():
-                conn.disconnect()
         with self._lock:
             for conn in connections:
                 try:
@@ -4976,6 +4987,12 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                 except KeyError:
                     # The pool was reset meanwhile and no longer tracks it
                     continue
+                if (
+                    self._retired
+                    or conn.should_reconnect()
+                    or not self.owns_connection(conn)
+                ):
+                    conn.disconnect()
                 self._available_connections.append(conn)
 
     def _get_pool_lock(self):
@@ -5456,8 +5473,9 @@ class BlockingConnectionPool(ConnectionPool):
         checkout.
 
         The free connections to send AUTH on leave the queue for the round
-        trip, without the pool lock. Each goes back as soon as its AUTH reply
-        is read, or at once when its AUTH cannot be sent.
+        trip, without the pool lock unless the pool has a client-side cache.
+        Each goes back as soon as its AUTH reply is read, or at once when its
+        AUTH cannot be sent.
 
         A free connection whose AUTH fails keeps ``token`` pending, like a
         checked-out one. One whose AUTH succeeds keeps a newer token pending
@@ -5501,28 +5519,43 @@ class BlockingConnectionPool(ConnectionPool):
                     # connects, or when it runs the handshake again after an
                     # auth error
                     self.pool.put_nowait(conn)
-        self._re_auth_connections(
-            free_connections, token, self._return_re_authed_connections
-        )
+        if self.cache is None:
+            self._re_auth_connections(
+                free_connections, token, self._return_re_authed_connections
+            )
+        else:
+            # A cache hit on another connection drains the connection that
+            # stored the entry under the pool lock, and the drain reads
+            # ordinary replies too, so the AUTH replies must not be in flight
+            # outside it, as in CacheProxyConnection.re_auth()
+            with self._lock:
+                self._re_auth_connections(
+                    free_connections, token, self._return_re_authed_connections
+                )
 
     def _return_re_authed_connections(self, connections: list["Connection"]) -> None:
         """
         Put connections that ``re_auth_callback`` took out of the queue for its
         AUTH round trip back into it.
 
-        A connection marked for reconnect meanwhile, or released to a retired
-        pool, is disconnected first, as ``release`` does. No release listener
+        As ``release`` does, and under the pool lock in maintenance like it, a
+        connection is disconnected first when it was marked for reconnect
+        meanwhile, the pool was retired, or the pool no longer owns it. It
+        stays in the queue and reconnects on its next use. No release listener
         runs and no metric changes: for those, the connections stayed idle.
         """
-        for conn in connections:
-            if self._retired or conn.should_reconnect():
-                conn.disconnect()
         locked = False
         try:
             if self._in_maintenance:
                 self._lock.acquire()
                 locked = True
             for conn in connections:
+                if (
+                    self._retired
+                    or conn.should_reconnect()
+                    or not self.owns_connection(conn)
+                ):
+                    conn.disconnect()
                 self.pool.put_nowait(conn)
         finally:
             if locked:

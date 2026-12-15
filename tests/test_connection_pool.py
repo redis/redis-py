@@ -200,11 +200,17 @@ class TestConnectionPool:
     def test_failed_re_auth_does_not_stop_the_other_connections(self):
         pool = self.get_pool(connection_class=DummyConnection)
         failing = mock.Mock(
-            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
         )
         failing.send_command.side_effect = redis.ConnectionError("broken")
         other = mock.Mock(
-            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
         )
         in_use = mock.Mock(spec=Connection)
         pool._available_connections.extend([failing, other])
@@ -228,11 +234,17 @@ class TestConnectionPool:
         """
         pool = self.get_pool(connection_class=DummyConnection)
         failing = mock.Mock(
-            spec=Connection, retry=Retry(NoBackoff(), 3), _needs_auth=False
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 3),
+            _needs_auth=False,
         )
         failing.read_response.side_effect = redis.AuthenticationError("expired")
         other = mock.Mock(
-            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
         )
         in_use = mock.Mock(spec=Connection)
         pool._available_connections.extend([failing, other])
@@ -260,12 +272,14 @@ class TestConnectionPool:
         calls = mock.Mock()
         first = mock.Mock(
             spec=Connection,
+            pid=os.getpid(),
             retry=Retry(NoBackoff(), 0),
             _needs_auth=False,
             **{"should_reconnect.return_value": False},
         )
         second = mock.Mock(
             spec=Connection,
+            pid=os.getpid(),
             retry=Retry(NoBackoff(), 0),
             _needs_auth=False,
             **{"should_reconnect.return_value": False},
@@ -326,6 +340,7 @@ class TestConnectionPool:
             is_connected = True
 
             def __init__(self):
+                self.pid = os.getpid()
                 self.retry = Retry(NoBackoff(), 0)
                 self.send_command = mock.Mock()
                 self.read_response = mock.Mock(return_value=b"OK")
@@ -357,6 +372,7 @@ class TestConnectionPool:
         pool = self.get_pool(connection_class=DummyConnection)
         first = mock.Mock(
             spec=Connection,
+            pid=os.getpid(),
             retry=Retry(NoBackoff(), 0),
             _needs_auth=False,
             **{"should_reconnect.return_value": False},
@@ -364,6 +380,7 @@ class TestConnectionPool:
         first.read_response.side_effect = Interrupt()
         second = mock.Mock(
             spec=Connection,
+            pid=os.getpid(),
             retry=Retry(NoBackoff(), 0),
             _needs_auth=False,
             **{"should_reconnect.return_value": False},
@@ -391,6 +408,7 @@ class TestConnectionPool:
         first, second = (
             mock.Mock(
                 spec=Connection,
+                pid=os.getpid(),
                 retry=Retry(NoBackoff(), 0),
                 _needs_auth=False,
                 **{
@@ -452,6 +470,7 @@ class TestConnectionPool:
         pool = self.get_pool(connection_class=DummyConnection)
         connection = mock.Mock(
             spec=Connection,
+            pid=os.getpid(),
             retry=Retry(NoBackoff(), 0),
             _needs_auth=False,
             **{"should_reconnect.return_value": False},
@@ -495,6 +514,36 @@ class TestConnectionPool:
         assert pool._available_connections == [connection]
 
     @pytest.mark.fixed_client
+    def test_re_auth_holds_the_pool_lock_when_the_pool_caches(self):
+        """
+        A cache hit drains the connection that stored the entry under the pool
+        lock, and the drain reads ordinary replies too, so with a cache the
+        AUTH reply is read under the pool lock.
+        """
+        pool = self.get_pool(connection_class=DummyConnection)
+        pool.cache = mock.Mock()
+        connection = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+            **{"should_reconnect.return_value": False},
+        )
+        pool._available_connections.append(connection)
+        lock_free = []
+
+        def read_auth_response():
+            lock_free.append(_lock_is_free(pool._lock))
+            return b"OK"
+
+        connection.read_response.side_effect = read_auth_response
+
+        pool.re_auth_callback(mock.Mock())
+
+        assert lock_free == [False]
+        assert pool._available_connections == [connection]
+
+    @pytest.mark.fixed_client
     @pytest.mark.parametrize("cause", ["marked", "retired"])
     def test_re_auth_closes_a_connection_marked_or_retired_meanwhile(self, cause):
         """
@@ -505,6 +554,7 @@ class TestConnectionPool:
         pool = self.get_pool(connection_class=DummyConnection)
         connection = mock.Mock(
             spec=Connection,
+            pid=os.getpid(),
             retry=Retry(NoBackoff(), 0),
             _needs_auth=False,
             **{"should_reconnect.return_value": False},
@@ -1116,6 +1166,41 @@ class TestBlockingConnectionPool:
             assert not errors
             send_command.assert_called_once_with("AUTH", "default", "older")
             assert connection._re_auth_token is newer
+            assert pool._get_free_connections() == {connection}
+
+    @pytest.mark.fixed_client
+    def test_re_auth_holds_the_pool_lock_when_the_pool_caches(
+        self, master_connection_kwargs
+    ):
+        with redis.BlockingConnectionPool(
+            max_connections=1, **master_connection_kwargs
+        ) as pool:
+            connection = pool.get_connection()
+            pool.release(connection)
+            pool.cache = mock.Mock()
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            lock_free = []
+
+            def read_auth_response():
+                lock_free.append(_lock_is_free(pool._lock))
+                return b"OK"
+
+            try:
+                with (
+                    mock.patch.object(connection, "send_command"),
+                    mock.patch.object(
+                        connection, "read_response", side_effect=read_auth_response
+                    ),
+                ):
+                    pool.re_auth_callback(token)
+            finally:
+                pool.cache = None
+
+            # A cache hit drains the entry's connection under the pool lock,
+            # so with a cache the AUTH reply is read under it too
+            assert lock_free == [False]
             assert pool._get_free_connections() == {connection}
 
     @pytest.mark.fixed_client

@@ -189,6 +189,18 @@ class SentinelConnectionPool(ConnectionPool):
             connection.mark_for_reconnect()
         await super().release(connection)
 
+    async def _return_re_authed_connections(
+        self, connections: list[Connection]
+    ) -> None:
+        for connection in connections:
+            if not self.owns_connection(connection):
+                # Still connected to a master that Sentinel no longer reports.
+                # It was out for its AUTH when get_master_address()
+                # disconnected the idle connections, so disconnect it now, as
+                # release() does.
+                connection.mark_for_reconnect()
+        await super()._return_re_authed_connections(connections)
+
     async def get_master_address(self):
         master_address = await self.sentinel_manager.discover_master(self.service_name)
         if self.is_master:
