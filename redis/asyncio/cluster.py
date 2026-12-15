@@ -2555,6 +2555,7 @@ class ClusterNode:
         "_free",
         "_lock",
         "_event_dispatcher",
+        "_latest_re_auth_token",
         "_retired",
         "connection_class",
         "connection_kwargs",
@@ -2594,6 +2595,9 @@ class ClusterNode:
         self._connections: List[Connection] = []
         self._free: Deque[Connection] = collections.deque(maxlen=self.max_connections)
         self._background_tasks: Set[asyncio.Task] = set()
+        # The token of the latest re_auth_callback, so an older rotation that
+        # finishes later does not replace the newer token of a connection
+        self._latest_re_auth_token: TokenInterface | None = None
         self._event_dispatcher = self.connection_kwargs.get("event_dispatcher", None)
         if self._event_dispatcher is None:
             self._event_dispatcher = EventDispatcher()
@@ -3050,27 +3054,47 @@ class ClusterNode:
         Send AUTH with ``token`` on every connected free connection, and defer
         it to the next acquire of every in-use one.
 
+        Each free connection is released as soon as its AUTH reply is read, or
+        at once when no AUTH is sent on it. So one marked for reconnect, or
+        returned after the node was retired, is closed as ``release`` closes
+        it.
+
         A free connection whose AUTH fails keeps ``token`` pending, like an
-        in-use one. The first error is raised after every connection is
-        handled, an ``AuthenticationError`` or ``ExternalAuthProviderError``
-        first.
+        in-use one. Once a newer rotation starts, this one sends no more AUTH,
+        and leaves the newer token pending on the connections it took. The
+        first error is raised after every connection is handled, an
+        ``AuthenticationError`` or ``ExternalAuthProviderError`` first.
         """
         auth_error = None
         first_error = None
-        tmp_queue = collections.deque()
-        # A connection created while this awaits authenticates with the
-        # current token in its handshake, so only these need it deferred
-        existing = list(self._connections)
+        self._latest_re_auth_token = token
+        # Take every free connection at once, so one put back below is not
+        # taken again
+        popped = collections.deque(self._free)
+        self._free.clear()
+        free = set(popped)
+        # Deferred before any await, so an in-use connection released and
+        # acquired again meanwhile sends it on that acquire. A connection
+        # created meanwhile authenticates with the current token in its
+        # handshake, so only these need it.
+        for conn in self._connections:
+            if conn not in free:
+                conn.set_re_auth_token(token)
+        # Send every AUTH before reading any reply, so the replies arrive in
+        # about one round trip instead of one per connection
+        sent = []
+        # Replies read so far, in send order
+        done = 0
         try:
-            # Send every AUTH before reading any reply, so the free
-            # connections are out of the queue for about one round trip
-            # instead of one per connection
-            sent = []
-            # Replies read so far, in send order
-            done = 0
-            while self._free:
-                conn = self._free.popleft()
-                tmp_queue.append(conn)
+            while popped:
+                # Left in popped until it is handled, so the finally below
+                # returns it if this is interrupted
+                conn = popped[0]
+                if self._latest_re_auth_token is not token:
+                    # A rotation that started meanwhile deferred its newer
+                    # token to this connection, which sends it on acquire
+                    self.release(popped.popleft())
+                    continue
                 # This AUTH replaces any deferred one, so the prepare below
                 # does not send that one first
                 conn.set_re_auth_token(None)
@@ -3080,26 +3104,35 @@ class ClusterNode:
                     # with fresh credentials when it (re)connects on acquire,
                     # and opening a socket or running the handshake here only
                     # to authenticate could raise and stop the token renewal
+                    self.release(popped.popleft())
                     continue
                 try:
                     # A connection the server has closed, or a dirty one, is
                     # disconnected here instead of failing the AUTH, for the
                     # same reason
                     await self._prepare_acquired_connection(conn)
-                    if not conn.is_connected:
-                        continue
-                    await conn.retry.call_with_retry(
-                        lambda: conn.send_command(
-                            "AUTH", token.try_get("oid"), token.get_value()
-                        ),
-                        lambda error: self._mock(error),
+                    # A rotation that started while the prepare awaited
+                    # deferred its newer token, which the prepare may have
+                    # sent already: this older AUTH must not follow it
+                    send_auth = (
+                        conn.is_connected and self._latest_re_auth_token is token
                     )
+                    if send_auth:
+                        await conn.retry.call_with_retry(
+                            lambda: conn.send_command(
+                                "AUTH", token.try_get("oid"), token.get_value()
+                            ),
+                            lambda error: self._mock(error),
+                        )
                 except Exception as e:
-                    conn.set_re_auth_token(token)
+                    conn.set_re_auth_token(self._latest_re_auth_token)
                     if first_error is None:
                         first_error = e
                 else:
-                    sent.append(conn)
+                    if send_auth:
+                        sent.append(popped.popleft())
+                        continue
+                self.release(popped.popleft())
             for conn in sent:
                 try:
                     await conn.retry.call_with_retry(
@@ -3108,18 +3141,18 @@ class ClusterNode:
                         is_retryable=lambda error: not isinstance(error, _AUTH_ERRORS),
                     )
                 except _AUTH_ERRORS as e:
-                    conn.set_re_auth_token(token)
+                    # The newer token, if a rotation started meanwhile
+                    conn.set_re_auth_token(self._latest_re_auth_token)
                     if auth_error is None:
                         auth_error = e
                 except Exception as e:
-                    conn.set_re_auth_token(token)
+                    conn.set_re_auth_token(self._latest_re_auth_token)
                     if first_error is None:
                         first_error = e
                 done += 1
-            free = set(tmp_queue)
-            for conn in existing:
-                if conn not in free:
-                    conn.set_re_auth_token(token)
+                # Back as soon as its reply is read, so commands to this node
+                # can use it while the other replies are pending
+                self.release(conn)
         except BaseException:
             # Interrupted, for example cancelled: the replies not read yet
             # would be read by the next command on those connections
@@ -3127,10 +3160,12 @@ class ClusterNode:
                 conn._force_disconnect()
             raise
         finally:
-            # Return every popped connection to the free queue, also when a
+            # Release the connections not released yet, also when a
             # re-authentication raised
-            while tmp_queue:
-                self._free.append(tmp_queue.popleft())
+            for conn in sent[done:]:
+                self.release(conn)
+            for conn in popped:
+                self.release(conn)
         if auth_error is not None:
             raise auth_error
         if first_error is not None:
