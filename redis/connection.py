@@ -55,9 +55,13 @@ from ._parsers import (
     _RESP2Parser,
     _RESP3Parser,
 )
-from .auth.token import TokenInterface
 from .backoff import NoBackoff
-from .credentials import CredentialProvider, UsernamePasswordCredentialProvider
+from .credentials import (
+    CredentialProvider,
+    ReAuthCredentialsT,
+    UsernamePasswordCredentialProvider,
+    _re_auth_args,
+)
 from .driver_info import DriverInfo, resolve_driver_info
 from .event import (
     AfterConnectionReleasedEvent,
@@ -364,7 +368,16 @@ class ConnectionInterface:
         pass
 
     @abstractmethod
-    def set_re_auth_token(self, token: TokenInterface | None):
+    def set_re_auth_token(self, token: ReAuthCredentialsT | None):
+        """
+        Set the credentials for the next ``re_auth()`` call, or clear them
+        with ``None``.
+
+        Args:
+            token: The value the streaming credential provider passed to its
+                callback: credentials as ``(password,)`` or
+                ``(username, password)``, or a token.
+        """
         pass
 
     @abstractmethod
@@ -1235,7 +1248,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         self._socket_read_size = socket_read_size
         self._connect_callbacks = []
         self._buffer_cutoff = 6000
-        self._re_auth_token: Optional[TokenInterface] = None
+        self._re_auth_token: Optional[ReAuthCredentialsT] = None
         try:
             p = int(protocol)
             self._protocol_specified_explicitly = True
@@ -2038,7 +2051,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
     def handshake_metadata(self, value: Union[Dict[bytes, bytes], Dict[str, str]]):
         self._handshake_metadata = value
 
-    def set_re_auth_token(self, token: TokenInterface | None):
+    def set_re_auth_token(self, token: ReAuthCredentialsT | None):
         self._re_auth_token = token
 
     def re_auth(self):
@@ -2062,7 +2075,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             or self.should_reconnect()
         ):
             return
-        self.send_command("AUTH", token.try_get("oid"), token.get_value())
+        self.send_command("AUTH", *_re_auth_args(token))
         self.read_response()
         if self._re_auth_token is token:
             self._re_auth_token = None
@@ -2981,7 +2994,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
     def handshake_metadata(self) -> Union[Dict[bytes, bytes], Dict[str, str]]:
         return self._conn.handshake_metadata
 
-    def set_re_auth_token(self, token: TokenInterface | None):
+    def set_re_auth_token(self, token: ReAuthCredentialsT | None):
         self._conn.set_re_auth_token(token)
 
     def re_auth(self):
@@ -3644,7 +3657,15 @@ class ConnectionPoolInterface(ABC):
         pass
 
     @abstractmethod
-    def re_auth_callback(self, token: TokenInterface):
+    def re_auth_callback(self, token: ReAuthCredentialsT):
+        """
+        Re-authenticate the pool's connections.
+
+        Args:
+            token: The value the streaming credential provider passed to its
+                callback: credentials as ``(password,)`` or
+                ``(username, password)``, or a token.
+        """
         pass
 
     @abstractmethod
@@ -4396,7 +4417,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         self._lock = threading.RLock()
         # The token of the latest re_auth_callback, so an older rotation that
         # finishes later does not clear the newer token of a connection
-        self._latest_re_auth_token: TokenInterface | None = None
+        self._latest_re_auth_token: ReAuthCredentialsT | None = None
 
         # Generate unique pool ID for observability (matches go-redis behavior)
         self._pool_id = secrets.token_hex(4)
@@ -4835,7 +4856,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         for conn in self._in_use_connections:
             conn.retry = retry
 
-    def re_auth_callback(self, token: TokenInterface):
+    def re_auth_callback(self, token: ReAuthCredentialsT):
         """
         Send AUTH with ``token`` on every connected free connection, and defer
         it to the next release of every in-use one.
@@ -4889,7 +4910,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
     def _re_auth_connections(
         self,
         free_connections: list["Connection"],
-        token: TokenInterface,
+        token: ReAuthCredentialsT,
         return_connections: Callable[[list["Connection"]], None],
     ) -> None:
         """
@@ -4919,9 +4940,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
             for conn in free_connections:
                 try:
                     conn.retry.call_with_retry(
-                        lambda: conn.send_command(
-                            "AUTH", token.try_get("oid"), token.get_value()
-                        ),
+                        lambda: conn.send_command("AUTH", *_re_auth_args(token)),
                         lambda error: self._mock(error),
                     )
                 except Exception as e:
@@ -5472,7 +5491,7 @@ class BlockingConnectionPool(ConnectionPool):
         for conn in self._connections:
             conn.retry = retry
 
-    def re_auth_callback(self, token: TokenInterface):
+    def re_auth_callback(self, token: ReAuthCredentialsT):
         """
         Send AUTH with ``token`` on every connected free connection, and defer
         it to every checked-out one, which sends it on its next release or
