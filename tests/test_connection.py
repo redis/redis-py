@@ -431,6 +431,23 @@ def test_import_raises_no_byteswarning_under_bb():
 @pytest.mark.skipif(
     not hasattr(select, "poll"), reason="select.poll not available on this platform"
 )
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("timeout", [0.1, None, 0])
+def test_socket_is_closed_handles_stale_readiness(timeout):
+    # Simulate data drained between poll and the peek. Keep the peer open
+    # so that a blocking recv would wait for more data rather than see EOF.
+    client, peer = socket.socketpair()
+    with client, peer, patch("redis._parsers.hiredis.select.poll") as poll:
+        client.settimeout(timeout)
+        poll.return_value.poll.return_value = [(client.fileno(), select.POLLIN)]
+        assert _socket_is_closed(client) is False
+        assert client.gettimeout() == timeout
+
+
+@pytest.mark.fixed_client
+@pytest.mark.skipif(
+    not hasattr(select, "poll"), reason="select.poll not available on this platform"
+)
 def test_socket_is_closed_detects_peer_close():
     # a peer-closed socket reads as ready (it yields EOF), so readiness alone
     # cannot tell it apart from a socket holding pending data; _socket_is_closed()
