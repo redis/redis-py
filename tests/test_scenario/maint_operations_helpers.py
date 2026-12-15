@@ -52,6 +52,7 @@ from tests.test_scenario.scenario_monitor import (
     TimedOutAttempt,
     Timeline,
     _Event,
+    _client_connections,
     _mapped_slots,
     _now,
     _open_sockets,
@@ -64,6 +65,7 @@ from tests.test_scenario.scenario_monitor import (
     instrument,
     process_sockets_to,
     relaxations,
+    request_rtts,
     unattributed_events,
 )
 from tests.test_scenario.scenario_workloads import (
@@ -287,6 +289,14 @@ def _effect_params(
 def log_summary(
     workload: str, monitor: ClientMonitor, stats: WorkloadStats, timeline: Timeline
 ):
+    """Log what the client did in each phase of the timeline.
+
+    The commands by worker show whether every worker slowed down, or only some.
+    The consumers of the blocking workload wait in BLPOP, so they run fewer.
+    The round-trip times are medians by node IP; see ClientMonitor.
+    The handshake time is the network alone.
+    The request time also includes the server.
+    """
     for name, start, end in timeline.phases():
         logging.info(
             f"[{workload}] [{name}] {end - start:.1f}s: "
@@ -299,7 +309,10 @@ def log_summary(
             f"({monitor.count('refresh_failure', start=start, end=end)} failed), "
             f"topology changes {len(monitor.changes_between(start, end))}, "
             f"commands {stats.commands_between(start, end)}, "
-            f"errors {stats.errors_between(start, end)}"
+            f"errors {stats.errors_between(start, end)}, "
+            f"commands by worker {stats.worker_commands(start, end)}, "
+            f"handshake RTT ms {monitor.rtt_by_peer('handshake', start, end)}, "
+            f"request RTT ms {monitor.rtt_by_peer('request', start, end)}"
         )
     logging.info(
         f"[{workload}] Topology changes: "
@@ -1911,7 +1924,11 @@ class MaintScenarioBase(TestPushNotificationsBase):
         raise NotImplementedError
 
     def _new_run(self, workload: str, **client_kwargs) -> WorkloadRun:
-        monitor = ClientMonitor(lambda: _snapshot(client), workload)
+        monitor = ClientMonitor(
+            lambda: _snapshot(client),
+            workload,
+            lambda: request_rtts(_client_connections(client)),
+        )
         with bound_to(monitor):
             client = self._new_client(**client_kwargs)
         app = ScenarioApp(

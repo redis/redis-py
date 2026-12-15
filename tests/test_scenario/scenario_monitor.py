@@ -16,6 +16,7 @@ from contextvars import ContextVar
 import logging
 import os
 import socket
+import statistics
 import struct
 import threading
 import time
@@ -56,6 +57,10 @@ if TYPE_CHECKING:
 # How often the monitor samples the client's primaries and connections. New
 # connections and refreshes are recorded as they happen, not sampled.
 MONITOR_INTERVAL_SECONDS = 0.1
+# Every how many samples the monitor also records the round-trip time of the
+# client's sockets: once a second. Each record reads the TCP state of every socket,
+# so the monitor does it less often than the other samples.
+RTT_SAMPLE_EVERY = 10
 # Seconds around each operation during which connection and timeout errors are
 # allowed.
 TRANSITION_MARGIN = 5
@@ -234,13 +239,31 @@ class ClientMonitor:
     marks for reconnect (mark_for_reconnect), unless it is already marked.
     Such a connection closes when it is released and connects again on its next
     use, so each mark is one planned new connection.
+
+    The monitor also records round-trip times, by the IP of the node.
+    - "handshake": the hooks record the TCP handshake of every new connection
+      (record_handshake). It measures the network alone.
+    - "request": every RTT_SAMPLE_EVERY samples, the sampler records the smoothed
+      round-trip time of every socket that request_rtts() returns. It includes how
+      long the server took to answer.
+    A slowdown with the same handshake time but a longer request time is on the
+    server. A longer handshake time is on the network.
     """
 
-    def __init__(self, snapshot: Callable[[], ClientSnapshot], name: str = ""):
+    def __init__(
+        self,
+        snapshot: Callable[[], ClientSnapshot],
+        name: str = "",
+        request_rtts: Callable[[], dict[str, list[float]]] | None = None,
+    ):
         self.name = name
         self._snapshot = snapshot
+        self._request_rtts = request_rtts
         self._lock = threading.Lock()
         self._events: list[_Event] = []
+        # (when, "handshake" or "request", node IP, round-trip time in ms)
+        self._rtts: list[tuple[float, str, str, float]] = []
+        self._observations = 0
         self.snapshots: list[ClientSnapshot] = []
         self.topology_changes: list[TopologyChange] = []
         self._stop = threading.Event()
@@ -265,9 +288,42 @@ class ClientMonitor:
         with self._lock:
             self._events.append(event)
 
+    def record_rtt(self, kind: str, ip: str, rtt_ms: float):
+        """Record a round-trip time of kind ("handshake" or "request") to ip."""
+        with self._lock:
+            self._rtts.append((_now(), kind, ip, rtt_ms))
+
+    def rtt_by_peer(self, kind: str, start: float, end: float) -> dict[str, float]:
+        """The median round-trip time of kind to each node IP between start and
+        end, in ms."""
+        by_peer: dict[str, list[float]] = defaultdict(list)
+        with self._lock:
+            for at, rtt_kind, ip, rtt_ms in self._rtts:
+                if rtt_kind == kind and start <= at <= end:
+                    by_peer[ip].append(rtt_ms)
+        return {
+            ip: round(statistics.median(rtts), 1)
+            for ip, rtts in sorted(by_peer.items())
+        }
+
     def observe(self):
-        """Take a snapshot of the client and record a change of its primaries."""
+        """Take a snapshot of the client and record a change of its primaries.
+
+        Every RTT_SAMPLE_EVERY calls, also record the request round-trip times.
+        """
         snapshot = self._snapshot()
+        self._observations += 1
+        if (
+            self._request_rtts is not None
+            and self._observations % RTT_SAMPLE_EVERY == 0
+        ):
+            samples = [
+                (snapshot.at, "request", ip, rtt_ms)
+                for ip, rtts in self._request_rtts().items()
+                for rtt_ms in rtts
+            ]
+            with self._lock:
+                self._rtts.extend(samples)
         previous = self.snapshots[-1] if self.snapshots else None
         self.snapshots.append(snapshot)
         if previous is None or snapshot.primaries == previous.primaries:
@@ -570,6 +626,53 @@ def sock_tcp_info(sock) -> TcpInfo | None:
     )
 
 
+def request_rtts(connections: list) -> dict[str, list[float]]:
+    """The smoothed round-trip time of each socket of connections that the server
+    still serves, in ms, by the IP of the node.
+
+    The server acknowledges a command with its reply, so the time includes how long
+    the server took to answer.
+    A reply slower than the server's delayed-ACK timeout (about 40 ms on Linux)
+    comes after a bare ACK, so the time leaves such a reply out.
+    Works for sync and async connections.
+    """
+    rtts: dict[str, list[float]] = defaultdict(list)
+    for conn in connections:
+        sock = _socket_of(conn)
+        if sock is None:
+            continue
+        try:
+            ip = sock.getpeername()[0]
+        except OSError:
+            # Another thread closed the socket meanwhile.
+            continue
+        tcp = sock_tcp_info(sock)
+        if tcp is not None and tcp.rtt_ms and not tcp.server_closed:
+            rtts[ip].append(tcp.rtt_ms)
+    return dict(rtts)
+
+
+def record_handshake(sock):
+    """Record the round-trip time of sock, just connected, into the monitor of the
+    current thread or task.
+
+    The kernel takes its first sample from the SYN and its SYN-ACK. The server's
+    kernel answers the SYN, so the time measures the network alone.
+    An async TLS connection has also done its TLS handshake by then, which adds a
+    little server work.
+    """
+    monitor = current_monitor.get()
+    if monitor is None or sock is None:
+        return
+    try:
+        ip = sock.getpeername()[0]
+    except OSError:
+        return
+    tcp = sock_tcp_info(sock)
+    if tcp is not None and tcp.rtt_ms:
+        monitor.record_rtt("handshake", ip, tcp.rtt_ms)
+
+
 # The TCP state of the socket the current thread or task dropped last, with the id
 # of its connection. A timeout drops the connection before the hooks of instrument()
 # see the TimeoutError, so the disconnect hooks keep the state for
@@ -729,10 +832,14 @@ def instrument(monkeypatch):
         address = f"{self.host}:{self.port}"
         record("dial", address)
         try:
-            return original_connect(self)
+            sock = original_connect(self)
         except BaseException as e:
             record("dial_failure", address, e)
             raise
+        # SSLConnection._connect wraps the socket after this, so the TLS handshake
+        # has not run yet.
+        record_handshake(sock)
+        return sock
 
     def connect_check_health(self, *args, **kwargs):
         try:
