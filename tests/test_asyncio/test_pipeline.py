@@ -723,6 +723,25 @@ class TestPipeline:
                 await pipe.aclose()
                 assert called == 1
 
+    @pytest.mark.fixed_client
+    async def test_close_is_reset(self):
+        pipe = Pipeline(
+            connection_pool=mock.MagicMock(),
+            response_callbacks={},
+            transaction=True,
+            shard_hint=None,
+        )
+        called = 0
+
+        async def mock_reset():
+            nonlocal called
+            called += 1
+
+        with mock.patch.object(pipe, "reset", mock_reset):
+            with pytest.warns(DeprecationWarning, match=r"Use aclose\(\) instead"):
+                await pipe.close()
+            assert called == 1
+
     @pytest.mark.onlynoncluster
     async def test_aclosing(self, r):
         async with aclosing(r.pipeline()):
