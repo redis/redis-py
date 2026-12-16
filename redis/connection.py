@@ -4653,7 +4653,12 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         is_created = False
 
         with self._lock:
-            if not self._can_check_out_without_re_auth():
+            # The set first: outside a rotation it is empty, and the checkout
+            # pays one check
+            if (
+                self._connections_out_for_re_auth
+                and not self._can_check_out_without_re_auth()
+            ):
                 # A new connection would stay in the pool, which grows by one
                 # at every rotation, and at max_connections the checkout would
                 # raise
@@ -5375,7 +5380,12 @@ class BlockingConnectionPool(ConnectionPool):
                 self._lock.acquire()
                 locked = True
             timeout = self.timeout
-            if not self._can_check_out_without_re_auth():
+            # The set first: outside a rotation it is empty, and the checkout
+            # pays one check
+            if (
+                self._connections_out_for_re_auth
+                and not self._can_check_out_without_re_auth()
+            ):
                 # Below max_connections the queue hands out an empty slot at
                 # once, and the connection opened for it would stay in the
                 # pool, which grows by one at every rotation
@@ -5697,28 +5707,41 @@ class BlockingConnectionPool(ConnectionPool):
         No release listener runs and no metric changes: for those, the
         connections stayed idle. A checkout waiting for one of them is woken.
 
-        They are disconnected before the pool lock is taken: they are still
-        out of the queue, so no other thread can take them meanwhile. They go
-        back under the pool lock: a newer rotation could otherwise drain one
-        of them from the queue before this one drops it from the connections
-        out for AUTH, which would drop the newer rotation's entry too.
+        They are disconnected without the pool lock, except in maintenance,
+        like ``release``: the maintenance handler changes the sockets of the
+        connections out of the queue, these among them, under that lock.
+        Outside maintenance no other thread touches them, because they are
+        still out of the queue.
+
+        They go back under the pool lock: a newer rotation could otherwise
+        drain one of them from the queue before this one drops it from the
+        connections out for AUTH, which would drop the newer rotation's entry
+        too.
         """
+        locked = False
         try:
-            for conn in connections:
-                if (
-                    self._retired
-                    or conn.should_reconnect()
-                    or not self.owns_connection(conn)
-                ):
-                    conn.disconnect()
+            if self._in_maintenance:
+                self._lock.acquire()
+                locked = True
+            try:
+                for conn in connections:
+                    if (
+                        self._retired
+                        or conn.should_reconnect()
+                        or not self.owns_connection(conn)
+                    ):
+                        conn.disconnect()
+            finally:
+                with self._lock:
+                    try:
+                        for conn in connections:
+                            self.pool.put_nowait(conn)
+                    finally:
+                        self._connections_out_for_re_auth.difference_update(connections)
+                        self._re_auth_returned.notify_all()
         finally:
-            with self._lock:
-                try:
-                    for conn in connections:
-                        self.pool.put_nowait(conn)
-                finally:
-                    self._connections_out_for_re_auth.difference_update(connections)
-                    self._re_auth_returned.notify_all()
+            if locked:
+                self._lock.release()
 
     def _get_free_connections(self):
         with self._lock:

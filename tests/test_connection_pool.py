@@ -1294,19 +1294,38 @@ class TestBlockingConnectionPool:
         assert len(pool._connections) == 2
 
     @pytest.mark.fixed_client
-    def test_return_after_re_auth_closes_a_marked_connection_outside_the_pool_lock(
-        self,
+    @pytest.mark.parametrize(
+        "in_maintenance", [False, True], ids=["normal", "in-maintenance"]
+    )
+    def test_return_after_re_auth_closes_a_marked_connection_as_release_does(
+        self, in_maintenance
     ):
         """
         A connection marked for reconnect while its AUTH reply is read is
-        closed before the pool lock is taken, and then goes back to the queue.
+        closed without the pool lock, but under it in maintenance, as
+        ``release`` closes one, and then goes back to the queue.
         """
         pool = self.get_pool(max_connections=10)
         connection = pool.get_connection()
         pool.release(connection)
         connection.should_reconnect = mock.Mock(return_value=False)
-        lock_held_on_close = []
+        lock_free_on_close = []
         disconnect = connection.disconnect
+
+        def lock_is_free():
+            # Asked from another thread: the pool lock is reentrant
+            free = []
+
+            def try_lock():
+                acquired = pool._lock.acquire(blocking=False)
+                free.append(acquired)
+                if acquired:
+                    pool._lock.release()
+
+            checker = Thread(target=try_lock)
+            checker.start()
+            checker.join(timeout=5)
+            return free == [True]
 
         def read_auth_response():
             # Marked by a notification read along with the AUTH reply
@@ -1314,7 +1333,7 @@ class TestBlockingConnectionPool:
             return b"OK"
 
         def close():
-            lock_held_on_close.append(pool._lock._is_owned())
+            lock_free_on_close.append(lock_is_free())
             disconnect()
 
         connection.retry = Retry(NoBackoff(), 0)
@@ -1322,9 +1341,13 @@ class TestBlockingConnectionPool:
         connection.read_response = mock.Mock(side_effect=read_auth_response)
         connection.disconnect = mock.Mock(side_effect=close)
 
-        pool.re_auth_callback(mock.Mock())
+        pool.set_in_maintenance(in_maintenance)
+        try:
+            pool.re_auth_callback(mock.Mock())
+        finally:
+            pool.set_in_maintenance(False)
 
-        assert lock_held_on_close == [False]
+        assert lock_free_on_close == [not in_maintenance]
         assert not connection.is_connected
         assert not pool._connections_out_for_re_auth
         assert pool.pool.queue[-1] is connection

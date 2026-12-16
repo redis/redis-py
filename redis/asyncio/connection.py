@@ -3474,7 +3474,12 @@ class ConnectionPool(
         wait lasts at most ``socket_timeout``, and never more than one second.
         """
         async with self._lock:
-            if not self._can_check_out_without_re_auth():
+            # The set first: outside a rotation it is empty, and the checkout
+            # pays one check
+            if (
+                self._connections_out_for_re_auth
+                and not self._can_check_out_without_re_auth()
+            ):
                 # A new connection would stay in the pool, which grows by one
                 # at every rotation, and at max_connections the checkout would
                 # raise
@@ -4037,7 +4042,12 @@ class BlockingConnectionPool(ConnectionPool):
         try:
             async with self._condition:
                 timeout = self.timeout
-                if not self._can_check_out_without_re_auth():
+                # The set first: outside a rotation it is empty, and the
+                # checkout pays one check
+                if (
+                    self._connections_out_for_re_auth
+                    and not self._can_check_out_without_re_auth()
+                ):
                     # Below max_connections the wait below ends at once, and
                     # the connection opened then would stay in the pool, which
                     # grows by one at every rotation. Waited out before the
