@@ -21,7 +21,11 @@ from redis.backoff import NoBackoff
 from redis.maint_notifications import MaintenanceState, MaintNotificationsConfig
 from redis.observability.metrics import CloseReason
 from redis.auth.token import TokenInterface
-from tests.conftest import skip_if_redis_enterprise, skip_if_server_version_lt
+from tests.conftest import (
+    RE_AUTH_CREDENTIALS,
+    skip_if_redis_enterprise,
+    skip_if_server_version_lt,
+)
 
 from .compat import aclosing
 from .conftest import asynccontextmanager
@@ -208,6 +212,24 @@ class TestConnectionPool:
             await pool.get_connection()
             with pytest.raises(redis.ConnectionError):
                 await pool.get_connection()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+    async def test_re_auth_sends_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ):
+        async with self.get_pool(connection_class=DummyConnection) as pool:
+            free = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
+            in_use = mock.Mock(spec=Connection)
+            pool._available_connections.append(free)
+            pool._in_use_connections.add(in_use)
+
+            await pool.re_auth_callback(credentials)
+
+            free.send_command.assert_awaited_once_with("AUTH", *auth_args)
+            in_use.set_re_auth_token.assert_called_once_with(credentials)
 
     @pytest.mark.fixed_client
     async def test_failed_re_auth_does_not_stop_the_other_connections(self):
@@ -888,6 +910,24 @@ class TestBlockingConnectionPool:
             await pool.release(c1)
             c2 = await pool.get_connection()
             assert c1 == c2
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+    async def test_re_auth_sends_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ):
+        async with self.get_pool() as pool:
+            free = mock.Mock(
+                spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+            )
+            in_use = mock.Mock(spec=Connection)
+            pool._available_connections.append(free)
+            pool._in_use_connections.add(in_use)
+
+            await pool.re_auth_callback(credentials)
+
+            free.send_command.assert_awaited_once_with("AUTH", *auth_args)
+            in_use.set_re_auth_token.assert_called_once_with(credentials)
 
     @pytest.mark.fixed_client
     async def test_checkout_waits_for_idle_re_auth(self):
@@ -2529,6 +2569,20 @@ class TestDeferredReAuthOnRelease:
         await pool.release(connection)
 
         assert connection.send_command.await_count == 2
+        assert connection._re_auth_token is None
+        self._disconnected(connection)
+
+    @pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+    async def test_deferred_auth_sends_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ):
+        pool = redis.ConnectionPool()
+        connection, _ = self._in_use_connection_with_pending_auth(pool, b"OK")
+        connection.set_re_auth_token(credentials)
+
+        await pool.release(connection)
+
+        connection.send_command.assert_awaited_once_with("AUTH", *auth_args)
         assert connection._re_auth_token is None
         self._disconnected(connection)
 
