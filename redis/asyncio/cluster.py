@@ -78,7 +78,6 @@ from redis.asyncio.observability.recorder import (
     record_operation_duration,
 )
 from redis.asyncio.retry import Retry, _to_async_retry
-from redis.auth.token import TokenInterface
 from redis.backoff import ExponentialWithJitterBackoff, NoBackoff
 from redis.client import EMPTY_RESPONSE, NEVER_DECODE, AbstractRedis
 from redis.cluster import (
@@ -136,7 +135,7 @@ from redis.commands.metadata import (
 from redis.commands.policies import AsyncPolicyResolver, AsyncStaticPolicyResolver
 from redis.connection import _builtin_connect_func
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
-from redis.credentials import CredentialProvider
+from redis.credentials import CredentialProvider, ReAuthCredentialsT, _re_auth_args
 from redis.driver_info import DriverInfo, resolve_driver_info
 from redis.event import (
     AfterAsyncClusterInstantiationEvent,
@@ -2597,7 +2596,7 @@ class ClusterNode:
         self._background_tasks: Set[asyncio.Task] = set()
         # The token of the latest re_auth_callback, so an older rotation that
         # finishes later does not replace the newer token of a connection
-        self._latest_re_auth_token: TokenInterface | None = None
+        self._latest_re_auth_token: ReAuthCredentialsT | None = None
         self._event_dispatcher = self.connection_kwargs.get("event_dispatcher", None)
         if self._event_dispatcher is None:
             self._event_dispatcher = EventDispatcher()
@@ -3049,7 +3048,7 @@ class ClusterNode:
                 # Release connection
                 self.release(connection)
 
-    async def re_auth_callback(self, token: TokenInterface):
+    async def re_auth_callback(self, token: ReAuthCredentialsT):
         """
         Send AUTH with ``token`` on every connected free connection, and defer
         it to the next acquire of every in-use one.
@@ -3119,9 +3118,7 @@ class ClusterNode:
                     )
                     if send_auth:
                         await conn.retry.call_with_retry(
-                            lambda: conn.send_command(
-                                "AUTH", token.try_get("oid"), token.get_value()
-                            ),
+                            lambda: conn.send_command("AUTH", *_re_auth_args(token)),
                             lambda error: self._mock(error),
                         )
                 except Exception as e:
@@ -5889,7 +5886,7 @@ class _ClusterNodePoolAdapter(ConnectionPoolInterface):
     def set_retry(self, retry: "Retry") -> None:
         pass
 
-    async def re_auth_callback(self, token: TokenInterface) -> None:
+    async def re_auth_callback(self, token: ReAuthCredentialsT) -> None:
         pass
 
     def get_connection_count(self) -> List[Tuple[int, dict]]:

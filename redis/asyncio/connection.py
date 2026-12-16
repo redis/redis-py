@@ -48,7 +48,6 @@ else:
     SSLContext = None
     VerifyFlags = None
 
-from ..auth.token import TokenInterface
 from ..driver_info import DriverInfo, resolve_driver_info
 from ..event import AsyncAfterConnectionReleasedEvent, EventDispatcher
 from ..utils import (
@@ -86,7 +85,12 @@ from redis.connection import (
     HiredisRespSerializer,
     _is_not_auth_error,
 )
-from redis.credentials import CredentialProvider, UsernamePasswordCredentialProvider
+from redis.credentials import (
+    CredentialProvider,
+    ReAuthCredentialsT,
+    UsernamePasswordCredentialProvider,
+    _re_auth_args,
+)
 from redis.event import MaintenanceCompletedEvent
 from redis.exceptions import (
     _AUTH_ERRORS,
@@ -896,7 +900,7 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         self._active_read_block_end: float | None = None
         self._connect_callbacks: List[weakref.WeakMethod[ConnectCallbackT]] = []
         self._buffer_cutoff = 6000
-        self._re_auth_token: Optional[TokenInterface] = None
+        self._re_auth_token: Optional[ReAuthCredentialsT] = None
         self._command_packer = (
             HiredisRespSerializer(self._pack_command_python, self.encoder.encode)
             if HIREDIS_AVAILABLE
@@ -1932,7 +1936,7 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         while not self._socket_is_empty():
             await self.read_response(push_request=True)
 
-    def set_re_auth_token(self, token: TokenInterface | None):
+    def set_re_auth_token(self, token: ReAuthCredentialsT | None):
         self._re_auth_token = token
 
     async def re_auth(self):
@@ -1956,7 +1960,7 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
             or self.should_reconnect()
         ):
             return
-        await self.send_command("AUTH", token.try_get("oid"), token.get_value())
+        await self.send_command("AUTH", *_re_auth_args(token))
         await self.read_response()
         if self._re_auth_token is token:
             self._re_auth_token = None
@@ -2446,7 +2450,15 @@ class ConnectionPoolInterface(ABC):
         pass
 
     @abstractmethod
-    async def re_auth_callback(self, token: TokenInterface) -> None:
+    async def re_auth_callback(self, token: ReAuthCredentialsT) -> None:
+        """
+        Re-authenticate the pool's connections.
+
+        Args:
+            token: The value the streaming credential provider passed to its
+                callback: credentials as ``(password,)`` or
+                ``(username, password)``, or a token.
+        """
         pass
 
     @abstractmethod
@@ -3298,7 +3310,7 @@ class ConnectionPool(
         self._lock = asyncio.Lock()
         # The token of the latest re_auth_callback, so an older rotation that
         # finishes later does not clear the newer token of a connection
-        self._latest_re_auth_token: TokenInterface | None = None
+        self._latest_re_auth_token: ReAuthCredentialsT | None = None
         self._background_releases: Set[asyncio.Task] = set()
         self._event_dispatcher = self.connection_kwargs.get("event_dispatcher", None)
         if self._event_dispatcher is None:
@@ -3691,7 +3703,7 @@ class ConnectionPool(
         for conn in self._in_use_connections:
             conn.retry = retry
 
-    async def re_auth_callback(self, token: TokenInterface):
+    async def re_auth_callback(self, token: ReAuthCredentialsT):
         """
         Send AUTH with ``token`` on every connected free connection, and defer
         it to the next release of every in-use one.
@@ -3720,9 +3732,7 @@ class ConnectionPool(
             for conn in free_connections:
                 try:
                     await conn.retry.call_with_retry(
-                        lambda: conn.send_command(
-                            "AUTH", token.try_get("oid"), token.get_value()
-                        ),
+                        lambda: conn.send_command("AUTH", *_re_auth_args(token)),
                         lambda error: self._mock(error),
                     )
                 except Exception as e:
@@ -3777,7 +3787,7 @@ class ConnectionPool(
             raise first_error
 
     async def _check_out_for_re_auth(
-        self, token: TokenInterface
+        self, token: ReAuthCredentialsT
     ) -> list[AbstractConnection]:
         """
         Defer ``token`` to every in-use connection, and check out the free
@@ -4044,7 +4054,7 @@ class BlockingConnectionPool(ConnectionPool):
                 raise
 
     async def _check_out_for_re_auth(
-        self, token: TokenInterface
+        self, token: ReAuthCredentialsT
     ) -> list[AbstractConnection]:
         # Under the condition, as get_connection() checks for a free connection
         # and takes it: a checkout that found one must get it, not lose it to
