@@ -706,6 +706,13 @@ the expiry time reported by the identity provider.
 Raise ``RequestTokenErr`` from ``request_token()`` when a request fails but is
 worth retrying. The retry policy applies only to that error.
 
+A renewal can still fail, for example when every retry fails or the token has
+already expired. The client then keeps the current token and tries the
+renewal again after a pause. The pause is random, up to a limit that doubles
+after each failed renewal, to at most 30 seconds. Each failed renewal is
+logged as a warning. The client keeps trying until a renewal succeeds or the
+provider is stopped.
+
 Call ``credential_provider.stop()`` to stop token renewal when the application
 no longer needs it.
 

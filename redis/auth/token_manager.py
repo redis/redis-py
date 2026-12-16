@@ -8,13 +8,15 @@ from typing import Any, Awaitable, Callable, Union
 from redis.auth.err import RequestTokenErr, TokenRenewalErr
 from redis.auth.idp import IdentityProviderInterface
 from redis.auth.token import TokenResponse
-from redis.backoff import DEFAULT_BASE, ExponentialWithJitterBackoff
+from redis.backoff import ExponentialWithJitterBackoff
 
 logger = logging.getLogger(__name__)
 
-# The longest wait, in seconds, before the next renewal round after a failed one.
 # TODO: in the next major release, make the renewal retry backoff configurable in
-# TokenManagerConfig and change its defaults.
+# TokenManagerConfig.
+# The base wait, in seconds, that the backoff after failed renewal rounds grows from.
+_RENEWAL_RETRY_BASE_DELAY_S = 1.0
+# The longest wait, in seconds, before the next renewal round after a failed one.
 _RENEWAL_RETRY_MAX_DELAY_S = 30.0
 # The lowest that the time left on the last renewed token can bring that longest
 # wait down to, so the rounds just before the token expires do not run back to back.
@@ -141,6 +143,10 @@ class TokenManager:
         self._renewal_failures = 0
         # Expiry of the last token a renewal round fetched
         self._renewed_token_expires_at_ms: float | None = None
+        # Changed by every start and stop. A renewal round runs only while this
+        # is the value it was scheduled with, so a round that outlives stop()
+        # changes nothing and schedules no other round.
+        self._generation = 0
 
     def __del__(self):
         logger.info("Token manager are disposed")
@@ -153,6 +159,7 @@ class TokenManager:
     ) -> Callable[[], None]:
         """Start renewal on a background event loop and wait for initialization."""
         self.stop()
+        generation = self._generation
         self._listener = listener
         self._reset_renewal_state()
 
@@ -190,7 +197,7 @@ class TokenManager:
 
         def renew_with_callback():
             try:
-                self._renew_token(skip_initial)
+                self._renew_token(generation, skip_initial)
             finally:
                 init_done.set()
 
@@ -214,6 +221,8 @@ class TokenManager:
         initial_delay_in_ms: float = 0,
         skip_initial: bool = False,
     ) -> Callable[[], None]:
+        self._generation += 1
+        generation = self._generation
         self._listener = listener
         self._reset_renewal_state()
 
@@ -222,7 +231,7 @@ class TokenManager:
 
         # Wraps the async callback with async wrapper to schedule with loop.call_later()
         wrapped = _async_to_sync_wrapper(
-            loop, self._renew_token_async, skip_initial, init_event
+            loop, self._renew_token_async, generation, skip_initial, init_event
         )
         self._init_timer = loop.call_later(initial_delay_in_ms / 1000, wrapped)
         logger.info("Token manager started")
@@ -233,6 +242,7 @@ class TokenManager:
         return self.stop
 
     def stop(self):
+        self._generation += 1
         if self._init_timer is not None:
             self._init_timer.cancel()
         if self._next_timer is not None:
@@ -248,6 +258,21 @@ class TokenManager:
                     raise
 
     def acquire_token(self, force_refresh=False) -> TokenResponse:
+        return self._acquire_token(force_refresh)
+
+    async def acquire_token_async(self, force_refresh=False) -> TokenResponse:
+        return await self._acquire_token_async(force_refresh)
+
+    def _acquire_token(
+        self, force_refresh: bool = False, generation: int | None = None
+    ) -> TokenResponse:
+        """
+        Request a token, and retry a ``RequestTokenErr`` as the retry policy says.
+
+        A renewal round passes its generation, so that it makes no further
+        attempt once the renewal has been stopped or started again. The last
+        error is raised instead.
+        """
         retries = 0
         while True:
             try:
@@ -259,8 +284,19 @@ class TokenManager:
                     raise
                 retries += 1
                 sleep(retry_policy.get_delay_in_ms() / 1000)
+                if generation is not None and generation != self._generation:
+                    raise
 
-    async def acquire_token_async(self, force_refresh=False) -> TokenResponse:
+    async def _acquire_token_async(
+        self, force_refresh: bool = False, generation: int | None = None
+    ) -> TokenResponse:
+        """
+        Request a token, and retry a ``RequestTokenErr`` as the retry policy says.
+
+        A renewal round passes its generation, so that it makes no further
+        attempt once the renewal has been stopped or started again. The last
+        error is raised instead.
+        """
         retries = 0
         while True:
             try:
@@ -272,6 +308,8 @@ class TokenManager:
                     raise
                 retries += 1
                 await asyncio.sleep(retry_policy.get_delay_in_ms() / 1000)
+                if generation is not None and generation != self._generation:
+                    raise
 
     def _calculate_renewal_delay(self, expire_date: float, issue_date: float) -> float:
         delay_for_lower_refresh = self._delay_for_lower_refresh(expire_date)
@@ -308,8 +346,8 @@ class TokenManager:
         """
         Return the wait, in seconds, before the renewal round after a failed one.
 
-        The wait backs off exponentially, with jitter, from the retry policy's
-        delay, as failed rounds add up.
+        The wait backs off exponentially, with jitter, from
+        ``_RENEWAL_RETRY_BASE_DELAY_S``, as failed rounds add up.
         It is at most the time left until the last renewed token expires, so a
         retry runs while open connections can still be re-authenticated.
         That limit never goes below ``_RENEWAL_RETRY_MIN_MAX_DELAY_S``, so the
@@ -327,17 +365,11 @@ class TokenManager:
             if time_left > 0:
                 cap = min(cap, max(time_left, _RENEWAL_RETRY_MIN_MAX_DELAY_S))
 
-        # TODO: in the next major release, stop deriving the base from the retry
-        # policy's delay between token requests, which is only a few milliseconds
-        # by default, and change the default.
-        base = self._config.get_retry_policy().get_delay_in_ms() / 1000
-        if base <= 0:
-            # A zero base would retry without any wait
-            base = DEFAULT_BASE
-
         failures = self._renewal_failures
         self._renewal_failures += 1
-        return ExponentialWithJitterBackoff(cap=cap, base=base).compute(failures)
+        return ExponentialWithJitterBackoff(
+            cap=cap, base=_RENEWAL_RETRY_BASE_DELAY_S
+        ).compute(failures)
 
     def _on_renewal_error(self, error: Exception) -> None:
         """Pass a renewal error to the listener, and log one the listener raises."""
@@ -361,7 +393,7 @@ class TokenManager:
             # every error by design
             logger.debug("Token renewal error callback failed", exc_info=True)
 
-    def _renew_token(self, skip_initial: bool = False):
+    def _renew_token(self, generation: int, skip_initial: bool = False):
         """
         Task to renew token from identity provider.
         Schedules renewal tasks based on token TTL.
@@ -369,22 +401,31 @@ class TokenManager:
         A round that cannot get a valid token is retried with backoff, see
         ``_renewal_retry_delay``. Every failed round is logged and passed to the
         listener's ``on_error``.
+        A round scheduled before the last start or stop returns without changing
+        anything.
         """
 
+        if generation != self._generation:
+            return
+
         try:
-            token_res = self.acquire_token(force_refresh=True)
+            token_res = self._acquire_token(force_refresh=True, generation=generation)
             if token_res.get_token().is_expired():
                 raise TokenRenewalErr("Requested token is expired")
         except Exception as e:
+            if generation != self._generation:
+                return
             delay = self._renewal_retry_delay()
             loop = asyncio.get_running_loop()
-            self._next_timer = loop.call_later(delay, self._renew_token)
+            self._next_timer = loop.call_later(delay, self._renew_token, generation)
             logger.warning(
-                f"Token renewal failed, next attempt in {delay} seconds: {e!r}"
+                f"Token renewal failed, next attempt in {delay:.3f} seconds: {e!r}"
             )
             self._on_renewal_error(e)
             return
 
+        if generation != self._generation:
+            return
         self._renewal_failures = 0
         self._renewed_token_expires_at_ms = token_res.get_token().get_expires_at_ms()
 
@@ -406,10 +447,13 @@ class TokenManager:
                     self._listener.on_next(token_res.get_token())
                 except Exception as e:
                     callback_error = e
+                # The callback may have stopped the renewal
+                if generation != self._generation:
+                    return
 
             if delay > 0:
                 loop = asyncio.get_running_loop()
-                self._next_timer = loop.call_later(delay, self._renew_token)
+                self._next_timer = loop.call_later(delay, self._renew_token, generation)
                 logger.info(f"Next token renewal scheduled in {delay} seconds")
 
             if callback_error is not None:
@@ -421,7 +465,10 @@ class TokenManager:
             self._on_renewal_error(e)
 
     async def _renew_token_async(
-        self, skip_initial: bool = False, init_event: asyncio.Event = None
+        self,
+        generation: int,
+        skip_initial: bool = False,
+        init_event: asyncio.Event | None = None,
     ):
         """
         Async task to renew tokens from identity provider.
@@ -430,24 +477,37 @@ class TokenManager:
         A round that cannot get a valid token is retried with backoff, see
         ``_renewal_retry_delay``. Every failed round is logged and passed to the
         listener's ``on_error``.
+        A round scheduled before the last start or stop returns without changing
+        anything.
         """
 
         try:
+            if generation != self._generation:
+                return
+
             try:
-                token_res = await self.acquire_token_async(force_refresh=True)
+                token_res = await self._acquire_token_async(
+                    force_refresh=True, generation=generation
+                )
                 if token_res.get_token().is_expired():
                     raise TokenRenewalErr("Requested token is expired")
             except Exception as e:
+                if generation != self._generation:
+                    return
                 delay = self._renewal_retry_delay()
                 loop = asyncio.get_running_loop()
-                wrapped = _async_to_sync_wrapper(loop, self._renew_token_async)
+                wrapped = _async_to_sync_wrapper(
+                    loop, self._renew_token_async, generation
+                )
                 self._next_timer = loop.call_later(delay, wrapped)
                 logger.warning(
-                    f"Token renewal failed, next attempt in {delay} seconds: {e!r}"
+                    f"Token renewal failed, next attempt in {delay:.3f} seconds: {e!r}"
                 )
                 await self._on_renewal_error_async(e)
                 return
 
+            if generation != self._generation:
+                return
             self._renewal_failures = 0
             self._renewed_token_expires_at_ms = (
                 token_res.get_token().get_expires_at_ms()
@@ -472,10 +532,15 @@ class TokenManager:
                         await self._listener.on_next(token_res.get_token())
                     except Exception as e:
                         callback_error = e
+                    # The callback may have stopped the renewal
+                    if generation != self._generation:
+                        return
 
                 if delay > 0:
                     loop = asyncio.get_running_loop()
-                    wrapped = _async_to_sync_wrapper(loop, self._renew_token_async)
+                    wrapped = _async_to_sync_wrapper(
+                        loop, self._renew_token_async, generation
+                    )
                     logger.info(f"Next token renewal scheduled in {delay} seconds")
                     self._next_timer = loop.call_later(delay, wrapped)
 

@@ -11,6 +11,7 @@ from redis.auth.err import RequestTokenErr, TokenRenewalErr
 from redis.auth.idp import IdentityProviderInterface
 from redis.auth.token import SimpleToken
 from redis.auth.token_manager import (
+    _RENEWAL_RETRY_BASE_DELAY_S,
     _RENEWAL_RETRY_MAX_DELAY_S,
     _RENEWAL_RETRY_MIN_MAX_DELAY_S,
     CredentialsListener,
@@ -52,6 +53,11 @@ def sync_token_manager():
 def _delay_renewal_retries(monkeypatch):
     """Schedule the retry after a failed renewal round too late to run in a test."""
     monkeypatch.setattr(TokenManager, "_renewal_retry_delay", lambda self: 60)
+
+
+def _speed_up_renewal_retries(monkeypatch):
+    """Make the backoff after a failed renewal round short enough for a test."""
+    monkeypatch.setattr("redis.auth.token_manager._RENEWAL_RETRY_BASE_DELAY_S", 0.001)
 
 
 def _token(ttl_ms):
@@ -1194,7 +1200,8 @@ class TestTokenManager:
         assert mock_provider.request_token.call_count == 6
 
     @pytest.mark.parametrize("failure", ["request_error", "expired_token"])
-    def test_renewal_retries_after_failed_round(self, failure, caplog):
+    def test_renewal_retries_after_failed_round(self, failure, caplog, monkeypatch):
+        _speed_up_renewal_retries(monkeypatch)
         valid = _token(60000)
         mock_provider = Mock(spec=IdentityProviderInterface)
         mock_provider.request_token.side_effect = [
@@ -1230,7 +1237,10 @@ class TestTokenManager:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("failure", ["request_error", "expired_token"])
-    async def test_async_renewal_retries_after_failed_round(self, failure, caplog):
+    async def test_async_renewal_retries_after_failed_round(
+        self, failure, caplog, monkeypatch
+    ):
+        _speed_up_renewal_retries(monkeypatch)
         valid = _token(60000)
         mock_provider = Mock(spec=IdentityProviderInterface)
         mock_provider.request_token.side_effect = [
@@ -1265,7 +1275,10 @@ class TestTokenManager:
         assert mgr._renewal_failures == 0
 
     @pytest.mark.parametrize("on_error", ["raises", "missing"])
-    def test_renewal_retries_when_on_error_raises_or_is_missing(self, on_error, caplog):
+    def test_renewal_retries_when_on_error_raises_or_is_missing(
+        self, on_error, caplog, monkeypatch
+    ):
+        _speed_up_renewal_retries(monkeypatch)
         valid = _token(60000)
         mock_provider = Mock(spec=IdentityProviderInterface)
         mock_provider.request_token.side_effect = [RequestTokenErr("fail"), valid]
@@ -1293,8 +1306,9 @@ class TestTokenManager:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("on_error", ["raises", "missing"])
     async def test_async_renewal_retries_when_on_error_raises_or_is_missing(
-        self, on_error, caplog
+        self, on_error, caplog, monkeypatch
     ):
+        _speed_up_renewal_retries(monkeypatch)
         valid = _token(60000)
         mock_provider = Mock(spec=IdentityProviderInterface)
         mock_provider.request_token.side_effect = [RequestTokenErr("fail"), valid]
@@ -1329,9 +1343,13 @@ class TestTokenManager:
         config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(3, 10))
         mgr = TokenManager(Mock(spec=IdentityProviderInterface), config)
 
-        # No token renewed yet: back off from the retry policy's delay, up to the
-        # max
-        assert [mgr._renewal_retry_delay() for _ in range(3)] == [0.01, 0.02, 0.04]
+        # No token renewed yet: back off from the base delay, up to the max
+        base = _RENEWAL_RETRY_BASE_DELAY_S
+        assert [mgr._renewal_retry_delay() for _ in range(3)] == [
+            base,
+            2 * base,
+            4 * base,
+        ]
         mgr._renewal_failures = 100
         assert mgr._renewal_retry_delay() == _RENEWAL_RETRY_MAX_DELAY_S
 
@@ -1394,11 +1412,231 @@ class TestTokenManager:
 
         assert seen == [(0, None)]
 
-    def test_renewal_retry_delay_waits_with_a_zero_retry_policy_delay(
-        self, monkeypatch
-    ):
-        monkeypatch.setattr(redis.backoff, "random", Mock(random=Mock(return_value=1)))
-        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(3, 0))
-        mgr = TokenManager(Mock(spec=IdentityProviderInterface), config)
+    def test_callback_error_with_raising_on_error_is_logged(self, caplog):
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.return_value = _token(60000)
+        listener = CredentialsListener()
+        listener.on_next = Mock(side_effect=RuntimeError("re-auth failed"))
+        listener.on_error = Mock(side_effect=RuntimeError("listener failed"))
 
-        assert mgr._renewal_retry_delay() == redis.backoff.DEFAULT_BASE
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(0, 1))
+        mgr = TokenManager(mock_provider, config)
+        with caplog.at_level(logging.DEBUG, logger="redis.auth.token_manager"):
+            mgr.start(listener)
+            try:
+                # The next renewal is still scheduled
+                assert not mgr._next_timer.cancelled()
+            finally:
+                mgr.stop()
+
+        listener.on_error.assert_called_once()
+        assert isinstance(listener.on_error.call_args.args[0], TokenRenewalErr)
+        assert "Token renewal failed: " in caplog.text
+        assert "Token renewal error callback failed" in caplog.text
+        assert mgr._next_timer.cancelled()
+
+    @pytest.mark.asyncio
+    async def test_async_callback_error_with_raising_on_error_is_logged(self, caplog):
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.return_value = _token(60000)
+        listener = CredentialsListener()
+        listener.on_next = AsyncMock(side_effect=RuntimeError("re-auth failed"))
+        listener.on_error = AsyncMock(side_effect=RuntimeError("listener failed"))
+
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(0, 1))
+        mgr = TokenManager(mock_provider, config)
+        with caplog.at_level(logging.DEBUG, logger="redis.auth.token_manager"):
+            await mgr.start_async(listener, block_for_initial=True)
+            try:
+                # The next renewal is still scheduled
+                assert not mgr._next_timer.cancelled()
+            finally:
+                mgr.stop()
+
+        listener.on_error.assert_awaited_once()
+        assert isinstance(listener.on_error.call_args.args[0], TokenRenewalErr)
+        assert "Token renewal failed: " in caplog.text
+        assert "Token renewal error callback failed" in caplog.text
+        assert mgr._next_timer.cancelled()
+
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("held_request", ["fails", "succeeds"])
+    def test_round_in_flight_during_restart_changes_nothing(self, held_request):
+        requesting = threading.Event()
+        resume = threading.Event()
+        first_thread = None
+        restart_token = _token(60000)
+
+        def request_token(force_refresh=False):
+            nonlocal first_thread
+            if first_thread is None:
+                # The first start: the next round runs after 50 ms
+                first_thread = threading.current_thread()
+                return _token(1000)
+            if threading.current_thread() is first_thread:
+                # That next round is still waiting for its token at the restart
+                requesting.set()
+                assert resume.wait(timeout=5)
+                if held_request == "fails":
+                    raise RequestTokenErr("down")
+                return _token(60000)
+            return restart_token
+
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = request_token
+        first_listener = CredentialsListener()
+        first_listener.on_next = Mock()
+        first_listener.on_error = Mock()
+        listener = CredentialsListener()
+        listener.on_next = Mock()
+        listener.on_error = Mock()
+
+        config = TokenManagerConfig(0.05, 0, 1000, RetryPolicy(1, 1))
+        mgr = TokenManager(mock_provider, config)
+        mgr.start(first_listener, skip_initial=True)
+        try:
+            assert requesting.wait(timeout=5)
+            mgr.start(listener, skip_initial=True)
+            resume.set()
+            # The round of the first start ends after the restart, and its loop
+            # then stops
+            first_thread.join(timeout=5)
+            assert not first_thread.is_alive()
+
+            assert mock_provider.request_token.call_count == 3
+            first_listener.on_next.assert_not_called()
+            first_listener.on_error.assert_not_called()
+            listener.on_next.assert_not_called()
+            listener.on_error.assert_not_called()
+            assert mgr._renewal_failures == 0
+            assert mgr._renewed_token_expires_at_ms == (
+                restart_token.get_expires_at_ms()
+            )
+            assert not mgr._next_timer.cancelled()
+        finally:
+            resume.set()
+            mgr.stop()
+
+        assert mgr._next_timer.cancelled()
+
+    @pytest.mark.timeout(10)
+    def test_round_stopped_between_attempts_makes_no_more_requests(self, monkeypatch):
+        retrying = threading.Event()
+        resume = threading.Event()
+        first_thread = None
+
+        def request_token(force_refresh=False):
+            nonlocal first_thread
+            if first_thread is None:
+                # The first start: the next round runs after 50 ms
+                first_thread = threading.current_thread()
+                return _token(1000)
+            raise RequestTokenErr("down")
+
+        def hold_retry(seconds):
+            # The failed round waits before its next attempt until the stop
+            retrying.set()
+            assert resume.wait(timeout=5)
+
+        monkeypatch.setattr("redis.auth.token_manager.sleep", hold_retry)
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = request_token
+        listener = CredentialsListener()
+        listener.on_next = Mock()
+        listener.on_error = Mock()
+
+        config = TokenManagerConfig(0.05, 0, 1000, RetryPolicy(3, 200))
+        mgr = TokenManager(mock_provider, config)
+        mgr.start(listener, skip_initial=True)
+        try:
+            assert retrying.wait(timeout=5)
+            mgr.stop()
+            resume.set()
+            first_thread.join(timeout=5)
+            assert not first_thread.is_alive()
+
+            assert mock_provider.request_token.call_count == 2
+            listener.on_error.assert_not_called()
+            assert mgr._renewal_failures == 0
+        finally:
+            resume.set()
+            mgr.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(10)
+    @pytest.mark.parametrize("restart", [False, True])
+    async def test_async_round_in_flight_during_stop_changes_nothing(
+        self, restart, monkeypatch
+    ):
+        _speed_up_renewal_retries(monkeypatch)
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        # The first round fails, and waits before its second attempt. A restart
+        # gets a token in between.
+        restart_tokens = [_token(60000)] if restart else []
+        mock_provider.request_token.side_effect = (
+            [RequestTokenErr("down")]
+            + restart_tokens
+            + [_token(60000)]
+            + [RequestTokenErr("down")] * 50
+        )
+        first_listener = CredentialsListener()
+        first_listener.on_next = AsyncMock()
+        first_listener.on_error = AsyncMock()
+        listener = CredentialsListener()
+        listener.on_next = AsyncMock()
+        listener.on_error = AsyncMock()
+
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(1, 200))
+        mgr = TokenManager(mock_provider, config)
+        await mgr.start_async(first_listener)
+        try:
+            while mock_provider.request_token.call_count < 1:
+                await asyncio.sleep(0.005)
+            mgr.stop()
+            if restart:
+                await mgr.start_async(listener, block_for_initial=True)
+                listener.on_next.assert_awaited_once()
+            # The first round ends after the stop without a second attempt.
+            # Retries or a next renewal would follow.
+            await asyncio.sleep(0.4)
+
+            expected_requests = 2 if restart else 1
+            assert mock_provider.request_token.call_count == expected_requests
+            first_listener.on_next.assert_not_awaited()
+            first_listener.on_error.assert_not_awaited()
+            assert listener.on_next.await_count == (1 if restart else 0)
+            listener.on_error.assert_not_awaited()
+            assert mgr._renewal_failures == 0
+            if not restart:
+                assert mgr._next_timer is None
+        finally:
+            mgr.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(10)
+    async def test_async_restart_without_stop_ends_the_earlier_start(self):
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.return_value = _token(60000)
+        first_listener = CredentialsListener()
+        first_listener.on_next = AsyncMock()
+        first_listener.on_error = AsyncMock()
+        listener = CredentialsListener()
+        listener.on_next = AsyncMock()
+        listener.on_error = AsyncMock()
+
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(0, 1))
+        mgr = TokenManager(mock_provider, config)
+        # The first round of the first start is still pending at the restart
+        await mgr.start_async(first_listener, initial_delay_in_ms=50)
+        try:
+            await mgr.start_async(listener, block_for_initial=True)
+            # The pending round of the first start runs
+            await asyncio.sleep(0.2)
+
+            assert mock_provider.request_token.call_count == 1
+            first_listener.on_next.assert_not_awaited()
+            first_listener.on_error.assert_not_awaited()
+            listener.on_next.assert_awaited_once()
+            listener.on_error.assert_not_awaited()
+        finally:
+            mgr.stop()

@@ -15,7 +15,7 @@ from redis.auth.token_credential_provider import (
     TokenCredentialProvider,
     claim_credentials_mapper,
 )
-from redis.auth.token_manager import RetryPolicy, TokenManagerConfig
+from redis.auth.token_manager import RetryPolicy, TokenManager, TokenManagerConfig
 from redis.backoff import NoBackoff
 from redis.credentials import StreamingCredentialProvider
 from redis.retry import Retry
@@ -94,6 +94,16 @@ async def wait_until_async(condition, timeout=5.0):
     while not condition():
         assert time.monotonic() < deadline, "condition not met in time"
         await asyncio.sleep(0.005)
+
+
+def delay_renewal_retries(monkeypatch):
+    """Schedule the retry after a failed renewal round too late to run in a test."""
+    monkeypatch.setattr(TokenManager, "_renewal_retry_delay", lambda self: 60)
+
+
+def speed_up_renewal_retries(monkeypatch):
+    """Make the backoff after a failed renewal round short enough for a test."""
+    monkeypatch.setattr("redis.auth.token_manager._RENEWAL_RETRY_BASE_DELAY_S", 0.001)
 
 
 @pytest.mark.fixed_client
@@ -315,7 +325,10 @@ class TestTokenCredentialProvider:
         assert await provider.get_credentials_async() == ("user", "token-3")
 
     @pytest.mark.timeout(10)
-    def test_failed_renewal_reaches_the_error_callback(self, make_provider):
+    def test_failed_renewal_reaches_the_error_callback(
+        self, make_provider, monkeypatch
+    ):
+        delay_renewal_retries(monkeypatch)
         error = RequestTokenErr("identity provider is down")
         identity_provider = FakeIdentityProvider(
             ttls_ms=(SHORT_TTL_MS,), errors={3: error}
@@ -334,7 +347,10 @@ class TestTokenCredentialProvider:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(10)
-    async def test_failed_renewal_reaches_the_error_callback_async(self, make_provider):
+    async def test_failed_renewal_reaches_the_error_callback_async(
+        self, make_provider, monkeypatch
+    ):
+        delay_renewal_retries(monkeypatch)
         error = RequestTokenErr("identity provider is down")
         identity_provider = FakeIdentityProvider(
             ttls_ms=(SHORT_TTL_MS,), errors={3: error}
@@ -412,10 +428,12 @@ class TestTokenCredentialProvider:
 
     @pytest.mark.timeout(10)
     def test_expired_token_is_replaced_and_the_renewal_starts_again(
-        self, make_provider
+        self, make_provider, monkeypatch
     ):
-        # The token manager stops renewing once a request fails, here the
-        # one it makes when it starts
+        # The renewal does not recover before the token expires: the request
+        # the token manager makes when it starts fails, and the retry comes
+        # too late
+        delay_renewal_retries(monkeypatch)
         identity_provider = FakeIdentityProvider(
             ttls_ms=(50, LONG_TTL_MS), errors={2: RequestTokenErr("down")}
         )
@@ -433,8 +451,9 @@ class TestTokenCredentialProvider:
     @pytest.mark.asyncio
     @pytest.mark.timeout(10)
     async def test_expired_token_is_replaced_and_the_renewal_starts_again_async(
-        self, make_provider
+        self, make_provider, monkeypatch
     ):
+        delay_renewal_retries(monkeypatch)
         identity_provider = FakeIdentityProvider(
             ttls_ms=(50, LONG_TTL_MS), errors={2: RequestTokenErr("down")}
         )
@@ -449,6 +468,50 @@ class TestTokenCredentialProvider:
         assert await provider.get_credentials_async() == ("user", "token-3")
         await wait_until_async(lambda: len(identity_provider.requests) == 4)
         assert identity_provider.requests == [True, True, True, True]
+
+    @pytest.mark.timeout(10)
+    def test_failed_renewal_is_retried_without_a_new_login(
+        self, make_provider, monkeypatch
+    ):
+        speed_up_renewal_retries(monkeypatch)
+        error = RequestTokenErr("down")
+        # The request the token manager makes when it starts fails
+        identity_provider = FakeIdentityProvider(errors={2: error})
+        provider = make_provider(identity_provider)
+        on_next = Mock()
+        on_error = Mock()
+        provider.on_next(on_next)
+        provider.on_error(on_error)
+
+        assert provider.get_credentials() == ("user", "token-1")
+        wait_until(lambda: on_next.called)
+
+        on_error.assert_called_once_with(error)
+        on_next.assert_called_once_with(("user", "token-3"))
+        assert provider.get_credentials() == ("user", "token-3")
+        assert identity_provider.requests == [True, True, True]
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(10)
+    async def test_failed_renewal_is_retried_without_a_new_login_async(
+        self, make_provider, monkeypatch
+    ):
+        speed_up_renewal_retries(monkeypatch)
+        error = RequestTokenErr("down")
+        identity_provider = FakeIdentityProvider(errors={2: error})
+        provider = make_provider(identity_provider)
+        on_next = AsyncMock()
+        on_error = AsyncMock()
+        provider.on_next(on_next)
+        provider.on_error(on_error)
+
+        assert await provider.get_credentials_async() == ("user", "token-1")
+        await wait_until_async(lambda: on_next.await_count)
+
+        on_error.assert_awaited_once_with(error)
+        on_next.assert_awaited_once_with(("user", "token-3"))
+        assert await provider.get_credentials_async() == ("user", "token-3")
+        assert identity_provider.requests == [True, True, True]
 
     def test_stop_forgets_the_token_and_the_next_call_starts_again(self, make_provider):
         identity_provider = FakeIdentityProvider()
