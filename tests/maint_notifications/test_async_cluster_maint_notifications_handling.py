@@ -646,15 +646,11 @@ class TestAsyncClusterMaintNotificationsHandling(
         assert new_node is not None
 
     async def test_smigrated_resets_relaxed_timeout_on_migrating_node(self):
-        """The relaxed timeout is reverted once the migrating node's connection
-        goes through a reconnect.
+        """The relaxed timeout is reverted by the SMIGRATED the connection reads.
 
-        SMIGRATING relaxes the timeout on the connection that processes it. In
-        the async client the relaxation is not reverted inline from the push
-        handler; instead it is rolled back when the connection reconnects (on
-        disconnect). The migrating node stays in the topology here, so we consume
-        its connections and force them through a reconnect, then assert the
-        relaxed timeout has been reset to the default.
+        SMIGRATING relaxes the timeout on the connection that processes it, and
+        the SMIGRATED that connection processes reverts it, as on the sync
+        client. The migrating node keeps some slots, so it stays in the topology.
         """
         await self._warm_up_connection_pools(self.cluster, created_connections_count=1)
 
@@ -684,20 +680,67 @@ class TestAsyncClusterMaintNotificationsHandling(
         await self.cluster.set("anyprefix:{3}:k", "VAL")
         await self._drain_maint_notification_tasks(self.cluster)
 
-        # Node 1 keeps some slots, so it stays in the topology. Consume its
-        # connections and force them through a reconnect - the disconnect reverts
-        # the maintenance relaxation (socket timeout and maintenance state are
-        # restored to the defaults).
         node_1 = self.cluster.nodes_manager.get_node(
             host=NODE_IP_PROXY, port=NODE_PORT_1
         )
         assert node_1 is not None
-        for conn in _node_all_connections(node_1):
-            await conn.disconnect()
-        # Reconnect on next use.
-        await self.cluster.set("anyprefix:{3}:k", "VAL")
+        assert node_1 in self.cluster.nodes_manager.nodes_cache.values()
+        self._validate_connections_states(
+            self.cluster,
+            [
+                ConnectionStateExpectation(
+                    NODE_PORT_1,
+                    changed_connections_count=0,
+                ),
+            ],
+        )
 
-        # After the reconnect the relaxed timeout is reset to the default.
+    async def test_smigrated_resets_relaxed_timeout_on_node_outside_migration(self):
+        """A node the SMIGRATED does not name gets its relaxed timeout reverted.
+
+        The server can send SMIGRATING on the connections of every node, while
+        the SMIGRATED names only the nodes that gave and got the slots. The
+        topology refresh keeps the connections of the other nodes and marks none
+        of them for reconnect, so the SMIGRATED their connection reads is what
+        reverts the relaxation.
+        """
+        await self._warm_up_connection_pools(self.cluster, created_connections_count=1)
+
+        self.proxy_helper.send_notification(
+            RespTranslator.oss_maint_notification_to_resp("SMIGRATING 12 7000-7999")
+        )
+        # Read the SMIGRATING on the connection of node 1.
+        await self.cluster.set("anyprefix:{3}:k", "VAL")
+        self._validate_connections_states(
+            self.cluster,
+            [
+                ConnectionStateExpectation(
+                    NODE_PORT_1,
+                    changed_connections_count=1,
+                    state=MaintenanceState.MAINTENANCE,
+                    relaxed_timeout=self.config.relaxed_timeout,
+                ),
+            ],
+        )
+
+        self.proxy_helper.send_notification(
+            RespTranslator.oss_maint_notification_to_resp(
+                f"SMIGRATED 13 {NODE_IP_PROXY}:{NODE_PORT_2} "
+                f"{NODE_IP_PROXY}:{NODE_PORT_3} 7000-7999"
+            )
+        )
+        # Read the SMIGRATED on the connection of node 1.
+        await self.cluster.set("anyprefix:{3}:k", "VAL")
+        await self._drain_maint_notification_tasks(self.cluster)
+
+        node_1 = self.cluster.nodes_manager.get_node(
+            host=NODE_IP_PROXY, port=NODE_PORT_1
+        )
+        assert node_1 is not None
+        # Nothing replaced the connection: the SMIGRATED it read reverted it.
+        for conn in _node_all_connections(node_1):
+            assert conn.is_connected
+            assert not conn.should_reconnect()
         self._validate_connections_states(
             self.cluster,
             [
@@ -724,7 +767,9 @@ class TestAsyncClusterMaintNotificationsHandling(
             MAINTENANCE / with a relaxed timeout;
           * the replaced node's connections were cleaned up (each is either
             disconnected or marked for reconnect, so none can serve a command
-            with the stale relaxed timeout).
+            with the stale relaxed timeout);
+          * the commands parser, which asks its node for the keys of commands
+            like XREAD, asks a node of the new topology, not the replaced one.
         """
         await self._warm_up_connection_pools(self.cluster, created_connections_count=3)
 
@@ -734,6 +779,9 @@ class TestAsyncClusterMaintNotificationsHandling(
         )
         assert removed_node is not None
         assert len(_node_all_connections(removed_node)) == 3
+        # The startup nodes keep their order, so the parser asks the node that
+        # the SMIGRATED below replaces.
+        assert self.cluster.commands_parser.node is removed_node
 
         # 1) SMIGRATING relaxes a connection on NODE_PORT_1 (the migrating source).
         self.proxy_helper.send_notification(
@@ -801,3 +849,8 @@ class TestAsyncClusterMaintNotificationsHandling(
         # none can be reused with the stale relaxed timeout.
         for conn in _node_all_connections(removed_node):
             assert (not conn.is_connected) or conn.should_reconnect()
+
+        # The commands parser follows the topology refresh to the new default
+        # node.
+        assert self.cluster.commands_parser.node is self.cluster.get_default_node()
+        assert self.cluster.commands_parser.node is not removed_node

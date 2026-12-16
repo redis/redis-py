@@ -15,7 +15,10 @@ from redis.cluster import RedisCluster
 from redis.commands.metadata import (
     _DEFAULT_KEYED_METADATA,
     _DEFAULT_KEYLESS_METADATA,
+    _BLOCK_TIME_ARGUMENTS,
+    _BLOCK_TIME_SPECS,
     _MEMO_MAX_ENTRIES,
+    _block_time_seconds,
     _is_replica_safe,
     _is_trackable_read,
     _METADATA_BY_REQUEST_POLICY,
@@ -2216,12 +2219,11 @@ class TestStaticMetadataAgainstServer:
 
         A command the table carries must keep the table's verdict, so a server that starts
         reporting something the table contradicts cannot silently change what is cached. The
-        broadening is pinned by size rather than command by command, because it is dominated by
-        module surfaces whose metadata moves with the module version rather than with this
-        client - a count still moves when the image does, but it moves visibly, which is the
-        point. Regenerate it by printing ``sorted(eligible - allow_list)`` here.
+        commands the fallback adds are not pinned: they come from the server's own metadata,
+        which changes with every server and module build, released or not.
         """
-        chain = StaticMetadataResolver().with_fallback(
+        static_resolver = StaticMetadataResolver()
+        chain = static_resolver.with_fallback(
             DynamicMetadataResolver(
                 _load_commands_metadata_cache(CommandsParser(stack_r))
             )
@@ -2229,11 +2231,8 @@ class TestStaticMetadataAgainstServer:
         table_names = {resolver_name for _, _, resolver_name in static_table_names()}
         allow_list = {name.lower() for name in CacheConfig.DEFAULT_ALLOW_LIST}
 
-        eligible = {
-            name.lower()
-            for name in stack_r.command()
-            if chain.is_cacheable(name.lower())
-        }
+        command_names = {name.lower() for name in stack_r.command()}
+        eligible = {name for name in command_names if chain.is_cacheable(name)}
 
         # Nothing the allow-list carried is dropped beyond the three the server itself reports
         # as not cacheable.
@@ -2245,12 +2244,13 @@ class TestStaticMetadataAgainstServer:
         assert (eligible - allow_list) & table_names == {
             name.lower() for name in NEWLY_ELIGIBLE_VS_LEGACY_ALLOW_LIST
         }
-        # And it is exactly this large, so a server or module version that starts reporting a
-        # command as cacheable when it should not be surfaces here rather than silently
-        # broadening what an opt-in user caches. Measured against a Redis 8.11.240 stack
-        # build: 56 commands - core reads, the probabilistic, t-digest and timeseries read
-        # surfaces, and the vectorset reads.
-        assert len(eligible - allow_list) == 56
+        # Every command the table carries keeps the table's verdict, whatever the server
+        # reports for it.
+        for name in command_names & table_names:
+            assert chain.is_cacheable(name) is static_resolver.is_cacheable(name), name
+        # The fallback does broaden the surface: a core read and a module read the table does
+        # not carry are cacheable through it.
+        assert {"pfcount", "bf.exists"} <= eligible
         # And the commands the specification names stay out, whichever layer answers.
         for name in (
             "keys",
@@ -2286,3 +2286,71 @@ class TestStaticMetadataAgainstServer:
 
         # Unknown to the table and to the server.
         assert resolver.resolve("nosuchmodule.nosuchcommand") is None
+
+
+class TestBlockTime:
+    @pytest.mark.parametrize(
+        "args, expected",
+        [
+            (("BLPOP", "a", "b", 5), 5),
+            (("blpop", "a", 0), 0),
+            (("BRPOP", b"a", b"1.5"), 1.5),
+            (("brpop", b"a", 1), 1),
+            (("BRPOPLPUSH", "a", "b", 2), 2),
+            (("BLMOVE", "a", "b", "LEFT", "RIGHT", 2), 2),
+            (("BLMOVEM", "a", "b", "LEFT", "RIGHT", 3, "COUNT", 2, "OBO"), 3),
+            (("BZPOPMIN", "z", 0.5), 0.5),
+            (("BZPOPMAX", "z", 4), 4),
+            (("BLMPOP", 2, 2, "a", "b", "LEFT", "COUNT", 7), 2),
+            (("BZMPOP", 0.5, 1, "z", "MIN"), 0.5),
+            (("XREAD", "COUNT", 1, b"BLOCK", "2000", "STREAMS", "s", "$"), 2),
+            (("xread", b"block", b"500", b"STREAMS", b"s", b"$"), 0.5),
+            (("XREAD", "block", 0, "STREAMS", "s", "$"), 0),
+            (("XREADGROUP", "GROUP", "g", "c", "BLOCK", 1500, "STREAMS", "s"), 1.5),
+            (("WAIT", 1, 1500), 1.5),
+            (("WAITAOF", 0, 1, 250), 0.25),
+        ],
+    )
+    def test_block_time_seconds(self, args, expected):
+        assert _block_time_seconds(args) == pytest.approx(expected)
+
+    @pytest.mark.parametrize(
+        "args",
+        [
+            ("GET", "k"),
+            ("LPOP", "a"),
+            ("BLPOP",),
+            ("BLMOVEM", "a", "b"),
+            ("BLPOP", "a", "soon"),
+            ("BLPOP", "a", -1),
+            ("BLPOP", "a", "inf"),
+            ("BLPOP", "a", None),
+            # float() raises OverflowError for this one.
+            ("BLPOP", "a", 10**400),
+            # Only the upper and lower case spellings are looked up.
+            ("BLpop", "a", 1),
+            # XREAD carries a block time only with BLOCK, and only before STREAMS.
+            ("XREAD", "COUNT", 1, "STREAMS", "s", "$"),
+            ("XREAD", "STREAMS", "BLOCK", "0"),
+            ("XREAD", "BLOCK"),
+            # Group and consumer names are not options, even when they read BLOCK.
+            ("XREADGROUP", "GROUP", "BLOCK", "5", "STREAMS", "s", ">"),
+        ],
+    )
+    def test_no_block_time(self, args):
+        assert _block_time_seconds(args) is None
+
+    def test_group_name_block_does_not_hide_the_option(self):
+        args = ("XREADGROUP", "GROUP", "BLOCK", "5", "BLOCK", 100, "STREAMS", "s")
+        assert _block_time_seconds(args) == pytest.approx(0.1)
+
+    @pytest.mark.parametrize("name", sorted(_BLOCK_TIME_SPECS))
+    def test_every_spelling_is_a_key(self, name):
+        spec = _BLOCK_TIME_SPECS[name]
+        for spelling in (name, name.lower()):
+            assert _BLOCK_TIME_ARGUMENTS[spelling] == spec
+
+    def test_only_str_keys(self):
+        # An ASCII str and its bytes hash alike, so mixing them would make every
+        # lookup of a bytes name a BytesWarning under ``python -b``.
+        assert all(isinstance(key, str) for key in _BLOCK_TIME_ARGUMENTS)

@@ -34,8 +34,12 @@ list of names from :mod:`redis.exceptions` (for example
 ``redis://localhost?retry_on_error=ConnectionError,TimeoutError``).
 
 
-If no ``retry`` is provided, a default one is created with  :class:`~.ExponentialWithJitterBackoff` as backoff strategy
-and 3 retries.
+If no ``retry`` is provided to ``Redis(...)``, a default one is created with :class:`~.ExponentialWithJitterBackoff`
+as backoff strategy and 10 retries. This default only applies when ``Redis(...)`` creates the connection pool itself.
+A client created with ``Redis.from_url()`` or with a ``connection_pool`` uses the retry configuration of the pool.
+When the pool was created without ``retry``, its connections do not retry: they use ``Retry(NoBackoff(), 0)``,
+or ``Retry(NoBackoff(), 1)`` when ``retry_on_error`` is set.
+To configure retries for such a client, pass ``retry`` to ``Redis.from_url()`` or to the connection pool.
 
 
 Opt-in retryability checker
@@ -148,5 +152,13 @@ Let's consider the following example:
    shared by the whole client: the first command attempt that starts once the refresh
    is due runs it, whether that is the retry of this command or another command.
    Refreshes run at most once per ``topology_refresh_min_interval`` seconds (one second
-   by default), so a retry inside that interval still uses the current topology.
+   by default), so a retry inside that interval still uses the current topology. When
+   a refresh is running, run by another command or by an ``SMIGRATED`` notification, the
+   retry of a command that failed with a
+   connection error waits for it to end, at most ``topology_refresh_min_interval``
+   seconds, and routes by the topology it brings. A retry that goes to another node does
+   not wait for it, such as the retry of a command without keys, which goes to a random
+   primary, or of a read that ``load_balancing_strategy`` sends to the primary and the
+   replicas in turn, which can go to another node of the shard. A retry after a timeout
+   does not wait for it either.
 #. the cluster client waits as long as the backoff says and retries the command, until it either succeeds or the max number of retries is reached.

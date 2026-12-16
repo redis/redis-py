@@ -2,6 +2,7 @@ import copy
 import functools
 import ipaddress
 import logging
+import math
 import os
 import secrets
 import socket
@@ -54,16 +55,22 @@ from ._parsers import (
     _RESP2Parser,
     _RESP3Parser,
 )
-from .auth.token import TokenInterface
 from .backoff import NoBackoff
-from .credentials import CredentialProvider, UsernamePasswordCredentialProvider
+from .credentials import (
+    CredentialProvider,
+    ReAuthCredentialsT,
+    UsernamePasswordCredentialProvider,
+    _re_auth_args,
+)
 from .driver_info import DriverInfo, resolve_driver_info
 from .event import (
     AfterConnectionReleasedEvent,
     EventDispatcher,
     MaintenanceCompletedEvent,
+    _log_re_auth_failure,
 )
 from .exceptions import (
+    _AUTH_ERRORS,
     AuthenticationError,
     AuthenticationWrongNumberOfArgsError,
     ChildDeadlockedError,
@@ -93,6 +100,7 @@ from .observability.attributes import (
     CSCResult,
     get_pool_name,
 )
+from .observability.config import OTelConfig
 from .observability.metrics import CloseReason
 from .observability.recorder import (
     init_csc_items,
@@ -155,6 +163,27 @@ else:
 logger = logging.getLogger(__name__)
 
 
+def _is_not_auth_error(error: Exception) -> bool:
+    """``is_retryable`` checker that raises an auth error at once."""
+    return not isinstance(error, _AUTH_ERRORS)
+
+
+_BUILTIN_CONNECT_FUNC_ATTR = "_redis_py_builtin_connect_func"
+
+
+def _builtin_connect_func(connect_func: Callable) -> Callable:
+    """
+    Mark a ``redis_connect_func`` that runs only redis-py's own handshake.
+
+    That handshake reads every reply it causes, so after an auth error from
+    it the connection keeps its socket, as after the default handshake.
+    Unmarked functions, such as the ones users pass, disconnect as before.
+    """
+    marked = functools.partial(connect_func)
+    setattr(marked, _BUILTIN_CONNECT_FUNC_ATTR, True)
+    return marked
+
+
 def add_debug_log_for_connection_failure(
     connection: "AbstractConnection",
     error: BaseException,
@@ -177,6 +206,11 @@ def add_debug_log_for_connection_failure(
             f"details: {connection.extract_connection_details()}, "
             f"error: {error}",
         )
+
+
+# The longest timeout, in seconds, that a socket wait can hold: poll() takes a C int of
+# milliseconds. Above it, ``settimeout`` raises OverflowError or the wait is truncated.
+_MAX_SOCKET_TIMEOUT = (2**31 - 1) // 1000
 
 
 class HiredisRespSerializer:
@@ -254,6 +288,9 @@ class PythonRespSerializer:
 
 class ConnectionInterface:
     _resp2_fallback = False
+    # True while the handshake must run before the next use of the
+    # connection. Implementations that do not track it never need one.
+    _needs_auth = False
 
     @abstractmethod
     def repr_pieces(self):
@@ -313,6 +350,7 @@ class ConnectionInterface:
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error=True,
         push_request=False,
+        _block_time: Optional[float] = None,
     ):
         pass
 
@@ -330,7 +368,16 @@ class ConnectionInterface:
         pass
 
     @abstractmethod
-    def set_re_auth_token(self, token: TokenInterface | None):
+    def set_re_auth_token(self, token: ReAuthCredentialsT | None):
+        """
+        Set the credentials for the next ``re_auth()`` call, or clear them
+        with ``None``.
+
+        Args:
+            token: The value the streaming credential provider passed to its
+                callback: credentials as ``(password,)`` or
+                ``(username, password)``, or a token.
+        """
         pass
 
     @abstractmethod
@@ -627,6 +674,7 @@ class MaintNotificationsAbstractConnection:
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error=True,
         push_request=False,
+        _block_time: Optional[float] = None,
     ):
         pass
 
@@ -1003,7 +1051,7 @@ class MaintNotificationsAbstractConnection:
             # Changing the state from non-blocking to blocking in the middle of a read operation
             # will lead to a deadlock
             if conn_socket.gettimeout() != 0:
-                conn_socket.settimeout(timeout)
+                conn_socket.settimeout(self._timeout_past_block_end(timeout))
             # Deliberately outside the guard above. The parser caches this value
             # to restore after a per-call timeout override, so while a can_read
             # probe holds the socket at 0 the cache *is* the pending restore
@@ -1012,6 +1060,20 @@ class MaintNotificationsAbstractConnection:
             # instead would let the probe restore the pre-relaxation timeout and
             # lose a maintenance relaxation for the life of the connection.
             self.update_parser_timeout(timeout)
+
+    def _timeout_past_block_end(self, timeout: Optional[float]) -> Optional[float]:
+        """Return the socket timeout that keeps ``timeout`` past the end of a block.
+
+        Outside the reply to a blocking command this is ``timeout`` itself. During
+        one, the read may wait out the rest of the block before ``timeout`` starts. A
+        sum the socket can't hold is None, no deadline, so the block is not cut short.
+        """
+        block_end = getattr(self, "_read_block_end", None)
+        if block_end is None or timeout is None:
+            return timeout
+        socket_timeout = max(block_end - time.monotonic(), 0) + timeout
+        # Also taken for a block time of 0, whose block end is ``math.inf``.
+        return None if socket_timeout > _MAX_SOCKET_TIMEOUT else socket_timeout
 
     def update_parser_timeout(self, timeout: Optional[float] = None):
         parser = self._get_parser()
@@ -1097,6 +1159,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             OSSMaintNotificationsHandler
         ] = None,
         himport_registry: HImportRegistry | None = None,
+        otel_config: OTelConfig | None = None,
     ):
         """
         Initialize a new Connection.
@@ -1116,6 +1179,9 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             **Deprecated.** Use driver_info instead. Library name for CLIENT SETINFO.
         lib_version : str, optional
             **Deprecated.** Use driver_info instead. Library version for CLIENT SETINFO.
+        otel_config : OTelConfig, optional
+            Per-client OpenTelemetry configuration. Its custom attributes are added
+            to the metrics recorded for this connection.
         """
         if (username or password) and credential_provider is not None:
             raise DataError(
@@ -1128,6 +1194,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             self._event_dispatcher = EventDispatcher()
         else:
             self._event_dispatcher = event_dispatcher
+        self.otel_config = otel_config
         self.pid = os.getpid()
         self.db = db
         self.client_name = client_name
@@ -1170,10 +1237,18 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         self._resp2_fallback = False
         self._client_side_caching = False
         self._sock = None
+        # When the server stops blocking, on the ``time.monotonic()`` clock, while the
+        # reply to a blocking command is read: ``math.inf`` for a block time of 0, None
+        # when no such read is in flight. See read_response.
+        self._read_block_end: Optional[float] = None
+        # True until the handshake has run on the current socket. An auth
+        # error sets it again and keeps the socket, so the next use runs the
+        # whole handshake on that socket instead of opening a new one.
+        self._needs_auth = True
         self._socket_read_size = socket_read_size
         self._connect_callbacks = []
         self._buffer_cutoff = 6000
-        self._re_auth_token: Optional[TokenInterface] = None
+        self._re_auth_token: Optional[ReAuthCredentialsT] = None
         try:
             p = int(protocol)
             self._protocol_specified_explicitly = True
@@ -1288,13 +1363,23 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             lambda: self.connect_check_health(
                 check_health=True, retry_socket_connect=False
             ),
-            lambda error: self.disconnect(error),
+            self._on_connect_failure,
         )
+
+    def _on_connect_failure(self, error):
+        # An auth error keeps the socket: the retry runs the handshake again
+        # on it.
+        if not isinstance(error, _AUTH_ERRORS):
+            self.disconnect(error)
 
     def connect_check_health(
         self, check_health: bool = True, retry_socket_connect: bool = True
     ):
-        if self._sock:
+        if self._sock is not None:
+            if not self._needs_auth:
+                return
+            # An auth error kept this socket: run the handshake on it again.
+            self._handshake(check_health)
             return
         # Track actual retry attempts for error reporting
         actual_retry_attempts = [0]
@@ -1321,6 +1406,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
                 network_peer_port=self.port,
                 error_type=e,
                 retry_attempts=actual_retry_attempts[0],
+                otel_config=self.otel_config,
             )
             raise e
         except OSError as e:
@@ -1332,6 +1418,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
                 network_peer_port=getattr(self, "port", None),
                 error_type=conn_error,
                 retry_attempts=actual_retry_attempts[0],
+                otel_config=self.otel_config,
             )
             # Preserve the original OSError (with its errno) as the cause so
             # the retry policy can tell unrecoverable failures apart. Clear the
@@ -1343,16 +1430,45 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
                 conn_error = None
 
         self._sock = sock
-        # A new socket authenticates in the handshake below with current
-        # credentials, which replaces any AUTH deferred on the old one
+        self._handshake(check_health)
+
+    def _handshake(self, check_health: bool) -> None:
+        """
+        Run the handshake on the current socket, then the connect callbacks.
+
+        After an auth error raised by redis-py's own handshake, the socket
+        stays open and ``_needs_auth`` is set again, so the next use runs this
+        again on the same socket. That handshake reads every reply it causes.
+
+        Any other error disconnects. So does any error while a user
+        ``redis_connect_func`` runs, as before: its replies may not all be
+        read.
+        """
+        # The handshake authenticates with current credentials, which
+        # replaces any AUTH deferred on this socket
         self._re_auth_token = None
+        # Cleared before the handshake, not after it: the handshake's own
+        # commands must not start another handshake from send_packed_command
+        self._needs_auth = False
+        connect_func = self.redis_connect_func
         try:
-            if self.redis_connect_func is None:
+            if connect_func is None:
                 # Use the default on_connect function
                 self.on_connect_check_health(check_health=check_health)
             else:
                 # Use the passed function redis_connect_func
-                self.redis_connect_func(self)
+                connect_func(self)
+        except _AUTH_ERRORS:
+            # Keep the socket only after redis-py's own handshake, and only if
+            # no read has dropped it already
+            if self._sock is not None and (
+                connect_func is None
+                or getattr(connect_func, _BUILTIN_CONNECT_FUNC_ATTR, False)
+            ):
+                self._needs_auth = True
+            else:
+                self.disconnect()
+            raise
         except BaseException:
             # clean up after any error in on_connect, which includes whatever a
             # credential provider raises. A socket left in place reads as
@@ -1385,7 +1501,8 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         # himport_set must re-prepare on this connection. ``_himport_prepared`` maps
         # fieldset name -> the version prepared on the server; ``_himport_reconciled
         # _revision`` is the registry revision this connection last reconciled discards
-        # against. Both are reset on connect/disconnect since the session is gone.
+        # against. Both are reset when the connection is created and on disconnect,
+        # since the session is gone.
         self._himport_prepared: dict[str, int] = {}
         self._himport_reconciled_revision: int = 0
 
@@ -1466,8 +1583,9 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
 
     def on_connect_check_health(self, check_health: bool = True):
         "Initialize the connection, authenticate and select a database"
-        # A fresh socket is a new server session: no prepared HIMPORT fieldsets.
-        self._reset_himport_state()
+        # The HIMPORT tracking is not reset here. A new socket already starts
+        # with none, and after an auth error the kept session still holds its
+        # prepared fieldsets, which a later discard must find.
         self._parser.on_connect(self)
         parser = self._parser
 
@@ -1588,9 +1706,24 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
                 functools.partial(self._read_ok_or_raise, "Invalid Database")
             )
 
-        # Read the deferred replies in the order the commands were sent.
+        # Read the deferred replies in the order the commands were sent. Every
+        # reply is read before the first error is raised, so an auth error
+        # leaves the socket in sync and the socket can be kept.
+        first_error = None
         for read_and_validate_response in deferred_reads:
-            read_and_validate_response()
+            try:
+                read_and_validate_response()
+            except Exception as e:
+                if self._sock is None:
+                    # The read dropped the socket: nothing left to read
+                    raise
+                if first_error is None:
+                    first_error = e
+        if first_error is not None:
+            try:
+                raise first_error
+            finally:
+                first_error = None  # avoid creating ref cycles
 
     def disconnect(self, *args, **kwargs):
         "Disconnects from the Redis server"
@@ -1604,6 +1737,8 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
 
         conn_sock = self._sock
         self._sock = None
+        # A new socket needs the whole handshake
+        self._needs_auth = True
         # reset the reconnect flag
         self.reset_should_reconnect()
 
@@ -1639,15 +1774,18 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
                     network_peer_port=self.port,
                     error_type=error,
                     retry_attempts=failure_count,
+                    otel_config=self.otel_config,
                 )
 
             record_connection_closed(
                 close_reason=close_reason,
                 error_type=error,
+                otel_config=self.otel_config,
             )
         else:
             record_connection_closed(
                 close_reason=CloseReason.APPLICATION_CLOSE,
+                otel_config=self.otel_config,
             )
 
     def mark_for_reconnect(self):
@@ -1674,15 +1812,19 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
     def check_health(self):
         """Check the health of the connection with a PING/PONG"""
         if self.health_check_interval and time.monotonic() > self.next_health_check:
+            # An auth error is raised at once: it keeps the socket, and a
+            # retry here could start a handshake from inside a handshake.
+            # The caller's retry runs the handshake again.
             self.retry.call_with_retry(
                 self._send_ping,
                 self._ping_failed,
+                is_retryable=_is_not_auth_error,
                 with_failure_count=True,
             )
 
     def send_packed_command(self, command, check_health=True):
         """Send an already packed command to the Redis server"""
-        if not self._sock:
+        if self._sock is None or self._needs_auth:
             self.connect_check_health(check_health=False)
         # guard against health check recursion
         if check_health:
@@ -1733,7 +1875,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         # TODO: Rename this API; it detects pending data or dirty/closed
         # connection state, not only whether application data can be read.
         sock = self._sock
-        if not sock:
+        if not sock or self._needs_auth:
             self.connect()
 
         host_error = self._host_error()
@@ -1754,12 +1896,32 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error=True,
         push_request=False,
+        _block_time: Optional[float] = None,
     ):
-        """Read the response from a previously sent command"""
+        """Read the response from a previously sent command.
+
+        ``_block_time`` is internal: the block time, in seconds, of the blocking
+        command whose reply this is (#2807). The reply is then read with the block
+        time plus ``socket_timeout``, and without a deadline for a block time of 0.
+        """
 
         host_error = self._host_error()
 
+        block_deadline_armed = False
+
         try:
+            if _block_time is not None:
+                sock = self._sock
+                if sock is not None and self.socket_timeout is not None:
+                    # The deadline is armed on the socket, not passed to the parser
+                    # as a per-call timeout: the parser arms a per-call timeout
+                    # again before every recv, which would undo a relaxation
+                    # applied by a maintenance notification during the block.
+                    block_deadline_armed = True
+                    self._read_block_end = (
+                        time.monotonic() + _block_time if _block_time else math.inf
+                    )
+                    sock.settimeout(self._timeout_past_block_end(self.socket_timeout))
             if self.protocol in ["3", 3]:
                 response = self._parser.read_response(
                     disable_decoding=disable_decoding,
@@ -1791,6 +1953,12 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             raise ConnectionError(
                 f"Error while reading from {host_error} : {e.args}"
             ) from e
+        except _AUTH_ERRORS:
+            # The whole error reply was read, so the socket is in sync. Keep
+            # it, whatever disconnect_on_error says, and run the handshake
+            # again before its next use.
+            self._needs_auth = True
+            raise
         except UNRECOVERABLE_PARSE_ERRORS as e:
             # The parser failed partway through a reply, after the read cursor
             # had already passed bytes it cannot re-interpret. The rewind and
@@ -1811,6 +1979,10 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
                 add_debug_log_for_connection_failure(self, e, "reading response")
                 self.disconnect()
             raise
+        finally:
+            if block_deadline_armed:
+                self._read_block_end = None
+                self._restore_socket_timeout()
 
         if self.health_check_interval:
             self.next_health_check = time.monotonic() + self.health_check_interval
@@ -1821,6 +1993,18 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             finally:
                 del response  # avoid creating ref cycles
         return response
+
+    def _restore_socket_timeout(self) -> None:
+        """Arm ``socket_timeout`` on the socket again after a blocking read."""
+        sock = self._sock
+        if sock is None:
+            return
+        try:
+            sock.settimeout(self.socket_timeout)
+        except OSError:
+            # The socket was closed while the read was in flight. Whatever the
+            # read raised is the outcome to report.
+            pass
 
     def pack_command(self, *args):
         """Pack a series of arguments into the Redis protocol"""
@@ -1867,7 +2051,7 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
     def handshake_metadata(self, value: Union[Dict[bytes, bytes], Dict[str, str]]):
         self._handshake_metadata = value
 
-    def set_re_auth_token(self, token: TokenInterface | None):
+    def set_re_auth_token(self, token: ReAuthCredentialsT | None):
         self._re_auth_token = token
 
     def re_auth(self):
@@ -1878,13 +2062,20 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         connection opens a new socket, whose handshake authenticates with
         current credentials. A connection that is disconnected, or marked for
         reconnect, is skipped for that reason: the AUTH would go to a socket
-        that is about to be replaced. A token set while the AUTH is in flight
+        that is about to be replaced. A connection whose handshake must run
+        again after an auth error is skipped too: that handshake authenticates
+        with current credentials. A token set while the AUTH is in flight
         stays pending.
         """
         token = self._re_auth_token
-        if token is None or self._sock is None or self.should_reconnect():
+        if (
+            token is None
+            or self._sock is None
+            or self._needs_auth
+            or self.should_reconnect()
+        ):
             return
-        self.send_command("AUTH", token.try_get("oid"), token.get_value())
+        self.send_command("AUTH", *_re_auth_args(token))
         self.read_response()
         if self._re_auth_token is token:
             self._re_auth_token = None
@@ -2089,13 +2280,27 @@ _NO_PENDING_HIT = object()
 
 # A command name that does not start with one of these cannot be ``CLIENT`` or ``RESET``,
 # so ``_cache_owned_command`` rejects nearly every command before it allocates anything.
-_CLIENT_FIRST_CHARS = frozenset(("c", "C", b"c", b"C"))
-_RESET_FIRST_CHARS = frozenset(("r", "R", b"r", b"R"))
+# The ``str`` and ``bytes`` spellings live in separate sets: ``"c"`` and ``b"c"`` hash
+# equal, so one mixed set would compare ``str`` with ``bytes`` and raise
+# ``BytesWarning`` under ``python -bb``.
+_CLIENT_FIRST_CHARS = frozenset(("c", "C"))
+_CLIENT_FIRST_CHARS_BYTES = frozenset((b"c", b"C"))
+_RESET_FIRST_CHARS = frozenset(("r", "R"))
+_RESET_FIRST_CHARS_BYTES = frozenset((b"r", b"R"))
 # ``pack`` splits the command name on whitespace, so a name padded with it still reaches
 # the server as ``CLIENT ...`` or ``RESET``. It encodes a ``str`` name before splitting,
 # so ASCII whitespace is the only kind that splits.
-_WHITESPACE_CHARS = frozenset(
-    (*" \t\n\r\x0b\x0c", *(bytes((c,)) for c in b" \t\n\r\x0b\x0c"))
+_WHITESPACE_CHARS = frozenset(" \t\n\r\x0b\x0c")
+_WHITESPACE_CHARS_BYTES = frozenset(bytes((c,)) for c in b" \t\n\r\x0b\x0c")
+
+# Module-level first-character set tuples, one per spelling type, so
+# ``_cache_owned_command`` (which runs for every command on a cache-managed
+# connection) does not build a new tuple on every call.
+_STR_FIRST_CHAR_SETS = (_RESET_FIRST_CHARS, _CLIENT_FIRST_CHARS, _WHITESPACE_CHARS)
+_BYTES_FIRST_CHAR_SETS = (
+    _RESET_FIRST_CHARS_BYTES,
+    _CLIENT_FIRST_CHARS_BYTES,
+    _WHITESPACE_CHARS_BYTES,
 )
 
 # The ``CLIENT`` subcommands the cache owns. ``TRACKINGINFO`` and ``GETREDIR`` only read the
@@ -2112,18 +2317,24 @@ def _cache_owned_command(args) -> str | None:
     case, padded with whitespace or not.
     """
     command = args[0]
-    if not isinstance(command, (str, bytes)):
-        if not isinstance(command, (bytearray, memoryview)):
-            return None
+    if isinstance(command, str):
+        first_char_sets = _STR_FIRST_CHAR_SETS
+    elif isinstance(command, bytes):
+        first_char_sets = _BYTES_FIRST_CHAR_SETS
+    elif isinstance(command, (bytearray, memoryview)):
         command = bytes(command)
+        first_char_sets = _BYTES_FIRST_CHAR_SETS
+    else:
+        return None
+    reset_first_chars, client_first_chars, whitespace_chars = first_char_sets
     first_char = command[:1]
-    if first_char in _RESET_FIRST_CHARS:
+    if first_char in reset_first_chars:
         # ``RESET`` takes no arguments, so only a five-character name, or one followed by
         # whitespace, can match. The check keeps the many other ``R`` commands (``RPOP``,
         # ``RENAME``, ...) allocation-free.
-        if len(command) != 5 and command[5:6] not in _WHITESPACE_CHARS:
+        if len(command) != 5 and command[5:6] not in whitespace_chars:
             return None
-    elif first_char not in _CLIENT_FIRST_CHARS and first_char not in _WHITESPACE_CHARS:
+    elif first_char not in client_first_chars and first_char not in whitespace_chars:
         return None
     words = str_if_bytes(command).upper().split()
     if not words:
@@ -2176,6 +2387,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         self.port = getattr(self._conn, "port", None)
         self.db = self._conn.db
         self._event_dispatcher = self._conn._event_dispatcher
+        self.otel_config = getattr(conn, "otel_config", None)
         self.credential_provider = conn.credential_provider
         self._pool_lock = pool_lock
         self._cache = cache
@@ -2218,6 +2430,10 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
     @property
     def is_connected(self) -> bool:
         return self._conn.is_connected
+
+    @property
+    def _needs_auth(self) -> bool:
+        return self._conn._needs_auth
 
     def register_connect_callback(self, callback):
         self._conn.register_connect_callback(callback)
@@ -2528,6 +2744,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         timeout: Union[float, object] = SENTINEL,
         disconnect_on_error=True,
         push_request=False,
+        _block_time: Optional[float] = None,
     ):
         if self._pending_cache_hit is not _NO_PENDING_HIT:
             # ``send_command`` resolved this read from the cache and wrote nothing, so there
@@ -2538,9 +2755,11 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
             self._pending_cache_hit = _NO_PENDING_HIT
             record_csc_request(
                 result=CSCResult.HIT,
+                otel_config=self.otel_config,
             )
             record_csc_network_saved(
                 bytes_saved=len(response) if hasattr(response, "__len__") else 0,
+                otel_config=self.otel_config,
             )
             return response
 
@@ -2549,6 +2768,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
             # command: by construction a miss.
             record_csc_request(
                 result=CSCResult.MISS,
+                otel_config=self.otel_config,
             )
 
         try:
@@ -2561,12 +2781,23 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
                     timeout=timeout, disconnect_on_error=disconnect_on_error
                 )
 
-            response = self._conn.read_response(
-                disable_decoding=disable_decoding,
-                timeout=timeout,
-                disconnect_on_error=disconnect_on_error,
-                push_request=push_request,
-            )
+            if _block_time is None:
+                response = self._conn.read_response(
+                    disable_decoding=disable_decoding,
+                    timeout=timeout,
+                    disconnect_on_error=disconnect_on_error,
+                    push_request=push_request,
+                )
+            else:
+                # Passed only for a blocking command, so a wrapped connection
+                # that predates the argument keeps working for every other one.
+                response = self._conn.read_response(
+                    disable_decoding=disable_decoding,
+                    timeout=timeout,
+                    disconnect_on_error=disconnect_on_error,
+                    push_request=push_request,
+                    _block_time=_block_time,
+                )
             if self._current_command_cache_key is not None:
                 cloned_response = _clone_cache_value(response)
         except BaseException:
@@ -2647,9 +2878,12 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         Called inside ``read_response``'s ``try``, whose handlers clean up after any failure
         here the same way they do after a failed data read. A ``ConnectionError`` fails both
         commands together - never the read alone, whose reply would otherwise be stored
-        without the tracking that makes it safe. The wrapped socket is closed, but the cache
-        is flushed only when the client's error handling then disconnects this connection,
-        or when the next connect re-enables tracking.
+        without the tracking that makes it safe.
+
+        An auth error keeps the wrapped socket, so the paired read's reply is drained first,
+        as after a ``ResponseError``. Any other ``ConnectionError`` closes the wrapped
+        socket, but the cache is flushed only when the client's error handling then
+        disconnects this connection, or when the next connect re-enables tracking.
 
         Args:
             timeout: The caller's bound for this read.
@@ -2657,13 +2891,16 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
 
         Raises:
             ResponseError: Re-raised after the paired read's reply has been drained.
+            AuthenticationError: Re-raised after the paired read's reply has been drained.
+            ExternalAuthProviderError: Re-raised after the paired read's reply has been
+                drained.
             ConnectionError: If the server answered something other than ``OK``.
         """
         try:
             reply = self._conn.read_response(
                 timeout=timeout, disconnect_on_error=disconnect_on_error
             )
-        except ResponseError:
+        except (ResponseError, *_AUTH_ERRORS):
             # The paired read executed on the server regardless. Leaving its reply on the
             # socket would return this connection to the pool one reply out of sync, and the
             # next borrower would read our answer. The placeholder is dropped by the caller's
@@ -2757,7 +2994,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
     def handshake_metadata(self) -> Union[Dict[bytes, bytes], Dict[str, str]]:
         return self._conn.handshake_metadata
 
-    def set_re_auth_token(self, token: TokenInterface | None):
+    def set_re_auth_token(self, token: ReAuthCredentialsT | None):
         self._conn.set_re_auth_token(token)
 
     def re_auth(self):
@@ -2971,6 +3208,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
                     record_csc_eviction(
                         count=len(keys_deleted),
                         reason=CSCReason.INVALIDATION,
+                        otel_config=self.otel_config,
                     )
 
     def extract_connection_details(self) -> str:
@@ -3018,7 +3256,10 @@ class SSLConnection(Connection):
             ssl_ca_path: The path to a directory containing several CA certificates in PEM format. Defaults to None.
             ssl_password: Password for unlocking an encrypted private key. Defaults to None.
 
-            ssl_validate_ocsp: If set, perform a full ocsp validation (i.e not a stapled verification)
+            ssl_validate_ocsp: If set, perform a full ocsp validation (i.e not a stapled verification).
+                The requests to the certificate issuer and the OCSP responder are bounded by
+                socket_connect_timeout, so a responder slower than that fails the connect;
+                raise socket_connect_timeout if your responder needs more time.
             ssl_validate_ocsp_stapled: If set, perform a validation on a stapled ocsp response
             ssl_ocsp_context: A fully initialized OpenSSL.SSL.Context object to be used in verifying the ssl_ocsp_expected_cert
             ssl_ocsp_expected_cert: A PEM armoured string containing the expected certificate to be returned from the ocsp verification service.
@@ -3201,7 +3442,13 @@ class SSLConnection(Connection):
         if self.ssl_validate_ocsp is True and CRYPTOGRAPHY_AVAILABLE:
             from .ocsp import OCSPVerifier
 
-            o = OCSPVerifier(sslsock, self.host, self.port, self.ca_certs)
+            o = OCSPVerifier(
+                sslsock,
+                self.host,
+                self.port,
+                self.ca_certs,
+                timeout=self.socket_connect_timeout,
+            )
             if o.is_valid():
                 return sslsock
             else:
@@ -3301,6 +3548,7 @@ URL_QUERY_ARGUMENT_PARSERS = {
     "ssl_exclude_verify_flags": parse_ssl_verify_flags,
     "ssl_min_version": int,
     "timeout": float,
+    "is_master": to_bool,
     "protocol": int,
     "legacy_responses": to_bool,
 }
@@ -3409,7 +3657,15 @@ class ConnectionPoolInterface(ABC):
         pass
 
     @abstractmethod
-    def re_auth_callback(self, token: TokenInterface):
+    def re_auth_callback(self, token: ReAuthCredentialsT):
+        """
+        Re-authenticate the pool's connections.
+
+        Args:
+            token: The value the streaming credential provider passed to its
+                callback: credentials as ``(password,)`` or
+                ``(username, password)``, or a token.
+        """
         pass
 
     @abstractmethod
@@ -4029,6 +4285,10 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         self.cache = None
         self._cache_factory = cache_factory
         self.metadata_resolver = metadata_resolver
+        # Set by the cluster client when the pool's node leaves the topology.
+        # Nothing releases the pool again after that, so every connection
+        # released to it is closed.
+        self._retired = False
 
         try:
             supports_maint_notifications = issubclass(
@@ -4055,6 +4315,9 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         self._event_dispatcher = self._connection_kwargs.get("event_dispatcher", None)
         if self._event_dispatcher is None:
             self._event_dispatcher = EventDispatcher()
+
+        # Stays in the connection kwargs, so every connection of the pool gets it too
+        self.otel_config: OTelConfig | None = connection_kwargs.get("otel_config")
 
         if connection_kwargs.get("cache_config") or connection_kwargs.get("cache"):
             if not check_protocol_version(self._connection_kwargs.get("protocol"), 3):
@@ -4122,6 +4385,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
             register_csc_items_callback(
                 callback=lambda: self.cache.size,
                 pool_name=get_pool_name(self),
+                otel_config=self.otel_config,
             )
 
         connection_kwargs.pop("cache", None)
@@ -4151,6 +4415,9 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
 
         self._fork_lock = threading.RLock()
         self._lock = threading.RLock()
+        # The token of the latest re_auth_callback, so an older rotation that
+        # finishes later does not clear the newer token of a connection
+        self._latest_re_auth_token: ReAuthCredentialsT | None = None
 
         # Generate unique pool ID for observability (matches go-redis behavior)
         self._pool_id = secrets.token_hex(4)
@@ -4237,12 +4504,14 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                             pool_name=pool_name,
                             connection_state=ConnectionState.IDLE,
                             counter=-idle_count,
+                            otel_config=self.otel_config,
                         )
                     if in_use_count > 0:
                         record_connection_count(
                             pool_name=pool_name,
                             connection_state=ConnectionState.USED,
                             counter=-in_use_count,
+                            otel_config=self.otel_config,
                         )
 
         self._created_connections = 0
@@ -4281,12 +4550,14 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                         pool_name=pool_name,
                         connection_state=ConnectionState.IDLE,
                         counter=-idle_count,
+                        otel_config=self.otel_config,
                     )
                 if in_use_count > 0:
                     record_connection_count(
                         pool_name=pool_name,
                         connection_state=ConnectionState.USED,
                         counter=-in_use_count,
+                        otel_config=self.otel_config,
                     )
         except Exception:
             pass
@@ -4370,6 +4641,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                 pool_name=pool_name,
                 connection_state=ConnectionState.USED,
                 counter=1,
+                otel_config=self.otel_config,
             )
         else:
             # Existing connection acquired from pool: IDLE -> USED
@@ -4377,11 +4649,13 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                 pool_name=pool_name,
                 connection_state=ConnectionState.IDLE,
                 counter=-1,
+                otel_config=self.otel_config,
             )
             record_connection_count(
                 pool_name=pool_name,
                 connection_state=ConnectionState.USED,
                 counter=1,
+                otel_config=self.otel_config,
             )
 
         try:
@@ -4396,6 +4670,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
             record_connection_create_time(
                 connection_pool=self,
                 duration_seconds=time.monotonic() - start_time_created,
+                otel_config=self.otel_config,
             )
 
         return connection
@@ -4481,11 +4756,16 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                     return
 
                 if self.owns_connection(connection):
-                    if connection.should_reconnect():
+                    if self._retired or connection.should_reconnect():
                         if logger.isEnabledFor(logging.DEBUG):
+                            message = (
+                                "Disconnecting connection released to a retired pool"
+                                if self._retired
+                                else "Disconnecting released connection marked "
+                                "for reconnect"
+                            )
                             logger.debug(
-                                "Disconnecting released connection marked for "
-                                f"reconnect: {connection}, "
+                                f"{message}: {connection}, "
                                 f"{connection.extract_connection_details()}"
                             )
                         connection.disconnect()
@@ -4497,11 +4777,13 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                         pool_name=pool_name,
                         connection_state=ConnectionState.USED,
                         counter=-1,
+                        otel_config=self.otel_config,
                     )
                     record_connection_count(
                         pool_name=pool_name,
                         connection_state=ConnectionState.IDLE,
                         counter=1,
+                        otel_config=self.otel_config,
                     )
                 else:
                     # Pool doesn't own this connection, do not add it back
@@ -4521,6 +4803,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                             pool_name=get_pool_name(self),
                             connection_state=ConnectionState.USED,
                             counter=-1,
+                            otel_config=self.otel_config,
                         )
                     return
         finally:
@@ -4573,74 +4856,169 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         for conn in self._in_use_connections:
             conn.retry = retry
 
-    def re_auth_callback(self, token: TokenInterface):
+    def re_auth_callback(self, token: ReAuthCredentialsT):
         """
         Send AUTH with ``token`` on every connected free connection, and defer
         it to the next release of every in-use one.
 
+        The free connections to send AUTH on are checked out for the round
+        trip, without the pool lock unless the pool has a client-side cache.
+        Each goes back as soon as its AUTH reply is read, or at once when its
+        AUTH cannot be sent.
+
         A free connection whose AUTH fails keeps ``token`` pending, like an
-        in-use one. The first error is raised after every connection is
-        handled, an ``AuthenticationError`` first.
+        in-use one. One whose AUTH succeeds gets the newer token pending when a
+        newer rotation started meanwhile. The first error is raised after every
+        connection is handled, an ``AuthenticationError`` or
+        ``ExternalAuthProviderError`` first.
+        """
+        with self._lock:
+            self._latest_re_auth_token = token
+            for conn in self._in_use_connections:
+                conn.set_re_auth_token(token)
+            # The free connections to send AUTH on are checked out for the
+            # round trip, so the pool lock is not held during it, and they
+            # still count against max_connections
+            free_connections = []
+            available = []
+            for conn in self._available_connections:
+                if conn.is_connected and not conn._needs_auth:
+                    # Pending until its AUTH succeeds
+                    conn.set_re_auth_token(token)
+                    free_connections.append(conn)
+                else:
+                    # It authenticates with current credentials when it
+                    # connects, or when it runs the handshake again after an
+                    # auth error
+                    available.append(conn)
+            self._available_connections = available
+            self._in_use_connections.update(free_connections)
+        if self.cache is None:
+            self._re_auth_connections(
+                free_connections, token, self._return_re_authed_connections
+            )
+        else:
+            # A cache hit on another connection drains the connection that
+            # stored the entry under the pool lock, and the drain reads
+            # ordinary replies too, so the AUTH replies must not be in flight
+            # outside it, as in CacheProxyConnection.re_auth()
+            with self._lock:
+                self._re_auth_connections(
+                    free_connections, token, self._return_re_authed_connections
+                )
+
+    def _re_auth_connections(
+        self,
+        free_connections: list["Connection"],
+        token: ReAuthCredentialsT,
+        return_connections: Callable[[list["Connection"]], None],
+    ) -> None:
+        """
+        Send AUTH with ``token`` on every connection in ``free_connections``,
+        which the caller took out of the pool, without the pool lock. The
+        caller set ``token`` pending on each, under the pool lock.
+
+        Each connection goes to ``return_connections`` as soon as its AUTH
+        reply is read, or at once when its AUTH cannot be sent.
+
+        A connection whose AUTH fails keeps its pending token, like an in-use
+        one. One whose AUTH succeeds gets the newer token pending when a newer
+        rotation started meanwhile.
+        The first error is raised after every connection is handled, an
+        ``AuthenticationError`` or ``ExternalAuthProviderError`` first.
         """
         auth_error = None
         first_error = None
-        with self._lock:
-            # Send every AUTH before reading any reply, so the pool lock is
-            # held for about one round trip instead of one per connection
-            sent = []
-            # Replies read so far, in send order
-            done = 0
-            try:
-                for conn in self._available_connections:
-                    if not conn.is_connected:
-                        # It authenticates with current credentials when it
-                        # connects. Sending AUTH would connect it here, under the
-                        # pool lock.
-                        continue
-                    # Pending until the AUTH below succeeds
-                    conn.set_re_auth_token(token)
-                    try:
-                        conn.retry.call_with_retry(
-                            lambda: conn.send_command(
-                                "AUTH", token.try_get("oid"), token.get_value()
-                            ),
-                            lambda error: self._mock(error),
-                        )
-                    except Exception as e:
-                        if first_error is None:
-                            first_error = e
-                    else:
-                        sent.append(conn)
-                for conn in sent:
-                    try:
-                        conn.retry.call_with_retry(
-                            lambda: conn.read_response(),
-                            lambda error: self._mock(error),
-                            is_retryable=lambda error: not isinstance(
-                                error, AuthenticationError
-                            ),
-                        )
-                    except AuthenticationError as e:
-                        if auth_error is None:
-                            auth_error = e
-                    except Exception as e:
-                        if first_error is None:
-                            first_error = e
-                    else:
-                        conn.set_re_auth_token(None)
-                    done += 1
-            except BaseException:
-                # Interrupted, for example cancelled: the replies not read yet
-                # would be read by the next command on those connections
-                for conn in sent[done:]:
-                    conn.disconnect()
-                raise
-            for conn in self._in_use_connections:
-                conn.set_re_auth_token(token)
+        # Send every AUTH before reading any reply, so the replies arrive in
+        # about one round trip instead of one per connection
+        sent = []
+        # Replies read so far, in send order
+        done = 0
+        # Connections the send loop is done with, sent or returned
+        handled = 0
+        try:
+            for conn in free_connections:
+                try:
+                    conn.retry.call_with_retry(
+                        lambda: conn.send_command("AUTH", *_re_auth_args(token)),
+                        lambda error: self._mock(error),
+                    )
+                except Exception as e:
+                    if first_error is None:
+                        first_error = e
+                    handled += 1
+                    return_connections([conn])
+                else:
+                    sent.append(conn)
+                    handled += 1
+            for conn in sent:
+                try:
+                    conn.retry.call_with_retry(
+                        lambda: conn.read_response(),
+                        lambda error: self._mock(error),
+                        is_retryable=lambda error: not isinstance(error, _AUTH_ERRORS),
+                    )
+                except _AUTH_ERRORS as e:
+                    if auth_error is None:
+                        auth_error = e
+                except Exception as e:
+                    if first_error is None:
+                        first_error = e
+                else:
+                    with self._lock:
+                        if self._latest_re_auth_token is token:
+                            conn.set_re_auth_token(None)
+                        else:
+                            # A rotation that started meanwhile set its newer
+                            # token pending. Set it again: a reconnect in this
+                            # AUTH's retry ran the handshake, which clears the
+                            # pending token, and this older AUTH then replaced
+                            # the newer credentials.
+                            conn.set_re_auth_token(self._latest_re_auth_token)
+                done += 1
+                # Back as soon as its reply is read, so it can serve commands
+                # while the other replies are pending
+                return_connections([conn])
+        except BaseException:
+            # Interrupted, for example cancelled: the replies not read yet
+            # would be read by the next command on those connections
+            for conn in sent[done:]:
+                conn.disconnect()
+            leftover = sent[done:] + free_connections[handled:]
+            if leftover:
+                return_connections(leftover)
+            raise
         if auth_error is not None:
             raise auth_error
         if first_error is not None:
             raise first_error
+
+    def _return_re_authed_connections(self, connections: list["Connection"]) -> None:
+        """
+        Return connections that ``re_auth_callback`` checked out for its AUTH
+        round trip to the free connections.
+
+        As ``release`` does, and under the pool lock like it, a connection is
+        disconnected first when it was marked for reconnect meanwhile, the pool
+        was retired, or the pool no longer owns it (a Sentinel pool whose
+        master changed). It stays in the pool and reconnects on its next use.
+        No release listener runs and no metric changes: for those, the
+        connections stayed idle.
+        """
+        with self._lock:
+            for conn in connections:
+                try:
+                    self._in_use_connections.remove(conn)
+                except KeyError:
+                    # The pool was reset meanwhile and no longer tracks it
+                    continue
+                if (
+                    self._retired
+                    or conn.should_reconnect()
+                    or not self.owns_connection(conn)
+                ):
+                    conn.disconnect()
+                self._available_connections.append(conn)
 
     def _get_pool_lock(self):
         return self._lock
@@ -4778,12 +5156,14 @@ class BlockingConnectionPool(ConnectionPool):
                                 pool_name=pool_name,
                                 connection_state=ConnectionState.IDLE,
                                 counter=-idle_count,
+                                otel_config=self.otel_config,
                             )
                         if in_use_count > 0:
                             record_connection_count(
                                 pool_name=pool_name,
                                 connection_state=ConnectionState.USED,
                                 counter=-in_use_count,
+                                otel_config=self.otel_config,
                             )
 
             self.pool = self.queue_class(self.max_connections)
@@ -4835,12 +5215,14 @@ class BlockingConnectionPool(ConnectionPool):
                             pool_name=pool_name,
                             connection_state=ConnectionState.IDLE,
                             counter=-idle_count,
+                            otel_config=self.otel_config,
                         )
                     if in_use_count > 0:
                         record_connection_count(
                             pool_name=pool_name,
                             connection_state=ConnectionState.USED,
                             counter=-in_use_count,
+                            otel_config=self.otel_config,
                         )
         except Exception:
             pass
@@ -4901,7 +5283,10 @@ class BlockingConnectionPool(ConnectionPool):
             try:
                 connection = self.pool.get(block=True, timeout=self.timeout)
             except Empty:
-                record_connection_timeout(pool_name=get_pool_name(self))
+                record_connection_timeout(
+                    pool_name=get_pool_name(self),
+                    otel_config=self.otel_config,
+                )
                 # Note that this is not caught by the redis client and will be
                 # raised unless handled by application code. If you want never to
                 raise ConnectionError("No connection available.")
@@ -4934,6 +5319,7 @@ class BlockingConnectionPool(ConnectionPool):
                 pool_name=pool_name,
                 connection_state=ConnectionState.USED,
                 counter=1,
+                otel_config=self.otel_config,
             )
         else:
             # Existing connection acquired from pool: IDLE -> USED
@@ -4941,11 +5327,13 @@ class BlockingConnectionPool(ConnectionPool):
                 pool_name=pool_name,
                 connection_state=ConnectionState.IDLE,
                 counter=-1,
+                otel_config=self.otel_config,
             )
             record_connection_count(
                 pool_name=pool_name,
                 connection_state=ConnectionState.USED,
                 counter=1,
+                otel_config=self.otel_config,
             )
 
         try:
@@ -4955,15 +5343,35 @@ class BlockingConnectionPool(ConnectionPool):
             self.release(connection)
             raise
 
+        # release() does not take the lock, so a connection released while
+        # re_auth_callback() is running can reach the queue before its
+        # deferred re-auth token is set. Apply it before handing it out.
+        try:
+            connection.re_auth()
+        except Exception as e:
+            # The AUTH is not what the caller asked for, and the socket is
+            # still authenticated with the previous credentials, so this must
+            # not fail its command: log it and leave the token pending, as
+            # ReAuthConnectionListener does on release.
+            _log_re_auth_failure(connection, e)
+        except BaseException:
+            # Interrupted, for example cancelled: the AUTH reply was not read,
+            # so the socket must not serve the next command.
+            connection.disconnect()
+            self.release(connection)
+            raise
+
         if is_created:
             record_connection_create_time(
                 connection_pool=self,
                 duration_seconds=time.monotonic() - start_time_created,
+                otel_config=self.otel_config,
             )
 
         record_connection_wait_time(
             pool_name=pool_name,
             duration_seconds=time.monotonic() - start_time_acquired,
+            otel_config=self.otel_config,
         )
 
         return connection
@@ -4972,6 +5380,21 @@ class BlockingConnectionPool(ConnectionPool):
         "Releases the connection back to the pool."
         # Make sure we haven't changed process.
         self._checkpid()
+
+        # Run the listeners, such as a deferred AUTH, while the connection is
+        # still out of the queue, so no other thread can take it, and outside
+        # the pool lock, so their I/O does not block the pool. A connection
+        # the pool no longer owns is disconnected below, so it gets no AUTH.
+        # A listener error is raised once the connection is back, so the pool
+        # does not lose the slot.
+        listener_error = None
+        if self.owns_connection(connection):
+            try:
+                self._event_dispatcher.dispatch(
+                    AfterConnectionReleasedEvent(connection)
+                )
+            except BaseException as e:
+                listener_error = e
 
         locked = False
         try:
@@ -5000,13 +5423,19 @@ class BlockingConnectionPool(ConnectionPool):
                         pool_name=get_pool_name(self),
                         connection_state=ConnectionState.USED,
                         counter=-1,
+                        otel_config=self.otel_config,
                     )
                 return
-            if connection.should_reconnect():
+            if self._retired or connection.should_reconnect():
                 if logger.isEnabledFor(logging.DEBUG):
+                    message = (
+                        "Disconnecting connection released to a retired pool"
+                        if self._retired
+                        else "Disconnecting released connection marked for reconnect"
+                    )
                     logger.debug(
-                        "Disconnecting released connection marked for reconnect: "
-                        f"{connection}, {connection.extract_connection_details()}"
+                        f"{message}: {connection}, "
+                        f"{connection.extract_connection_details()}"
                     )
                 connection.disconnect()
             # Put the connection back into the pool.
@@ -5019,17 +5448,21 @@ class BlockingConnectionPool(ConnectionPool):
                     pool_name=pool_name,
                     connection_state=ConnectionState.USED,
                     counter=-1,
+                    otel_config=self.otel_config,
                 )
                 record_connection_count(
                     pool_name=pool_name,
                     connection_state=ConnectionState.IDLE,
                     counter=1,
+                    otel_config=self.otel_config,
                 )
             except Full:
                 pass
         finally:
             if locked:
                 self._lock.release()
+            if listener_error is not None:
+                raise listener_error
 
     def disconnect(self, inuse_connections: bool = True):
         """
@@ -5049,6 +5482,106 @@ class BlockingConnectionPool(ConnectionPool):
 
             for connection in connections:
                 connection.disconnect()
+        finally:
+            if locked:
+                self._lock.release()
+
+    def set_retry(self, retry: Retry) -> None:
+        self.connection_kwargs.update({"retry": retry})
+        for conn in self._connections:
+            conn.retry = retry
+
+    def re_auth_callback(self, token: ReAuthCredentialsT):
+        """
+        Send AUTH with ``token`` on every connected free connection, and defer
+        it to every checked-out one, which sends it on its next release or
+        checkout.
+
+        The free connections to send AUTH on leave the queue for the round
+        trip, without the pool lock unless the pool has a client-side cache.
+        Each goes back as soon as its AUTH reply is read, or at once when its
+        AUTH cannot be sent.
+
+        A free connection whose AUTH fails keeps ``token`` pending, like a
+        checked-out one. One whose AUTH succeeds gets the newer token pending
+        when a newer rotation started meanwhile. The first error is raised
+        after every connection is handled, an ``AuthenticationError`` or
+        ``ExternalAuthProviderError`` first.
+        """
+        with self._lock:
+            # get_connection() does not take the lock, so the idle connections
+            # leave the queue for the AUTH round trip: a checkout must not get
+            # one and read the AUTH reply as its own. Empty slots go back now.
+            drained = []
+            empty_slots = 0
+            while True:
+                try:
+                    connection = self.pool.get_nowait()
+                except Empty:
+                    break
+                if connection is None:
+                    empty_slots += 1
+                else:
+                    drained.append(connection)
+            for _ in range(empty_slots):
+                self.pool.put_nowait(None)
+            self._latest_re_auth_token = token
+            # Every connection that was not in the queue is checked out.
+            drained_set = set(drained)
+            for conn in self._connections:
+                if conn not in drained_set:
+                    conn.set_re_auth_token(token)
+            # Drained most recently used first, so they go back in reverse to
+            # keep the queue LIFO.
+            free_connections = []
+            for conn in reversed(drained):
+                if conn.is_connected and not conn._needs_auth:
+                    # Pending until its AUTH succeeds
+                    conn.set_re_auth_token(token)
+                    free_connections.append(conn)
+                else:
+                    # It authenticates with current credentials when it
+                    # connects, or when it runs the handshake again after an
+                    # auth error
+                    self.pool.put_nowait(conn)
+        if self.cache is None:
+            self._re_auth_connections(
+                free_connections, token, self._return_re_authed_connections
+            )
+        else:
+            # A cache hit on another connection drains the connection that
+            # stored the entry under the pool lock, and the drain reads
+            # ordinary replies too, so the AUTH replies must not be in flight
+            # outside it, as in CacheProxyConnection.re_auth()
+            with self._lock:
+                self._re_auth_connections(
+                    free_connections, token, self._return_re_authed_connections
+                )
+
+    def _return_re_authed_connections(self, connections: list["Connection"]) -> None:
+        """
+        Put connections that ``re_auth_callback`` took out of the queue for its
+        AUTH round trip back into it.
+
+        As ``release`` does, and under the pool lock in maintenance like it, a
+        connection is disconnected first when it was marked for reconnect
+        meanwhile, the pool was retired, or the pool no longer owns it. It
+        stays in the queue and reconnects on its next use. No release listener
+        runs and no metric changes: for those, the connections stayed idle.
+        """
+        locked = False
+        try:
+            if self._in_maintenance:
+                self._lock.acquire()
+                locked = True
+            for conn in connections:
+                if (
+                    self._retired
+                    or conn.should_reconnect()
+                    or not self.owns_connection(conn)
+                ):
+                    conn.disconnect()
+                self.pool.put_nowait(conn)
         finally:
             if locked:
                 self._lock.release()

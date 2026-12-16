@@ -961,7 +961,7 @@ class TestOCSPCertificateBinding:
             def __init__(self, content):
                 self.content = content
 
-        def get(url, headers=None):
+        def get(url, headers=None, timeout=None):
             if url == "http://ca.test/ca.der":
                 return Response(ca.public_bytes(serialization.Encoding.DER))
             request = ocsp.load_der_ocsp_request(
@@ -999,6 +999,95 @@ class TestOCSPCertificateBinding:
             redis.ocsp.OCSPVerifier(Socket(), "localhost", 6666).is_valid()
         assert direct_fetches == []
         assert queries == [cert.serial_number]
+
+    def test_ocsp_http_requests_use_timeout(self, monkeypatch):
+        # A stuck issuer or OCSP responder must not hang the connection.
+        from cryptography.hazmat.primitives import serialization
+
+        import redis.ocsp
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        ca, ca_key = self._make_certificate("Test CA", 1, ca=True)
+        cert, _ = self._make_certificate("node", 111, signing_key=ca_key, aia=True)
+        timeouts = []
+
+        class Response:
+            ok = True
+
+            def __init__(self, content):
+                self.content = content
+
+        def get(url, headers=None, timeout=None):
+            timeouts.append(timeout)
+            if url == "http://ca.test/ca.der":
+                return Response(ca.public_bytes(serialization.Encoding.DER))
+            return Response(
+                self._good_response(
+                    ca,
+                    ca_key,
+                    cert,
+                    now - datetime.timedelta(days=1),
+                    now + datetime.timedelta(days=1),
+                )
+            )
+
+        class Socket:
+            def getpeercert(self, binary_form=False):
+                return cert.public_bytes(serialization.Encoding.DER)
+
+        monkeypatch.setattr(redis.ocsp.requests, "get", get)
+        verifier = redis.ocsp.OCSPVerifier(Socket(), "localhost", 6666, timeout=3)
+        assert verifier.is_valid()
+        assert timeouts == [3, 3]
+
+    def test_ocsp_request_timeout_raises(self, monkeypatch):
+        import requests
+
+        import redis.ocsp
+
+        cert, _ = self._make_certificate("node", 111, aia=True)
+
+        def get(url, headers=None, timeout=None):
+            raise requests.exceptions.ReadTimeout("responder did not answer")
+
+        monkeypatch.setattr(redis.ocsp.requests, "get", get)
+        with pytest.raises(requests.exceptions.Timeout):
+            redis.ocsp.OCSPVerifier(
+                None, "localhost", 6666, timeout=1
+            ).check_certificate("http://ocsp.test/", cert, "http://ca.test/ca.der")
+
+    def test_ssl_connection_passes_connect_timeout_to_ocsp(self, monkeypatch):
+        pytest.importorskip("cryptography")
+        import redis.ocsp
+
+        received = {}
+
+        class Verifier:
+            def __init__(self, sock, host, port, ca_certs=None, timeout=None):
+                received["timeout"] = timeout
+
+            def is_valid(self):
+                return True
+
+        class Socket:
+            def settimeout(self, value):
+                pass
+
+        class Context:
+            def wrap_socket(self, sock, server_hostname=None):
+                return sock
+
+        monkeypatch.setattr(redis.ocsp, "OCSPVerifier", Verifier)
+        monkeypatch.setattr(redis.connection, "CRYPTOGRAPHY_AVAILABLE", True)
+        monkeypatch.setattr(
+            redis.connection, "get_shared_ssl_context", lambda *args: Context()
+        )
+        conn = redis.connection.SSLConnection(
+            ssl_validate_ocsp=True, socket_connect_timeout=7
+        )
+        sock = Socket()
+        assert conn._wrap_socket_with_ssl(sock) is sock
+        assert received["timeout"] == 7
 
     @pytest.mark.parametrize("server", ["http://ocsp.test", "http://ocsp.test/"])
     def test_build_certificate_url_round_trips_request(self, server):

@@ -151,6 +151,60 @@ like this, which is much easier to read:
 Be sure to call pipe.multi() in the callable passed to Redis.transaction
 prior to any write commands.
 
+Authentication in pipelines
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Let the client authenticate for you.
+Pass ``username`` and ``password``, or a ``credential_provider``, when you create the client.
+The client then sends ``AUTH`` or ``HELLO ... AUTH`` in the handshake of every connection.
+
+Do not send ``AUTH`` or ``HELLO ... AUTH`` yourself.
+This matters most inside a pipeline or a transaction.
+
+After an authentication error, the client usually keeps the connection open.
+It reads the replies that are still pending.
+Then it runs the handshake again before it uses the connection for the next command.
+The same applies to a failure of an external authentication provider,
+such as LDAP or Entra ID, which raises ``ExternalAuthProviderError``.
+
+The client closes the connection instead in these cases:
+
+- The connection is used for pub/sub.
+- The pipeline is watching keys.
+- The client was created with a custom ``redis_connect_func``.
+
+An ``AUTH`` that you send yourself breaks this:
+
+- If it fails, the server keeps the earlier authentication and runs the rest of the batch.
+  The client must then read every reply of the batch, and those replies can be large.
+  A retry sends the whole batch again, so a retry repeats this work.
+- Inside a pipeline or a transaction, the server may not send the reply of the failed ``AUTH``.
+  The client then waits until the socket timeout, and drops the connection.
+
+``RESET`` has a similar effect.
+It drops the authentication of the connection, so every later command of the batch fails with ``NOAUTH``.
+The client must read all of those errors before it can use the connection again.
+
+Avoid this pattern:
+
+.. code:: python
+
+   >>> pipe = r.pipeline()
+   >>> pipe.set('foo', 'bar')
+   >>> pipe.execute_command('AUTH', 'app-user', 'new-password')
+   >>> pipe.get('foo')
+   >>> pipe.execute()
+
+To change credentials while the application runs, use a credential provider instead.
+The client asks the provider for credentials on every new handshake.
+A streaming provider, such as the one for token-based authentication, also re-authenticates the open connections:
+
+.. code:: python
+
+   >>> from redis.credentials import UsernamePasswordCredentialProvider
+   >>> creds = UsernamePasswordCredentialProvider('app-user', 'password')
+   >>> r = redis.Redis(credential_provider=creds)
+
 Pipelines in clusters
 ~~~~~~~~~~~~~~~~~~~~~
 
@@ -589,3 +643,85 @@ command is received.
    >>> with r.monitor() as m:
    >>>     for command in m.listen():
    >>>         print(command)
+
+
+Token-based authentication
+--------------------------
+
+A streaming credential provider keeps connections authenticated with tokens
+that expire. It supplies the credentials for the handshake of every new
+connection. When the token is renewed, the client sends ``AUTH`` with the new
+credentials on its open connections.
+
+For Microsoft Entra ID, use the ``redis-entraid`` package.
+
+Using your own identity provider
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``TokenCredentialProvider`` works with any identity provider. You supply two
+things:
+
+- An identity provider: a class with a ``request_token()`` method that returns
+  a token.
+- A credentials mapper: a function that maps a token to the credentials sent
+  to Redis.
+
+.. code:: python
+
+   >>> import redis
+   >>> from redis.auth.idp import IdentityProviderInterface
+   >>> from redis.auth.token import JWToken
+   >>> from redis.auth.token_credential_provider import (
+   ...     TokenCredentialProvider,
+   ...     claim_credentials_mapper,
+   ... )
+   >>> from redis.auth.token_manager import RetryPolicy, TokenManagerConfig
+   >>>
+   >>> class MyIdentityProvider(IdentityProviderInterface):
+   ...     def request_token(self, force_refresh=False):
+   ...         # Request an access token from your identity provider here
+   ...         return JWToken(request_access_token())
+   >>>
+   >>> credential_provider = TokenCredentialProvider(
+   ...     MyIdentityProvider(),
+   ...     # Renew at 70% of the token lifetime, retry a failed request 3 times
+   ...     TokenManagerConfig(0.7, 0, 100, RetryPolicy(3, 100)),
+   ...     claim_credentials_mapper("sub"),
+   ... )
+   >>> r = redis.Redis(credential_provider=credential_provider)
+
+The mapper determines the username, both at login and on every renewal:
+
+- ``claim_credentials_mapper("sub")`` uses the token's ``sub`` claim as the
+  username.
+- To send the token without a username, return it on its own:
+  ``lambda token: (token.get_value(),)``.
+- Any other function that returns ``(password,)`` or ``(username, password)``
+  also works.
+
+``JWToken`` reads the expiry time and the claims from a JWT and requires the
+``PyJWT`` package. For tokens in another format, return a ``SimpleToken`` with
+the expiry time reported by the identity provider.
+
+Raise ``RequestTokenErr`` from ``request_token()`` when a request fails but is
+worth retrying. The retry policy applies only to that error.
+
+A renewal can still fail, for example when every retry fails or the token has
+already expired. The client then keeps the current token and tries the
+renewal again after a pause. The pause is random, up to a limit that doubles
+after each failed renewal, to at most 30 seconds. Each failed renewal is
+logged as a warning. The client keeps trying until a renewal succeeds or the
+provider is stopped.
+
+Call ``credential_provider.stop()`` to stop token renewal when the application
+no longer needs it.
+
+Writing your own streaming credential provider
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For full control, subclass ``StreamingCredentialProvider``. Call the callback
+registered through ``on_next()`` with the new credentials, as ``(password,)``
+or ``(username, password)``. The client sends them to Redis unchanged.
+
+For backward compatibility, a provider can still call the callback with a
+token. The client then uses the token's ``oid`` claim as the username.

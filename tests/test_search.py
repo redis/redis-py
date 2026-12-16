@@ -6799,6 +6799,7 @@ class TestHybridSearch(SearchTestsBase):
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.4")
     @skip_if_server_version_gte("8.11")
+    @skip_if_redis_enterprise()
     def test_hybrid_search_query_with_cursor(self, client):
         # Create index and add data
         self._create_hybrid_search_index(client)

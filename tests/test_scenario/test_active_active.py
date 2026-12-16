@@ -18,7 +18,11 @@ from redis.multidb.failover import DEFAULT_FAILOVER_ATTEMPTS, DEFAULT_FAILOVER_D
 from redis.asyncio.multidb.healthcheck import LagAwareHealthCheck
 from redis.retry import Retry
 from redis.utils import dummy_fail
-from tests.test_scenario.conftest import RELAXED_TIMEOUT, use_mock_proxy
+from tests.test_scenario.conftest import (
+    RELAXED_TIMEOUT,
+    extract_cluster_fqdn,
+    use_mock_proxy,
+)
 from tests.test_scenario.fault_injector_client import (
     ActionRequest,
     ActionType,
@@ -34,7 +38,12 @@ logger = logging.getLogger(__name__)
 # rounds land after the link is already back and no failover is ever initiated. Probing
 # back to back keeps a round inside the outage.
 FAILOVER_HEALTH_CHECK_INTERVAL = 0.1
-NETWORK_FAILURE_DELAY = 3
+# The client fails over only when a command runs while the active database's circuit is
+# open, and a passing health check closes the circuit again within a probe round of the
+# link coming back. Commands that block on the dead link can miss a short outage
+# entirely, so the outage lasts long enough for a later command to see the open
+# circuit.
+NETWORK_FAILURE_DELAY = 10
 # Bounded here rather than left to pytest-timeout so a failover that never happens is
 # reported as a failover that never happened, instead of as a stack dump of whatever
 # the test was doing when the deadline passed. Kept well inside the per-test timeout so
@@ -61,12 +70,6 @@ LAG_AWARE_HEALTH_CHECK_TIMEOUT = 10
 # and end between two of them. Holding the link down for longer than a whole round
 # puts at least one PING probe inside the outage.
 LAG_AWARE_NETWORK_FAILURE_DELAY = 15
-# The client fails over only when a command runs while the active database's circuit is
-# open, and a passing health check closes the circuit again within a probe round of the
-# link coming back. Commands that block on the dead link can miss a short outage
-# entirely, so this outage lasts long enough for a later command to see the open
-# circuit.
-UNPLANNED_FAILURE_NETWORK_FAILURE_DELAY = 10
 
 
 def lag_aware_auth_basic():
@@ -436,15 +439,22 @@ class TestActiveActive:
             kwargs={"delay": LAG_AWARE_NETWORK_FAILURE_DELAY},
         )
 
-        # Adding additional health check to the client.
-        r_multi_db.add_health_check(
-            LagAwareHealthCheck(
-                verify_tls=False,
-                auth_basic=lag_aware_auth_basic(),
-                lag_aware_tolerance=10000,
-                health_check_timeout=LAG_AWARE_HEALTH_CHECK_TIMEOUT,
+        # Adding a lag aware health check to each database, on top of its default
+        # ping health check. Each one targets the REST API of the cluster that
+        # hosts its database. Databases are listed by descending weight, which
+        # is the order of the endpoints they were configured from.
+        for (database, _), endpoint in zip(
+            r_multi_db.get_databases(), config["endpoints"]
+        ):
+            database.add_health_check(
+                LagAwareHealthCheck(
+                    rest_api_url=extract_cluster_fqdn(endpoint),
+                    verify_tls=False,
+                    auth_basic=lag_aware_auth_basic(),
+                    lag_aware_tolerance=10000,
+                    health_check_timeout=LAG_AWARE_HEALTH_CHECK_TIMEOUT,
+                )
             )
-        )
 
         # Client initialized on the first command.
         retry.call_with_retry(
@@ -1066,7 +1076,6 @@ class TestActiveActive:
             target=trigger_network_failure_action,
             daemon=True,
             args=(fault_injector_client, config, event, failures),
-            kwargs={"delay": UNPLANNED_FAILURE_NETWORK_FAILURE_DELAY},
         )
 
         # Client initialized on the first command.

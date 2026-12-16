@@ -2,7 +2,7 @@ import os
 import re
 import time
 from contextlib import closing
-from threading import Thread
+from threading import Event, Thread
 from unittest import mock
 from unittest.mock import MagicMock
 
@@ -10,7 +10,12 @@ import pytest
 import redis
 from redis.cache import CacheConfig
 from redis.commands.metadata import StaticMetadataResolver
-from redis.connection import CacheProxyConnection, Connection, to_bool
+from redis.connection import (
+    CacheProxyConnection,
+    Connection,
+    ConnectionInterface,
+    to_bool,
+)
 from redis.event import (
     AfterConnectionReleasedEvent,
     EventDispatcher,
@@ -25,6 +30,7 @@ from redis.retry import Retry
 from redis.utils import SSL_AVAILABLE
 
 from .conftest import (
+    RE_AUTH_CREDENTIALS,
     _get_client,
     skip_if_redis_enterprise,
     skip_if_resp_version,
@@ -57,12 +63,19 @@ class DummyConnection:
         self.kwargs = kwargs
         self.pid = os.getpid()
         self._sock = None
+        self._needs_auth = True
 
     def connect(self):
         self._sock = mock.Mock()
+        self._needs_auth = False
 
     def disconnect(self):
         self._sock = None
+        self._needs_auth = True
+
+    @property
+    def is_connected(self) -> bool:
+        return self._sock is not None
 
     def can_read(self, timeout: float = 0) -> bool:
         return False
@@ -71,6 +84,9 @@ class DummyConnection:
         return False
 
     def re_auth(self):
+        pass
+
+    def set_re_auth_token(self, token):
         pass
 
 
@@ -182,11 +198,39 @@ class TestConnectionPool:
             pool.get_connection()
 
     @pytest.mark.fixed_client
+    @pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+    def test_re_auth_sends_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ):
+        pool = self.get_pool(connection_class=DummyConnection)
+        free = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+        )
+        in_use = mock.Mock(spec=Connection)
+        pool._available_connections.append(free)
+        pool._in_use_connections.add(in_use)
+
+        pool.re_auth_callback(credentials)
+
+        free.send_command.assert_called_once_with("AUTH", *auth_args)
+        in_use.set_re_auth_token.assert_called_once_with(credentials)
+
+    @pytest.mark.fixed_client
     def test_failed_re_auth_does_not_stop_the_other_connections(self):
         pool = self.get_pool(connection_class=DummyConnection)
-        failing = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        failing = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+        )
         failing.send_command.side_effect = redis.ConnectionError("broken")
-        other = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        other = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+        )
         in_use = mock.Mock(spec=Connection)
         pool._available_connections.extend([failing, other])
         pool._in_use_connections.add(in_use)
@@ -208,9 +252,19 @@ class TestConnectionPool:
         in-use connections get it, and the rejection is raised at the end.
         """
         pool = self.get_pool(connection_class=DummyConnection)
-        failing = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 3))
+        failing = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 3),
+            _needs_auth=False,
+        )
         failing.read_response.side_effect = redis.AuthenticationError("expired")
-        other = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        other = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+        )
         in_use = mock.Mock(spec=Connection)
         pool._available_connections.extend([failing, other])
         pool._in_use_connections.add(in_use)
@@ -232,11 +286,23 @@ class TestConnectionPool:
 
     @pytest.mark.fixed_client
     def test_re_auth_sends_every_auth_before_reading_a_reply(self):
-        """The pool lock is held for about one round trip, not one per connection."""
+        """The replies arrive in about one round trip, not one per connection."""
         pool = self.get_pool(connection_class=DummyConnection)
         calls = mock.Mock()
-        first = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
-        second = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        first = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+            **{"should_reconnect.return_value": False},
+        )
+        second = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+            **{"should_reconnect.return_value": False},
+        )
         calls.attach_mock(first, "first")
         calls.attach_mock(second, "second")
         pool._available_connections.extend([first, second])
@@ -247,7 +313,9 @@ class TestConnectionPool:
         pool.re_auth_callback(token)
 
         assert [
-            name for name, _, _ in calls.mock_calls if "set_re_auth" not in name
+            name
+            for name, _, _ in calls.mock_calls
+            if name.endswith(("send_command", "read_response"))
         ] == [
             "first.send_command",
             "second.send_command",
@@ -269,6 +337,46 @@ class TestConnectionPool:
         disconnected.set_re_auth_token.assert_not_called()
 
     @pytest.mark.fixed_client
+    def test_re_auth_skips_a_free_connection_that_needs_the_handshake(self):
+        """It authenticates in the handshake; running it here would hold the lock."""
+        pool = self.get_pool(connection_class=DummyConnection)
+        needs_auth = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=True
+        )
+        needs_auth.is_connected = True
+        pool._available_connections.append(needs_auth)
+
+        pool.re_auth_callback(mock.Mock())
+
+        needs_auth.send_command.assert_not_called()
+        needs_auth.set_re_auth_token.assert_not_called()
+
+    @pytest.mark.fixed_client
+    def test_re_auth_reaches_a_plain_connection_interface_implementation(self):
+        """One that does not track a handshake to run again still gets the AUTH."""
+
+        class PlainConnection(ConnectionInterface):
+            is_connected = True
+
+            def __init__(self):
+                self.pid = os.getpid()
+                self.retry = Retry(NoBackoff(), 0)
+                self.send_command = mock.Mock()
+                self.read_response = mock.Mock(return_value=b"OK")
+                self.set_re_auth_token = mock.Mock()
+
+        pool = self.get_pool(connection_class=DummyConnection)
+        conn = PlainConnection()
+        pool._available_connections.append(conn)
+        token = mock.Mock()
+        token.try_get.return_value = "user"
+        token.get_value.return_value = "token"
+
+        pool.re_auth_callback(token)
+
+        conn.send_command.assert_called_once_with("AUTH", "user", "token")
+
+    @pytest.mark.fixed_client
     def test_interrupted_re_auth_disconnects_the_connections_with_unread_replies(
         self,
     ):
@@ -281,9 +389,21 @@ class TestConnectionPool:
             pass
 
         pool = self.get_pool(connection_class=DummyConnection)
-        first = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        first = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+            **{"should_reconnect.return_value": False},
+        )
         first.read_response.side_effect = Interrupt()
-        second = mock.Mock(spec=Connection, retry=Retry(NoBackoff(), 0))
+        second = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+            **{"should_reconnect.return_value": False},
+        )
         pool._available_connections.extend([first, second])
 
         with pytest.raises(Interrupt):
@@ -292,6 +412,232 @@ class TestConnectionPool:
         first.disconnect.assert_called_once()
         second.disconnect.assert_called_once()
         second.read_response.assert_not_called()
+        # Both go back to the pool, disconnected.
+        assert pool._available_connections == [first, second]
+        assert not pool._in_use_connections
+
+    @pytest.mark.fixed_client
+    def test_re_auth_returns_each_connection_once_its_reply_is_read(self):
+        """
+        The pool lock is not held for the AUTH round trip, and a free
+        connection can be checked out once its reply is read, while the other
+        replies are still pending.
+        """
+        pool = self.get_pool(connection_class=DummyConnection)
+        first, second = (
+            mock.Mock(
+                spec=Connection,
+                pid=os.getpid(),
+                retry=Retry(NoBackoff(), 0),
+                _needs_auth=False,
+                **{
+                    "should_reconnect.return_value": False,
+                    "can_read.return_value": False,
+                },
+            )
+            for _ in range(2)
+        )
+        pool._available_connections.extend([first, second])
+        pool._created_connections = 2
+        second_read = Event()
+        second_reply = Event()
+        errors = []
+
+        def read_second_reply():
+            second_read.set()
+            assert second_reply.wait(timeout=5)
+            return b"OK"
+
+        def refresh():
+            try:
+                pool.re_auth_callback(token)
+            except BaseException as error:
+                errors.append(error)
+
+        second.read_response.side_effect = read_second_reply
+        token = mock.Mock()
+        token.try_get.return_value = "oid"
+        token.get_value.return_value = "value"
+
+        refresher = Thread(target=refresh)
+        refresher.start()
+        try:
+            assert second_read.wait(timeout=5)
+            assert _lock_is_free(pool._lock)
+            # second is still out for its AUTH round trip, and counts
+            # against max_connections
+            assert pool._in_use_connections == {second}
+            assert pool.get_connection() is first
+        finally:
+            second_reply.set()
+            refresher.join(timeout=5)
+
+        assert not errors
+        assert pool._available_connections == [second]
+        assert pool._in_use_connections == {first}
+        for connection in (first, second):
+            connection.send_command.assert_called_once_with("AUTH", "oid", "value")
+            connection.read_response.assert_called_once_with()
+
+    @pytest.mark.fixed_client
+    def test_an_older_re_auth_does_not_undo_a_newer_one(self):
+        """
+        A newer rotation that starts while an older one waits for an AUTH
+        reply defers its token to that connection. The older one's success
+        does not clear it.
+        """
+        pool = self.get_pool(connection_class=DummyConnection)
+        connection = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+            **{"should_reconnect.return_value": False},
+        )
+        pool._available_connections.append(connection)
+        first_read = Event()
+        first_reply = Event()
+        errors = []
+
+        def read_auth_response():
+            first_read.set()
+            assert first_reply.wait(timeout=5)
+            return b"OK"
+
+        def rotate(token):
+            try:
+                pool.re_auth_callback(token)
+            except BaseException as error:
+                errors.append(error)
+
+        connection.read_response.side_effect = read_auth_response
+        older = mock.Mock(**{"try_get.return_value": "default"})
+        older.get_value.return_value = "older"
+        newer = mock.Mock(**{"try_get.return_value": "default"})
+        newer.get_value.return_value = "newer"
+
+        first = Thread(target=rotate, args=(older,))
+        first.start()
+        try:
+            assert first_read.wait(timeout=5)
+            # The connection is out for the older AUTH, so the newer token is
+            # deferred to it
+            pool.re_auth_callback(newer)
+        finally:
+            first_reply.set()
+            first.join(timeout=5)
+
+        assert not errors
+        connection.send_command.assert_called_once_with("AUTH", "default", "older")
+        assert connection.set_re_auth_token.call_args_list[-1] == mock.call(newer)
+        assert pool._available_connections == [connection]
+
+    @pytest.mark.fixed_client
+    def test_re_auth_holds_the_pool_lock_when_the_pool_caches(self):
+        """
+        A cache hit drains the connection that stored the entry under the pool
+        lock, and the drain reads ordinary replies too, so with a cache the
+        AUTH reply is read under the pool lock.
+        """
+        pool = self.get_pool(connection_class=DummyConnection)
+        pool.cache = mock.Mock()
+        connection = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+            **{"should_reconnect.return_value": False},
+        )
+        pool._available_connections.append(connection)
+        lock_free = []
+
+        def read_auth_response():
+            lock_free.append(_lock_is_free(pool._lock))
+            return b"OK"
+
+        connection.read_response.side_effect = read_auth_response
+
+        pool.re_auth_callback(mock.Mock())
+
+        assert lock_free == [False]
+        assert pool._available_connections == [connection]
+
+    @pytest.mark.fixed_client
+    def test_re_auth_restores_a_newer_token_after_a_reconnect(self):
+        """
+        A newer rotation that starts during the retry of an older AUTH defers
+        its token. A reconnect in that retry runs the handshake, which clears
+        the pending token, and the older AUTH then replaces the newer
+        credentials, so the newer token is set pending again.
+        """
+        pool = self.get_pool(connection_class=DummyConnection)
+        connection = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 1),
+            _needs_auth=False,
+            **{
+                "should_reconnect.return_value": False,
+                "read_response.return_value": b"OK",
+            },
+        )
+        pool._available_connections.append(connection)
+        older = mock.Mock(**{"try_get.return_value": "default"})
+        older.get_value.return_value = "older"
+        newer = mock.Mock(**{"try_get.return_value": "default"})
+        newer.get_value.return_value = "newer"
+
+        def send_command(*args):
+            if connection.send_command.call_count == 1:
+                # The send fails, and a newer rotation starts before the retry
+                pool.re_auth_callback(newer)
+                raise redis.ConnectionError("connection lost")
+            # The retry reconnects, and the handshake clears the pending token
+            connection.set_re_auth_token(None)
+
+        connection.send_command.side_effect = send_command
+
+        pool.re_auth_callback(older)
+
+        assert connection.send_command.call_args_list == [
+            mock.call("AUTH", "default", "older"),
+            mock.call("AUTH", "default", "older"),
+        ]
+        assert connection.set_re_auth_token.call_args_list[-1] == mock.call(newer)
+        assert pool._available_connections == [connection]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("cause", ["marked", "retired"])
+    def test_re_auth_closes_a_connection_marked_or_retired_meanwhile(self, cause):
+        """
+        While its AUTH is out, the connection counts as in use: a maintenance
+        handler marks it for reconnect, or the pool is retired. It is closed
+        when it goes back, as a release closes it.
+        """
+        pool = self.get_pool(connection_class=DummyConnection)
+        connection = mock.Mock(
+            spec=Connection,
+            pid=os.getpid(),
+            retry=Retry(NoBackoff(), 0),
+            _needs_auth=False,
+            **{"should_reconnect.return_value": False},
+        )
+        pool._available_connections.append(connection)
+
+        def read_auth_response():
+            if cause == "marked":
+                connection.should_reconnect.return_value = True
+            else:
+                pool._retired = True
+            return b"OK"
+
+        connection.read_response.side_effect = read_auth_response
+
+        pool.re_auth_callback(mock.Mock())
+
+        connection.disconnect.assert_called_once_with()
+        assert pool._available_connections == [connection]
+        assert not pool._in_use_connections
 
     def test_reuse_previously_released_connection(self, master_connection_kwargs):
         pool = self.get_pool(connection_kwargs=master_connection_kwargs)
@@ -311,6 +657,22 @@ class TestConnectionPool:
 
         pool2.release(c1)
         assert len(pool2._available_connections) == 1
+
+    @pytest.mark.fixed_client
+    def test_retired_pool_disconnects_released_connection(self):
+        """
+        A retired pool closes every connection released to it, also one checked
+        out after it was retired, and still takes the connection back.
+        """
+        pool = self.get_pool(connection_class=DummyConnection)
+        pool._retired = True
+        connection = pool.get_connection()
+        assert connection._sock is not None
+
+        pool.release(connection)
+
+        assert connection._sock is None
+        assert pool._available_connections == [connection]
 
     @pytest.mark.fixed_client
     def test_repr_contains_db_info_tcp(self):
@@ -391,6 +753,650 @@ class TestBlockingConnectionPool:
         c2 = pool.get_connection()
         assert c1 != c2
 
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+    def test_re_auth_sends_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ):
+        pool = self.get_pool(max_connections=2)
+        free = mock.Mock(
+            spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False
+        )
+        in_use = mock.Mock(spec=Connection)
+        pool._connections.extend([free, in_use])
+        # One of the two slots holds the free connection, the other is the
+        # in-use one's
+        pool.pool.get_nowait()
+        pool.pool.get_nowait()
+        pool.pool.put_nowait(free)
+
+        pool.re_auth_callback(credentials)
+
+        free.send_command.assert_called_once_with("AUTH", *auth_args)
+        in_use.set_re_auth_token.assert_called_once_with(credentials)
+        assert pool.pool.get_nowait() is free
+
+    @pytest.mark.fixed_client
+    def test_checkout_during_idle_re_auth(self):
+        pool = self.get_pool(max_connections=1, timeout=0.05)
+        connection = pool.get_connection()
+        pool.release(connection)
+        token = mock.Mock()
+        token.try_get.return_value = "default"
+        token.get_value.return_value = "token"
+        auth_started = Event()
+        finish_auth = Event()
+        errors = []
+
+        def read_auth_response():
+            auth_started.set()
+            assert finish_auth.wait(timeout=5)
+            return b"OK"
+
+        def refresh():
+            try:
+                pool.re_auth_callback(token)
+            except BaseException as error:
+                errors.append(error)
+
+        connection.retry = Retry(NoBackoff(), 0)
+        connection.send_command = mock.Mock()
+        connection.read_response = mock.Mock(side_effect=read_auth_response)
+
+        refresher = Thread(target=refresh)
+        refresher.start()
+        try:
+            assert auth_started.wait(timeout=5)
+            # The connection stays out of the queue until its AUTH reply is read.
+            with pytest.raises(redis.ConnectionError, match="No connection available"):
+                pool.get_connection()
+        finally:
+            finish_auth.set()
+            refresher.join(timeout=5)
+
+        assert not errors
+        connection.send_command.assert_called_once_with("AUTH", "default", "token")
+        assert pool.get_connection() is connection
+
+    @pytest.mark.fixed_client
+    def test_release_applies_rotated_token(self, master_connection_kwargs):
+        with redis.BlockingConnectionPool(
+            max_connections=1, **master_connection_kwargs
+        ) as pool:
+            connection = pool.get_connection()
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+
+            with (
+                mock.patch.object(connection, "send_command") as send_command,
+                mock.patch.object(connection, "read_response") as read_response,
+            ):
+                pool.re_auth_callback(token)
+                send_command.assert_not_called()
+
+                pool.release(connection)
+
+            send_command.assert_called_once_with("AUTH", "default", "token")
+            read_response.assert_called_once_with()
+            assert pool.get_connection() is connection
+
+    @pytest.mark.fixed_client
+    def test_release_during_idle_re_auth(self, master_connection_kwargs):
+        with redis.BlockingConnectionPool(
+            max_connections=2, **master_connection_kwargs
+        ) as pool:
+            idle = pool.get_connection()
+            in_use = pool.get_connection()
+            pool.release(idle)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            auth_started = Event()
+            finish_auth = Event()
+            errors = []
+
+            def read_auth_response():
+                auth_started.set()
+                assert finish_auth.wait(timeout=5)
+                return b"OK"
+
+            def refresh():
+                try:
+                    pool.re_auth_callback(token)
+                except BaseException as error:
+                    errors.append(error)
+
+            with (
+                mock.patch.object(idle, "send_command"),
+                mock.patch.object(
+                    idle, "read_response", side_effect=read_auth_response
+                ),
+                mock.patch.object(in_use, "send_command") as send_command,
+                mock.patch.object(in_use, "read_response") as read_response,
+            ):
+                refresher = Thread(target=refresh)
+                refresher.start()
+                try:
+                    assert auth_started.wait(timeout=5)
+                    # re_auth_callback() sets the token on the in-use
+                    # connections before the idle AUTH round trip, so the
+                    # release sends it, without waiting for that round trip.
+                    pool.release(in_use)
+                    send_command.assert_called_once_with("AUTH", "default", "token")
+                    read_response.assert_called_once_with()
+                finally:
+                    finish_auth.set()
+                    refresher.join(timeout=5)
+
+                assert not errors
+                assert in_use._re_auth_token is None
+                assert pool.get_connection() is idle
+                assert pool.get_connection() is in_use
+                # Nothing is pending, so the checkout sends no AUTH again.
+                send_command.assert_called_once()
+
+    @pytest.mark.fixed_client
+    def test_release_keeps_the_slot_when_re_auth_fails(self):
+        pool = self.get_pool(max_connections=1, timeout=0.05)
+        connection = pool.get_connection()
+        connection.re_auth = mock.Mock(
+            side_effect=[redis.ConnectionError("broken"), None]
+        )
+
+        pool.release(connection)
+
+        # The listener logs the failure and leaves the token pending, so the
+        # slot is not lost and the next checkout retries the AUTH.
+        assert pool.get_connection() is connection
+        assert connection.re_auth.call_count == 2
+
+    @pytest.mark.fixed_client
+    def test_checkout_does_not_fail_on_a_rejected_pending_token(
+        self, master_connection_kwargs
+    ):
+        """A rotation the server rejects must not fail every checkout."""
+        with redis.BlockingConnectionPool(
+            max_connections=1, **master_connection_kwargs
+        ) as pool:
+            r = redis.Redis(connection_pool=pool)
+            assert r.ping() is True
+            connection = pool.get_connection()
+            pool.release(connection)
+            # Idle with a token pending, as a rotation leaves it. The server
+            # rejects it, because that user doesn't exist.
+            token = mock.Mock()
+            token.try_get.return_value = "re-auth-test-no-such-user"
+            token.get_value.return_value = "token"
+            connection.set_re_auth_token(token)
+
+            # The checkout logs the failure and hands the connection out.
+            assert r.ping() is True
+            assert r.ping() is True
+
+    @pytest.mark.fixed_client
+    def test_checkout_keeps_a_failed_pending_token_pending(
+        self, master_connection_kwargs
+    ):
+        with redis.BlockingConnectionPool(
+            max_connections=1, **master_connection_kwargs
+        ) as pool:
+            connection = pool.get_connection()
+            pool.release(connection)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            connection.set_re_auth_token(token)
+
+            with (
+                mock.patch.object(connection, "send_command"),
+                mock.patch.object(
+                    connection,
+                    "read_response",
+                    side_effect=redis.ResponseError("rejected"),
+                ),
+            ):
+                assert pool.get_connection() is connection
+
+            # The socket is still authenticated with the previous credentials,
+            # and the token stays pending for the next checkout to retry.
+            assert connection._re_auth_token is token
+            assert connection.is_connected
+
+    @pytest.mark.fixed_client
+    def test_listener_error_still_returns_the_connection(self):
+        pool = self.get_pool(max_connections=1, timeout=0.05)
+        connection = pool.get_connection()
+
+        with mock.patch.object(
+            pool._event_dispatcher, "dispatch", side_effect=RuntimeError("listener")
+        ):
+            with pytest.raises(RuntimeError, match="listener"):
+                pool.release(connection)
+
+        assert pool._get_free_connections() == {connection}
+        assert pool.get_connection() is connection
+
+    @pytest.mark.fixed_client
+    @pytest.mark.onlynoncluster
+    def test_pipeline_reset_releases_once_when_the_release_raises(
+        self, master_connection_kwargs
+    ):
+        with redis.BlockingConnectionPool(
+            max_connections=2, timeout=0.05, **master_connection_kwargs
+        ) as pool:
+            r = redis.Redis(connection_pool=pool)
+            # Keep the other connection out so the queue has room for a duplicate.
+            pool.get_connection()
+
+            with r.pipeline() as pipe:
+                pipe.watch("key")
+                connection = pipe.connection
+                with mock.patch.object(
+                    pool._event_dispatcher,
+                    "dispatch",
+                    side_effect=RuntimeError("listener"),
+                ):
+                    with pytest.raises(RuntimeError, match="listener"):
+                        pipe.reset()
+                # __exit__() resets the pipeline again, and must not release
+                # the same connection a second time.
+
+            assert list(pool.pool.queue).count(connection) == 1
+
+    @pytest.mark.fixed_client
+    @pytest.mark.onlynoncluster
+    def test_failed_re_auth_on_release_does_not_queue_twice(
+        self, master_connection_kwargs
+    ):
+        with redis.BlockingConnectionPool(
+            max_connections=2, timeout=0.05, **master_connection_kwargs
+        ) as pool:
+            r = redis.Redis(connection_pool=pool)
+            # Keep the other connection out so the queue has room for a duplicate.
+            pool.get_connection()
+            token = mock.Mock()
+            # The server rejects AUTH for a user that doesn't exist.
+            token.try_get.return_value = "re-auth-test-no-such-user"
+            token.get_value.return_value = "token"
+
+            with r.pipeline() as pipe:
+                pipe.watch("key")
+                connection = pipe.connection
+                pool.re_auth_callback(token)
+                # Release runs the deferred AUTH, which fails. __exit__()
+                # then resets the pipeline again.
+                pipe.reset()
+
+            assert list(pool.pool.queue).count(connection) == 1
+
+    @pytest.mark.fixed_client
+    def test_idle_re_auth_clears_an_older_pending_token(self, master_connection_kwargs):
+        with redis.BlockingConnectionPool(
+            max_connections=1, **master_connection_kwargs
+        ) as pool:
+            connection = pool.get_connection()
+            pool.release(connection)
+            # Idle with a token pending, as a release during an earlier
+            # rotation leaves it. That token has since expired.
+            expired = mock.Mock()
+            expired.try_get.return_value = "re-auth-test-no-such-user"
+            expired.get_value.return_value = "expired"
+            connection.set_re_auth_token(expired)
+            # The AUTH reaches the server, so it needs credentials the
+            # server accepts.
+            username = master_connection_kwargs.get("username", "default")
+            password = master_connection_kwargs.get("password", "token")
+            token = mock.Mock()
+            token.try_get.return_value = username
+            token.get_value.return_value = password
+
+            with mock.patch.object(
+                connection, "send_command", wraps=connection.send_command
+            ) as send_command:
+                pool.re_auth_callback(token)
+                assert pool.get_connection() is connection
+
+            send_command.assert_called_once_with("AUTH", username, password)
+
+    @pytest.mark.fixed_client
+    def test_re_auth_continues_past_a_rejected_free_connection(
+        self, master_connection_kwargs
+    ):
+        with redis.BlockingConnectionPool(
+            max_connections=3, **master_connection_kwargs
+        ) as pool:
+            rejected = pool.get_connection()
+            accepted = pool.get_connection()
+            in_use = pool.get_connection()
+            pool.release(rejected)
+            pool.release(accepted)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+
+            with (
+                mock.patch.object(rejected, "send_command"),
+                mock.patch.object(
+                    rejected,
+                    "read_response",
+                    side_effect=redis.AuthenticationError("rejected"),
+                ),
+                mock.patch.object(accepted, "send_command") as send_command,
+                mock.patch.object(accepted, "read_response"),
+            ):
+                with pytest.raises(redis.AuthenticationError, match="rejected"):
+                    pool.re_auth_callback(token)
+
+            # The rejected connection keeps the token pending, like an in-use
+            # one, and both go back in the queue.
+            send_command.assert_called_once_with("AUTH", "default", "token")
+            assert rejected._re_auth_token is token
+            assert accepted._re_auth_token is None
+            assert in_use._re_auth_token is token
+            assert pool._get_free_connections() == {rejected, accepted}
+
+    @pytest.mark.fixed_client
+    def test_interrupted_re_auth_disconnects_the_unread_connections(
+        self, master_connection_kwargs
+    ):
+        class Interrupt(BaseException):
+            pass
+
+        with redis.BlockingConnectionPool(
+            max_connections=2, **master_connection_kwargs
+        ) as pool:
+            first = pool.get_connection()
+            second = pool.get_connection()
+            pool.release(first)
+            pool.release(second)
+
+            with (
+                mock.patch.object(first, "send_command"),
+                mock.patch.object(first, "read_response", side_effect=Interrupt()),
+                mock.patch.object(second, "send_command"),
+                mock.patch.object(second, "read_response") as read_response,
+            ):
+                # Read least recently used first, so each goes back to the
+                # LIFO queue in its old order: first is read first.
+                with pytest.raises(Interrupt):
+                    pool.re_auth_callback(mock.Mock())
+
+            # Their AUTH replies would be read by the next command on them.
+            read_response.assert_not_called()
+            assert not first.is_connected
+            assert not second.is_connected
+            assert pool._get_free_connections() == {first, second}
+
+    @pytest.mark.fixed_client
+    def test_re_auth_keeps_the_queue_lifo(self, master_connection_kwargs):
+        with redis.BlockingConnectionPool(
+            max_connections=2, **master_connection_kwargs
+        ) as pool:
+            first = pool.get_connection()
+            second = pool.get_connection()
+            pool.release(first)
+            pool.release(second)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+
+            with (
+                mock.patch.object(first, "send_command"),
+                mock.patch.object(first, "read_response"),
+                mock.patch.object(second, "send_command"),
+                mock.patch.object(second, "read_response"),
+            ):
+                pool.re_auth_callback(token)
+
+            # second was released last, so it is still handed out first.
+            assert pool.get_connection() is second
+
+    @pytest.mark.fixed_client
+    def test_blocked_checkout_gets_a_connection_once_its_reply_is_read(
+        self, master_connection_kwargs
+    ):
+        with redis.BlockingConnectionPool(
+            max_connections=2, timeout=5, **master_connection_kwargs
+        ) as pool:
+            first = pool.get_connection()
+            second = pool.get_connection()
+            pool.release(first)
+            pool.release(second)
+            second_read = Event()
+            second_reply = Event()
+            errors = []
+
+            def read_second_reply():
+                second_read.set()
+                assert second_reply.wait(timeout=5)
+                return b"OK"
+
+            def refresh():
+                try:
+                    pool.re_auth_callback(token)
+                except BaseException as error:
+                    errors.append(error)
+
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+
+            with (
+                mock.patch.object(first, "send_command"),
+                mock.patch.object(first, "read_response"),
+                mock.patch.object(second, "send_command"),
+                mock.patch.object(
+                    second, "read_response", side_effect=read_second_reply
+                ),
+            ):
+                refresher = Thread(target=refresh)
+                refresher.start()
+                try:
+                    assert second_read.wait(timeout=5)
+                    # The least recently used one is read first, so second's
+                    # reply is pending once first is back in the queue.
+                    assert _lock_is_free(pool._lock)
+                    assert pool.get_connection() is first
+                finally:
+                    second_reply.set()
+                    refresher.join(timeout=5)
+
+            assert not errors
+            assert pool._get_free_connections() == {second}
+
+    @pytest.mark.fixed_client
+    def test_an_older_re_auth_does_not_undo_a_newer_one(self, master_connection_kwargs):
+        with redis.BlockingConnectionPool(
+            max_connections=1, **master_connection_kwargs
+        ) as pool:
+            connection = pool.get_connection()
+            pool.release(connection)
+            first_read = Event()
+            first_reply = Event()
+            errors = []
+
+            def read_auth_response():
+                first_read.set()
+                assert first_reply.wait(timeout=5)
+                return b"OK"
+
+            def rotate(token):
+                try:
+                    pool.re_auth_callback(token)
+                except BaseException as error:
+                    errors.append(error)
+
+            older = mock.Mock(**{"try_get.return_value": "default"})
+            older.get_value.return_value = "older"
+            newer = mock.Mock(**{"try_get.return_value": "default"})
+            newer.get_value.return_value = "newer"
+
+            with (
+                mock.patch.object(connection, "send_command") as send_command,
+                mock.patch.object(
+                    connection, "read_response", side_effect=read_auth_response
+                ),
+            ):
+                first = Thread(target=rotate, args=(older,))
+                first.start()
+                try:
+                    assert first_read.wait(timeout=5)
+                    # Out of the queue for the older AUTH, so the newer token
+                    # is deferred to it
+                    pool.re_auth_callback(newer)
+                finally:
+                    first_reply.set()
+                    first.join(timeout=5)
+
+            assert not errors
+            send_command.assert_called_once_with("AUTH", "default", "older")
+            assert connection._re_auth_token is newer
+            assert pool._get_free_connections() == {connection}
+
+    @pytest.mark.fixed_client
+    def test_re_auth_holds_the_pool_lock_when_the_pool_caches(
+        self, master_connection_kwargs
+    ):
+        with redis.BlockingConnectionPool(
+            max_connections=1, **master_connection_kwargs
+        ) as pool:
+            connection = pool.get_connection()
+            pool.release(connection)
+            pool.cache = mock.Mock()
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            lock_free = []
+
+            def read_auth_response():
+                lock_free.append(_lock_is_free(pool._lock))
+                return b"OK"
+
+            try:
+                with (
+                    mock.patch.object(connection, "send_command"),
+                    mock.patch.object(
+                        connection, "read_response", side_effect=read_auth_response
+                    ),
+                ):
+                    pool.re_auth_callback(token)
+            finally:
+                pool.cache = None
+
+            # A cache hit drains the entry's connection under the pool lock,
+            # so with a cache the AUTH reply is read under it too
+            assert lock_free == [False]
+            assert pool._get_free_connections() == {connection}
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("cause", ["marked", "retired"])
+    def test_re_auth_closes_a_connection_marked_or_retired_meanwhile(
+        self, cause, master_connection_kwargs
+    ):
+        with redis.BlockingConnectionPool(
+            max_connections=1, **master_connection_kwargs
+        ) as pool:
+            connection = pool.get_connection()
+            pool.release(connection)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+
+            def read_auth_response():
+                # Out of the queue for its AUTH, so a maintenance handler
+                # counts it as in use
+                if cause == "marked":
+                    connection.mark_for_reconnect()
+                else:
+                    pool._retired = True
+                return b"OK"
+
+            with (
+                mock.patch.object(connection, "send_command"),
+                mock.patch.object(
+                    connection, "read_response", side_effect=read_auth_response
+                ),
+            ):
+                pool.re_auth_callback(token)
+
+            assert not connection.is_connected
+            assert not connection.should_reconnect()
+            assert pool._get_free_connections() == {connection}
+
+    @pytest.mark.fixed_client
+    def test_release_runs_the_auth_before_the_connection_is_queued(
+        self, master_connection_kwargs
+    ):
+        with redis.BlockingConnectionPool(
+            max_connections=1, **master_connection_kwargs
+        ) as pool:
+            connection = pool.get_connection()
+            observed = []
+
+            def read_response():
+                observed.append(
+                    (
+                        connection in pool._get_free_connections(),
+                        _lock_is_free(pool._lock),
+                    )
+                )
+                return b"OK"
+
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            connection.set_re_auth_token(token)
+
+            with (
+                mock.patch.object(connection, "send_command"),
+                mock.patch.object(
+                    connection, "read_response", side_effect=read_response
+                ),
+            ):
+                pool.release(connection)
+
+            assert observed == [(False, True)]
+            assert pool._get_free_connections() == {connection}
+
+    @pytest.mark.fixed_client
+    def test_release_skips_the_auth_for_a_connection_it_no_longer_owns(
+        self, master_connection_kwargs
+    ):
+        """It is disconnected instead of returned, so the AUTH is pointless."""
+        with redis.BlockingConnectionPool(
+            max_connections=1, **master_connection_kwargs
+        ) as pool:
+            connection = pool.get_connection()
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            connection.set_re_auth_token(token)
+
+            with (
+                mock.patch.object(connection, "send_command") as send_command,
+                mock.patch.object(pool, "owns_connection", return_value=False),
+            ):
+                pool.release(connection)
+
+            send_command.assert_not_called()
+            assert connection._re_auth_token is token
+            assert not connection.is_connected
+
+    @pytest.mark.fixed_client
+    def test_set_retry_updates_pooled_connections(self):
+        pool = self.get_pool()
+        free = pool.get_connection()
+        in_use = pool.get_connection()
+        pool.release(free)
+        retry = Retry(NoBackoff(), 5)
+
+        pool.set_retry(retry)
+
+        assert pool.connection_kwargs["retry"] is retry
+        assert free.retry is retry
+        assert in_use.retry is retry
+
     def test_capacity_survives_failed_connection_creation(self):
         pool = redis.BlockingConnectionPool(
             connection_class=failing_connection_class(2),
@@ -465,6 +1471,24 @@ class TestBlockingConnectionPool:
         pool.release(c1)
         c2 = pool.get_connection()
         assert c1 == c2
+
+    @pytest.mark.fixed_client
+    def test_retired_pool_disconnects_released_connection(self):
+        """
+        A retired pool closes every connection released to it, also one checked
+        out after it was retired, and still takes the connection back.
+        """
+        pool = redis.BlockingConnectionPool(
+            connection_class=DummyConnection, max_connections=1
+        )
+        pool._retired = True
+        connection = pool.get_connection()
+        assert connection._sock is not None
+
+        pool.release(connection)
+
+        assert connection._sock is None
+        assert pool.get_connection() is connection
 
     @pytest.mark.fixed_client
     def test_repr_contains_db_info_tcp(self):
@@ -756,6 +1780,18 @@ class TestConnectionPoolURLParsing:
         assert pool.connection_class == redis.Connection
         assert_kwargs_subset(
             pool.connection_kwargs, {"host": "localhost", "a": "1", "b": "2"}
+        )
+
+    def test_ismaster_querystring(self):
+        pool = redis.ConnectionPool.from_url("redis://localhost/1?is_master=0")
+        assert pool.connection_class == redis.Connection
+        assert_kwargs_subset(
+            pool.connection_kwargs, {"host": "localhost", "db": 1, "is_master": False}
+        )
+        pool = redis.ConnectionPool.from_url("redis://localhost/1?is_master=false")
+        assert pool.connection_class == redis.Connection
+        assert_kwargs_subset(
+            pool.connection_kwargs, {"host": "localhost", "db": 1, "is_master": False}
         )
 
     def test_calling_from_subclass_returns_correct_instance(self):
@@ -1640,8 +2676,9 @@ class TestDeferredReAuthOnRelease:
     @staticmethod
     def _in_use_connection_with_pending_auth(pool, read_response):
         connection = Connection()
-        # Connected, as far as re_auth() can tell
+        # Connected and through the handshake, as far as re_auth() can tell
         connection._sock = mock.Mock()
+        connection._needs_auth = False
         connection.send_command = mock.Mock()
         connection.read_response = mock.Mock(side_effect=read_response)
         token = mock.Mock()
@@ -1678,6 +2715,19 @@ class TestDeferredReAuthOnRelease:
         pool.release(connection)
 
         assert connection.send_command.call_count == 2
+        assert connection._re_auth_token is None
+
+    @pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+    def test_deferred_auth_sends_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ):
+        pool = redis.ConnectionPool()
+        connection, _ = self._in_use_connection_with_pending_auth(pool, b"OK")
+        connection.set_re_auth_token(credentials)
+
+        pool.release(connection)
+
+        connection.send_command.assert_called_once_with("AUTH", *auth_args)
         assert connection._re_auth_token is None
 
     def test_disconnected_connection_is_not_reconnected_to_send_the_auth(self):
