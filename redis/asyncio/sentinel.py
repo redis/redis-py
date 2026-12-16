@@ -1,6 +1,7 @@
 import asyncio
 import random
 import weakref
+from contextlib import aclosing
 from typing import (
     Any,
     AsyncIterator,
@@ -74,11 +75,12 @@ class SentinelManagedConnection(Connection):
         if self.connection_pool.is_master:
             await self.connect_to(await self.connection_pool.get_master_address())
         else:
-            async for slave in self.connection_pool.rotate_slaves():
-                try:
-                    return await self.connect_to(slave)
-                except ConnectionError:
-                    continue
+            async with aclosing(self.connection_pool.rotate_slaves()) as slaves:
+                async for slave in slaves:
+                    try:
+                        return await self.connect_to(slave)
+                    except (ConnectionError, TimeoutError):
+                        continue
             raise SlaveNotFoundError  # Never be here
 
     async def connect(self):
@@ -188,6 +190,15 @@ class SentinelConnectionPool(ConnectionPool):
             # so disconnect it now and let its next use ask Sentinel again.
             connection.mark_for_reconnect()
         await super().release(connection)
+
+    def _must_reconnect_on_return(self, connection: Connection) -> bool:
+        # Still connected to a master that Sentinel no longer reports: it was
+        # out for its AUTH when get_master_address() disconnected the idle
+        # connections, so disconnect it now, as release() does. Checked under
+        # the pool lock, so a master change cannot slip in before the return.
+        if not self.owns_connection(connection):
+            return True
+        return super()._must_reconnect_on_return(connection)
 
     async def get_master_address(self):
         master_address = await self.sentinel_manager.discover_master(self.service_name)

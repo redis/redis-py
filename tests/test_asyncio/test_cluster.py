@@ -114,6 +114,7 @@ from tests.test_command_metadata import (
     slot_routed_static_commands,
 )
 from tests.conftest import (
+    RE_AUTH_CREDENTIALS,
     assert_resp_response,
     expects_resp2_shape,
     expects_unified_shape,
@@ -10114,6 +10115,25 @@ class TestNodesManager:
         return connection
 
     @pytest.mark.fixed_client
+    @pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+    async def test_re_auth_sends_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ) -> None:
+        node = ClusterNode(default_host, 7000)
+        free = self._re_auth_connection(False)
+        in_use = self._re_auth_connection(False)
+        node._free.append(free)
+        node._connections.extend([free, in_use])
+
+        await node.re_auth_callback(credentials)
+
+        free.send_command.assert_awaited_once_with("AUTH", *auth_args)
+        in_use.set_re_auth_token.assert_called_once_with(credentials)
+        # Not connected, so the node is not reported unclosed when collected
+        for connection in (free, in_use):
+            connection.is_connected = False
+
+    @pytest.mark.fixed_client
     async def test_re_auth_skips_free_connections_that_are_not_usable(
         self,
     ) -> None:
@@ -10121,7 +10141,8 @@ class TestNodesManager:
         A free connection that is disconnected, or marked for reconnect (its
         socket may be dead), would raise if re-authenticated and stop the
         token renewal. It is skipped - it authenticates with fresh credentials
-        when it reconnects on acquire - and stays in the free queue.
+        when it reconnects on acquire - and released back to the free queue,
+        which closes the marked one first.
         """
         node = ClusterNode(default_host, 7000)
         marked = self._re_auth_connection(True, ConnectionError("dead socket"))
@@ -10143,7 +10164,12 @@ class TestNodesManager:
         disconnected.send_command.assert_not_called()
         healthy.send_command.assert_awaited_once_with("AUTH", "oid", "value")
         healthy.read_response.assert_awaited_once()
-        assert list(node._free) == [marked, disconnected, healthy]
+        # The marked one is closed in the background and then queued
+        await asyncio.gather(*node._background_tasks)
+        marked.disconnect.assert_awaited_once_with()
+        disconnected.disconnect.assert_not_called()
+        healthy.disconnect.assert_not_called()
+        assert list(node._free) == [disconnected, healthy, marked]
 
     @pytest.mark.fixed_client
     async def test_re_auth_skips_a_free_connection_that_needs_the_handshake(
@@ -10318,6 +10344,180 @@ class TestNodesManager:
         second._force_disconnect.assert_called_once()
         second.read_response.assert_not_awaited()
         assert sorted(map(id, node._free)) == sorted(map(id, [first, second]))
+        for connection in (first, second):
+            connection.is_connected = False
+
+    @pytest.mark.fixed_client
+    async def test_re_auth_returns_each_connection_once_its_reply_is_read(
+        self,
+    ) -> None:
+        """
+        On a node at max_connections, a command acquires a connection whose
+        AUTH reply is read while the other replies are still pending, instead
+        of raising MaxConnectionsError.
+        """
+        node = ClusterNode(default_host, 7000, max_connections=2)
+        first = self._re_auth_connection(False)
+        second = self._re_auth_connection(False)
+        node._connections.extend([first, second])
+        node._free.extend([first, second])
+        second_read = asyncio.Event()
+        second_reply = asyncio.Event()
+
+        async def read_second_reply():
+            second_read.set()
+            await second_reply.wait()
+            return b"OK"
+
+        second.read_response.side_effect = read_second_reply
+        token = mock.Mock()
+        token.try_get.return_value = "oid"
+        token.get_value.return_value = "value"
+
+        refresh = asyncio.create_task(node.re_auth_callback(token))
+        try:
+            await second_read.wait()
+            assert node.acquire_connection() is first
+            # second is still out for its AUTH round trip
+            with pytest.raises(MaxConnectionsError):
+                node.acquire_connection()
+        finally:
+            second_reply.set()
+            await refresh
+
+        assert list(node._free) == [second]
+        for connection in (first, second):
+            connection.send_command.assert_awaited_once_with("AUTH", "oid", "value")
+            connection.read_response.assert_awaited_once()
+            connection.is_connected = False
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("outcome", ["accepted", "rejected"])
+    async def test_an_older_re_auth_does_not_undo_a_newer_one(self, outcome) -> None:
+        """
+        A newer rotation that starts while an older one is sending defers its
+        token to the connections the older one took. The older one sends no
+        AUTH on the ones it has not reached, and neither its success nor its
+        failure replaces the newer token.
+        """
+        node = ClusterNode(default_host, 7000)
+        sent = self._re_auth_connection(False)
+        unsent = self._re_auth_connection(False)
+        node._connections.extend([sent, unsent])
+        node._free.extend([sent, unsent])
+        sending = asyncio.Event()
+        finish_send = asyncio.Event()
+
+        async def send_auth(*args):
+            sending.set()
+            await finish_send.wait()
+
+        sent.send_command.side_effect = send_auth
+        if outcome == "rejected":
+            sent.read_response.side_effect = AuthenticationError("rejected")
+        older = mock.Mock(**{"try_get.return_value": "oid"})
+        older.get_value.return_value = "older"
+        newer = mock.Mock(**{"try_get.return_value": "oid"})
+        newer.get_value.return_value = "newer"
+
+        first = asyncio.create_task(node.re_auth_callback(older))
+        try:
+            await sending.wait()
+            # Both are out of _free for the older rotation, so the newer token
+            # is deferred to them
+            await node.re_auth_callback(newer)
+        finally:
+            finish_send.set()
+            results = await asyncio.gather(first, return_exceptions=True)
+
+        if outcome == "rejected":
+            assert isinstance(results[0], AuthenticationError)
+        else:
+            assert results[0] is None
+        sent.send_command.assert_awaited_once_with("AUTH", "oid", "older")
+        unsent.send_command.assert_not_called()
+        for connection in (sent, unsent):
+            assert connection.set_re_auth_token.call_args_list[-1] == mock.call(newer)
+            connection.is_connected = False
+        assert sorted(map(id, node._free)) == sorted(map(id, [sent, unsent]))
+
+    @pytest.mark.fixed_client
+    async def test_re_auth_sends_no_older_auth_after_a_newer_rotation_started(
+        self,
+    ) -> None:
+        """
+        A newer rotation that starts while the prepare of a connection awaits
+        defers its token, which the prepare may send. The older AUTH must not
+        follow it, or the connection would end on the older token.
+        """
+        node = ClusterNode(default_host, 7000)
+        connection = self._re_auth_connection(False)
+        node._connections.append(connection)
+        node._free.append(connection)
+        preparing = asyncio.Event()
+        finish_prepare = asyncio.Event()
+
+        async def can_read(*args, **kwargs):
+            preparing.set()
+            await finish_prepare.wait()
+            return False
+
+        connection.can_read.side_effect = can_read
+        older = mock.Mock(**{"try_get.return_value": "oid"})
+        older.get_value.return_value = "older"
+        newer = mock.Mock(**{"try_get.return_value": "oid"})
+        newer.get_value.return_value = "newer"
+
+        first = asyncio.create_task(node.re_auth_callback(older))
+        try:
+            await preparing.wait()
+            await node.re_auth_callback(newer)
+        finally:
+            finish_prepare.set()
+            await first
+
+        connection.send_command.assert_not_called()
+        assert connection.set_re_auth_token.call_args_list[-1] == mock.call(newer)
+        assert list(node._free) == [connection]
+        connection.is_connected = False
+
+    @pytest.mark.fixed_client
+    async def test_re_auth_closes_connections_of_a_node_retired_meanwhile(
+        self,
+    ) -> None:
+        """
+        A topology refresh that retires the node while an AUTH reply is pending
+        closes only the free connections. The one out for its AUTH is closed
+        when it is released, so no socket stays open on the retired node.
+        """
+        node = ClusterNode(default_host, 7000)
+        first = self._re_auth_connection(False)
+        second = self._re_auth_connection(False)
+        node._connections.extend([first, second])
+        node._free.extend([first, second])
+        second_read = asyncio.Event()
+        second_reply = asyncio.Event()
+
+        async def read_second_reply():
+            second_read.set()
+            await second_reply.wait()
+            return b"OK"
+
+        second.read_response.side_effect = read_second_reply
+
+        refresh = asyncio.create_task(node.re_auth_callback(mock.Mock()))
+        try:
+            await second_read.wait()
+            node._retired = True
+        finally:
+            second_reply.set()
+            await refresh
+        await asyncio.gather(*node._background_tasks)
+
+        # first was back before the node was retired, so the refresh closes it
+        first.disconnect.assert_not_called()
+        second.disconnect.assert_awaited_once_with()
+        assert list(node._free) == [first, second]
         for connection in (first, second):
             connection.is_connected = False
 
