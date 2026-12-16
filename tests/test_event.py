@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import threading
 import time
 from unittest.mock import Mock, AsyncMock
 
@@ -8,13 +10,18 @@ from redis import event
 from redis.credentials import StreamingCredentialProvider
 from redis.event import (
     AfterPooledConnectionsInstantiationEvent,
+    AfterPubSubConnectionInstantiationEvent,
+    AfterSingleConnectionInstantiationEvent,
     ClientType,
     EventListenerInterface,
     EventDispatcher,
     AsyncEventListenerInterface,
     RegisterReAuthForPooledConnections,
+    RegisterReAuthForPubSub,
+    RegisterReAuthForSingleConnection,
 )
 from redis.exceptions import AuthenticationError, ConnectionError
+from tests.conftest import RE_AUTH_CREDENTIALS
 
 
 @pytest.mark.fixed_client
@@ -201,6 +208,100 @@ class TestRegisterReAuthForPooledConnections:
 
         for pool in pools:
             pool.re_auth_callback.assert_awaited_once_with(token)
+
+    @pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+    def test_pools_get_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ):
+        credential_provider = Mock(spec=StreamingCredentialProvider)
+        pool = Mock()
+
+        RegisterReAuthForPooledConnections().listen(
+            AfterPooledConnectionsInstantiationEvent(
+                [pool], ClientType.SYNC, credential_provider
+            )
+        )
+        credential_provider.on_next.call_args.args[0](credentials)
+
+        pool.re_auth_callback.assert_called_once_with(credentials)
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+class TestRegisterReAuthForSingleConnection:
+    def test_auth_sends_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ):
+        connection = Mock()
+        connection.credential_provider = Mock(spec=StreamingCredentialProvider)
+
+        RegisterReAuthForSingleConnection().listen(
+            AfterSingleConnectionInstantiationEvent(
+                connection, ClientType.SYNC, threading.RLock()
+            )
+        )
+        connection.credential_provider.on_next.call_args.args[0](credentials)
+
+        connection.send_command.assert_called_once_with("AUTH", *auth_args)
+        connection.read_response.assert_called_once()
+
+    async def test_auth_sends_what_the_credential_provider_passed_async(
+        self, credentials, auth_args
+    ):
+        connection = AsyncMock()
+        connection.credential_provider = Mock(spec=StreamingCredentialProvider)
+
+        RegisterReAuthForSingleConnection().listen(
+            AfterSingleConnectionInstantiationEvent(
+                connection, ClientType.ASYNC, asyncio.Lock()
+            )
+        )
+        await connection.credential_provider.on_next.call_args.args[0](credentials)
+
+        connection.send_command.assert_awaited_once_with("AUTH", *auth_args)
+        connection.read_response.assert_awaited_once()
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+class TestRegisterReAuthForPubSub:
+    def test_auth_sends_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ):
+        connection = Mock()
+        connection.credential_provider = Mock(spec=StreamingCredentialProvider)
+        connection.get_protocol.return_value = 3
+        pool = Mock()
+
+        RegisterReAuthForPubSub().listen(
+            AfterPubSubConnectionInstantiationEvent(
+                connection, pool, ClientType.SYNC, threading.RLock()
+            )
+        )
+        connection.credential_provider.on_next.call_args.args[0](credentials)
+
+        connection.send_command.assert_called_once_with("AUTH", *auth_args)
+        connection.read_response.assert_called_once()
+        pool.re_auth_callback.assert_called_once_with(credentials)
+
+    async def test_auth_sends_what_the_credential_provider_passed_async(
+        self, credentials, auth_args
+    ):
+        connection = AsyncMock()
+        connection.credential_provider = Mock(spec=StreamingCredentialProvider)
+        connection.get_protocol = Mock(return_value=3)
+        pool = AsyncMock()
+
+        RegisterReAuthForPubSub().listen(
+            AfterPubSubConnectionInstantiationEvent(
+                connection, pool, ClientType.ASYNC, asyncio.Lock()
+            )
+        )
+        await connection.credential_provider.on_next.call_args.args[0](credentials)
+
+        connection.send_command.assert_awaited_once_with("AUTH", *auth_args)
+        connection.read_response.assert_awaited_once()
+        pool.re_auth_callback.assert_awaited_once_with(credentials)
 
 
 class TestReAuthConnectionListener:
