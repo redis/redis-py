@@ -208,6 +208,20 @@ def add_debug_log_for_connection_failure(
 # milliseconds. Above it, ``settimeout`` raises OverflowError or the wait is truncated.
 _MAX_SOCKET_TIMEOUT = (2**31 - 1) // 1000
 
+# How long a checkout waits, at most, for a connection that a token rotation has
+# out for its AUTH reply, before it opens a new connection. Each one goes back
+# as soon as its own reply is read, so the wait is normally about one round
+# trip. The limit also applies when socket_timeout is None: a read on a
+# connection whose TCP state a load balancer dropped can take minutes to fail.
+_RE_AUTH_CHECKOUT_MAX_WAIT_SECONDS = 1.0
+
+
+def _re_auth_checkout_wait(socket_timeout: float | None) -> float:
+    """How long a checkout waits for a connection out for its AUTH reply."""
+    if socket_timeout is None:
+        return _RE_AUTH_CHECKOUT_MAX_WAIT_SECONDS
+    return min(socket_timeout, _RE_AUTH_CHECKOUT_MAX_WAIT_SECONDS)
+
 
 class HiredisRespSerializer:
     def __init__(self, fallback=None, encode=None):
@@ -4496,6 +4510,14 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         self._created_connections = 0
         self._available_connections = []
         self._in_use_connections = set()
+        # The connections re_auth_callback() has out for their AUTH reply. They
+        # are in _in_use_connections too, so they count against
+        # max_connections, but a checkout waits for one instead of opening a
+        # connection or raising MaxConnectionsError.
+        self._connections_out_for_re_auth = set()
+        # Notified when one of them goes back, or a connection is released
+        # while some are out. Built on the current lock, which a fork replaces.
+        self._re_auth_returned = threading.Condition(self._lock)
 
         self._on_reset_after_fork()
 
@@ -4594,13 +4616,31 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         version="5.3.0",
     )
     def get_connection(self, command_name=None, *keys, **options) -> "Connection":
-        "Get a connection from the pool"
+        """
+        Get a connection from the pool.
+
+        When no connection is free but some are out for a token rotation's AUTH
+        reply, wait for one to come back before opening a new connection. The
+        wait lasts at most ``socket_timeout``, and never more than one second.
+        """
 
         # Start timing for observability
         self._checkpid()
         is_created = False
 
         with self._lock:
+            if not self._available_connections and self._connections_out_for_re_auth:
+                # Each goes back as soon as its own reply is read, so the wait
+                # is about one round trip. A new connection would stay in the
+                # pool, which grows by one at every rotation, and at
+                # max_connections the checkout would raise. On a timeout, carry
+                # on as if none were out.
+                self._re_auth_returned.wait_for(
+                    self._can_check_out_without_re_auth,
+                    timeout=_re_auth_checkout_wait(
+                        self.connection_kwargs.get("socket_timeout")
+                    ),
+                )
             try:
                 connection = self._available_connections.pop()
             except IndexError:
@@ -4653,6 +4693,12 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
             )
 
         return connection
+
+    def _can_check_out_without_re_auth(self) -> bool:
+        # A free connection, or none left out for a token rotation's AUTH reply
+        return (
+            bool(self._available_connections) or not self._connections_out_for_re_auth
+        )
 
     def ensure_connection(self, connection: "Connection") -> None:
         """Ensure that the connection object is connected and valid"""
@@ -4749,6 +4795,9 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                             )
                         connection.disconnect()
                     self._available_connections.append(connection)
+                    if self._connections_out_for_re_auth:
+                        # A checkout may be waiting for the rotation
+                        self._re_auth_returned.notify_all()
 
                     # Record state transition: USED -> IDLE
                     pool_name = get_pool_name(self)
@@ -4872,6 +4921,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                     available.append(conn)
             self._available_connections = available
             self._in_use_connections.update(free_connections)
+            self._connections_out_for_re_auth.update(free_connections)
         if self.cache is None:
             self._re_auth_connections(
                 free_connections, token, self._return_re_authed_connections
@@ -4984,10 +5034,11 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         was retired, or the pool no longer owns it (a Sentinel pool whose
         master changed). It stays in the pool and reconnects on its next use.
         No release listener runs and no metric changes: for those, the
-        connections stayed idle.
+        connections stayed idle. A checkout waiting for one of them is woken.
         """
         with self._lock:
             for conn in connections:
+                self._connections_out_for_re_auth.discard(conn)
                 try:
                     self._in_use_connections.remove(conn)
                 except KeyError:
@@ -5000,6 +5051,7 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
                 ):
                     conn.disconnect()
                 self._available_connections.append(conn)
+            self._re_auth_returned.notify_all()
 
     def _get_pool_lock(self):
         return self._lock

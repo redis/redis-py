@@ -85,6 +85,7 @@ from redis.connection import (
     _BUILTIN_CONNECT_FUNC_ATTR,
     HiredisRespSerializer,
     _is_not_auth_error,
+    _re_auth_checkout_wait,
 )
 from redis.credentials import CredentialProvider, UsernamePasswordCredentialProvider
 from redis.event import MaintenanceCompletedEvent
@@ -3296,6 +3297,14 @@ class ConnectionPool(
         self._in_use_connections: Set[AbstractConnection] = set()
         self.encoder_class = self.connection_kwargs.get("encoder_class", Encoder)
         self._lock = asyncio.Lock()
+        # The connections re_auth_callback() has out for their AUTH reply. They
+        # are in _in_use_connections too, so they count against
+        # max_connections, but a checkout waits for one instead of opening a
+        # connection or raising MaxConnectionsError.
+        self._connections_out_for_re_auth: Set[AbstractConnection] = set()
+        # Notified when one of them goes back, or a connection is released
+        # while some are out
+        self._re_auth_returned = asyncio.Condition(self._lock)
         # The token of the latest re_auth_callback, so an older rotation that
         # finishes later does not clear the newer token of a connection
         self._latest_re_auth_token: TokenInterface | None = None
@@ -3397,6 +3406,7 @@ class ConnectionPool(
 
         self._available_connections = []
         self._in_use_connections = weakref.WeakSet()
+        self._connections_out_for_re_auth = set()
 
     def __del__(self) -> None:
         """Clean up connection pool and record metrics when garbage collected."""
@@ -3444,9 +3454,32 @@ class ConnectionPool(
         version="5.3.0",
     )
     async def get_connection(self, command_name=None, *keys, **options):
-        """Get a connected connection from the pool"""
-        # Track connection count before to detect if a new connection is created
+        """
+        Get a connected connection from the pool.
+
+        When no connection is free but some are out for a token rotation's AUTH
+        reply, wait for one to come back before opening a new connection. The
+        wait lasts at most ``socket_timeout``, and never more than one second.
+        """
         async with self._lock:
+            if not self._available_connections and self._connections_out_for_re_auth:
+                # Each goes back as soon as its own reply is read, so the wait
+                # is about one round trip. A new connection would stay in the
+                # pool, which grows by one at every rotation, and at
+                # max_connections the checkout would raise. On a timeout, carry
+                # on as if none were out.
+                try:
+                    async with async_timeout(
+                        _re_auth_checkout_wait(
+                            self.connection_kwargs.get("socket_timeout")
+                        )
+                    ):
+                        await self._re_auth_returned.wait_for(
+                            self._can_check_out_without_re_auth
+                        )
+                except asyncio.TimeoutError:
+                    pass
+            # Track connection count before to detect if a new connection is created
             connections_before = len(self._available_connections) + len(
                 self._in_use_connections
             )
@@ -3498,6 +3531,12 @@ class ConnectionPool(
         except BaseException:
             await self.release(connection)
             raise
+
+    def _can_check_out_without_re_auth(self) -> bool:
+        # A free connection, or none left out for a token rotation's AUTH reply
+        return (
+            bool(self._available_connections) or not self._connections_out_for_re_auth
+        )
 
     def get_available_connection(self):
         """Get a connection from the pool, without making sure it is connected"""
@@ -3586,6 +3625,9 @@ class ConnectionPool(
                 finally:
                     # Even if disconnect() is cancelled, don't drop it.
                     self._available_connections.append(connection)
+                    if self._connections_out_for_re_auth:
+                        # A checkout may be waiting for the rotation
+                        self._re_auth_returned.notify_all()
         except BaseException as e:
             if disconnect_failed:
                 # It is back in the pool: still record the metrics.
@@ -3805,6 +3847,7 @@ class ConnectionPool(
                     available.append(conn)
             self._available_connections = available
             self._in_use_connections.update(free_connections)
+            self._connections_out_for_re_auth.update(free_connections)
         return free_connections
 
     def _must_reconnect_on_return(self, connection: AbstractConnection) -> bool:
@@ -3826,13 +3869,15 @@ class ConnectionPool(
         that ``_must_reconnect_on_return`` names, such as one marked for
         reconnect meanwhile, is disconnected first. It stays in the pool and
         reconnects on its next use. No release listener runs and no
-        metric changes: for those, the connections stayed idle.
+        metric changes: for those, the connections stayed idle. A checkout
+        waiting for one of them is woken.
         """
         locked = False
         try:
             async with self._lock:
                 locked = True
                 for conn in connections:
+                    self._connections_out_for_re_auth.discard(conn)
                     try:
                         self._in_use_connections.remove(conn)
                     except KeyError:
@@ -3849,6 +3894,7 @@ class ConnectionPool(
                             # reconnects
                             conn._force_disconnect()
                     self._available_connections.append(conn)
+                self._re_auth_returned.notify_all()
         except asyncio.CancelledError:
             if not locked and asyncio.current_task() not in self._background_releases:
                 # Cancelled while waiting for a contended lock: don't leak.

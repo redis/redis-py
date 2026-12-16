@@ -131,6 +131,7 @@ from redis.observability.metrics import RedisMetricsCollector
 
 from ..ssl_utils import get_tls_certificates
 from .compat import aclosing
+from .test_pubsub import EVENT_LOOP_TIMER_SLACK
 
 default_host = "127.0.0.1"
 default_port = 7000
@@ -10561,6 +10562,175 @@ class TestNodesManager:
 
         assert re_authed == ["a", "b"]
 
+    def _held_re_auth_node(self, max_connections=100, **connection_kwargs):
+        """
+        A node with one free connection whose AUTH reply is held until the
+        returned event is set. Later reads reply PONG.
+        """
+        node = ClusterNode(
+            default_host, 7000, max_connections=max_connections, **connection_kwargs
+        )
+        connection = self._re_auth_connection(False)
+        connection._resp2_fallback = False
+        node._connections.append(connection)
+        node._free.append(connection)
+        read_started = asyncio.Event()
+        finish_read = asyncio.Event()
+
+        async def read_response(*args, **kwargs):
+            if connection.read_response.await_count == 1:
+                read_started.set()
+                await finish_read.wait()
+                return b"OK"
+            return b"PONG"
+
+        connection.read_response.side_effect = read_response
+        return node, connection, read_started, finish_read
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("max_connections", [100, 1], ids=["default", "at-limit"])
+    async def test_command_waits_for_a_connection_out_for_its_re_auth_reply(
+        self, max_connections
+    ) -> None:
+        """
+        It neither opens a connection that the node would keep, nor raises
+        MaxConnectionsError at the limit: it runs on the connection once its
+        AUTH reply is read.
+        """
+        node, connection, read_started, finish_read = self._held_re_auth_node(
+            max_connections
+        )
+
+        refresh = asyncio.create_task(node.re_auth_callback(mock.Mock()))
+        command = None
+        try:
+            await read_started.wait()
+            command = asyncio.create_task(node.execute_command("PING"))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            # Waiting for the AUTH reply, with no connection opened
+            assert not command.done()
+            assert node._connections == [connection]
+        finally:
+            finish_read.set()
+            await refresh
+
+        await asyncio.wait_for(command, timeout=5)
+        assert node._connections == [connection]
+        assert connection.read_response.await_count == 2
+        assert list(node._free) == [connection]
+        connection.is_connected = False
+
+    @pytest.mark.fixed_client
+    async def test_release_wakes_a_command_waiting_for_re_auth(self) -> None:
+        node, connection, read_started, finish_read = self._held_re_auth_node()
+        in_use = self._re_auth_connection(False)
+        in_use._resp2_fallback = False
+        in_use.read_response.return_value = b"PONG"
+        node._connections.append(in_use)
+
+        refresh = asyncio.create_task(node.re_auth_callback(mock.Mock()))
+        try:
+            await read_started.wait()
+            command = asyncio.create_task(node.execute_command("PING"))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not command.done()
+            # The released connection serves the command before the AUTH reply
+            # arrives
+            node.release(in_use)
+            await asyncio.wait_for(command, timeout=5)
+            in_use.read_response.assert_awaited_once()
+        finally:
+            finish_read.set()
+            await refresh
+
+        assert len(node._connections) == 2
+        for conn in (connection, in_use):
+            conn.is_connected = False
+
+    @pytest.mark.fixed_client
+    async def test_woken_waiter_cancelled_passes_the_wakeup_on(self) -> None:
+        """
+        A waiter that was woken but is cancelled before it runs must not keep
+        the connection from the next waiter.
+        """
+        node = ClusterNode(default_host, 7000)
+        out = self._re_auth_connection(False)
+        in_use = self._re_auth_connection(False)
+        node._connections.extend([out, in_use])
+        node._connections_out_for_re_auth.add(out)
+
+        first = asyncio.create_task(node._wait_for_re_auth_return())
+        second = asyncio.create_task(node._wait_for_re_auth_return())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        # Wakes the first waiter, which is cancelled before it runs
+        node.release(in_use)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+        await asyncio.wait_for(second, timeout=5)
+        assert not node._re_auth_waiters
+        for conn in (out, in_use):
+            conn.is_connected = False
+
+    @pytest.mark.fixed_client
+    async def test_command_cancelled_while_waiting_for_re_auth(self) -> None:
+        node, connection, read_started, finish_read = self._held_re_auth_node()
+
+        refresh = asyncio.create_task(node.re_auth_callback(mock.Mock()))
+        try:
+            await read_started.wait()
+            command = asyncio.create_task(node.execute_command("PING"))
+            for _ in range(5):
+                await asyncio.sleep(0)
+            command.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await command
+            # It left no waiter behind and took nothing
+            assert not node._re_auth_waiters
+            assert node._connections == [connection]
+        finally:
+            finish_read.set()
+            await refresh
+
+        assert list(node._free) == [connection]
+        connection.is_connected = False
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "socket_timeout", [0.05, None], ids=["socket-timeout", "no-socket-timeout"]
+    )
+    async def test_wait_for_re_auth_is_bounded(self, socket_timeout) -> None:
+        """
+        It lasts at most socket_timeout, and never more than the cap, also
+        without a socket_timeout. The caller then acquires as if none were out.
+        """
+        node, connection, read_started, finish_read = self._held_re_auth_node(
+            socket_timeout=socket_timeout
+        )
+
+        refresh = asyncio.create_task(node.re_auth_callback(mock.Mock()))
+        with mock.patch("redis.connection._RE_AUTH_CHECKOUT_MAX_WAIT_SECONDS", 0.05):
+            try:
+                await read_started.wait()
+                loop = asyncio.get_running_loop()
+                started = loop.time()
+                await node._wait_for_re_auth_return()
+                elapsed = loop.time() - started
+                # Still out, so acquire_connection() would open a connection
+                assert not node._free
+                assert node._connections_out_for_re_auth == {connection}
+            finally:
+                finish_read.set()
+                await refresh
+
+        assert 0.05 - EVENT_LOOP_TIMER_SLACK <= elapsed < 1
+        assert not node._re_auth_waiters
+        connection.is_connected = False
+
     @pytest.mark.fixed_client
     async def test_failed_re_auth_does_not_stop_the_other_nodes(self) -> None:
         """
@@ -12772,6 +12942,40 @@ class TestClusterPipelineMocked:
             await r.aclose()
 
         assert ticks - baseline == (count - 1) // _PIPELINE_YIELD_MIN_COMMANDS
+
+    async def test_transaction_waits_for_a_connection_out_for_its_re_auth_reply(
+        self,
+    ) -> None:
+        r = await get_mocked_redis_client(host=default_host, port=default_port)
+        try:
+            node = r.get_node(host=default_host, port=7000)
+            node._free.clear()
+            conn = mock.AsyncMock(spec=Connection)
+            conn.should_reconnect.return_value = False
+            conn.is_connected = False
+            node._connections.append(conn)
+            # Out for a token rotation's AUTH reply
+            node._connections_out_for_re_auth.add(conn)
+            slot = 0
+            r.nodes_manager.slots_cache[slot] = [node]
+
+            pipe = r.pipeline(transaction=True)
+            strategy = pipe._execution_strategy
+            strategy._pipeline_slots = {slot}
+            waiter = asyncio.create_task(strategy._wait_for_transaction_connection())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert not waiter.done()
+
+            node._release_after_re_auth(conn)
+            await asyncio.wait_for(waiter, timeout=5)
+            # It gets that connection instead of opening one
+            _, held = strategy._get_client_and_connection_for_transaction()
+            assert held is conn
+            assert node._connections.count(conn) == 1
+            await strategy.reset()
+        finally:
+            await r.aclose()
 
     async def test_transaction_keeps_held_connection_when_slot_owner_changes(
         self,
