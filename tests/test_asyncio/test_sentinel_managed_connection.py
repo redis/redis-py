@@ -223,6 +223,19 @@ async def test_replica_rotation_opens_a_socket_for_the_next_replica():
         await conn.disconnect()
 
 
+@pytest.mark.fixed_client
+async def test_replica_rotation_continues_on_timeout_and_closes_generator():
+    rotator = _replicas(("replica-1", 6379), ("replica-2", 6379), ("replica-3", 6379))()
+    pool = mock.Mock(is_master=False, rotate_slaves=lambda: rotator)
+    conn = SentinelManagedConnection(connection_pool=pool, retry=Retry(NoBackoff(), 0))
+    conn._connect = mock.AsyncMock(side_effect=[asyncio.TimeoutError, None])
+    conn.on_connect_check_health = mock.AsyncMock()
+
+    await conn.connect()
+    assert (conn.host, conn.port) == ("replica-2", 6379)
+    assert rotator.ag_frame is None
+
+
 DEMOTION_ERROR = (
     "UNBLOCKED force unblock from blocking operation, "
     "instance state changed (master -> replica?)"
