@@ -490,6 +490,36 @@ class TestStreamingCredentialProvider:
         ],
         indirect=True,
     )
+    async def test_async_re_auth_with_a_token_takes_the_username_from_the_oid_claim(
+        self, credential_provider
+    ):
+        """A provider that passes a token to the callback keeps working."""
+        pool = ConnectionPool()
+        free = AsyncMock(spec=Connection)
+        free.retry = Retry(NoBackoff(), 0)
+        free._needs_auth = False
+        pool._available_connections.append(free)
+        Redis(connection_pool=pool, credential_provider=credential_provider)
+
+        username, token = await credential_provider.get_credentials_async()
+
+        def reauth_done():
+            free.send_command.assert_awaited_with("AUTH", username, token)
+
+        await _wait_until_passes(reauth_done)
+        assert username == "username"
+
+    @pytest.mark.parametrize(
+        "credential_provider",
+        [
+            {
+                "cred_provider_class": EntraIdCredentialsProvider,
+                "cred_provider_kwargs": {"expiration_refresh_ratio": 0.00005},
+                "mock_idp": True,
+            }
+        ],
+        indirect=True,
+    )
     async def test_async_re_auth_partial_connections(self, credential_provider):
         mock_connection = AsyncMock(spec=Connection)
         mock_connection.retry = Retry(NoBackoff(), 3)

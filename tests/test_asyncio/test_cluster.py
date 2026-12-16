@@ -114,6 +114,7 @@ from tests.test_command_metadata import (
     slot_routed_static_commands,
 )
 from tests.conftest import (
+    RE_AUTH_CREDENTIALS,
     assert_resp_response,
     expects_resp2_shape,
     expects_unified_shape,
@@ -10112,6 +10113,25 @@ class TestNodesManager:
         if error is not None:
             connection.send_command.side_effect = error
         return connection
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("credentials, auth_args", RE_AUTH_CREDENTIALS)
+    async def test_re_auth_sends_what_the_credential_provider_passed(
+        self, credentials, auth_args
+    ) -> None:
+        node = ClusterNode(default_host, 7000)
+        free = self._re_auth_connection(False)
+        in_use = self._re_auth_connection(False)
+        node._free.append(free)
+        node._connections.extend([free, in_use])
+
+        await node.re_auth_callback(credentials)
+
+        free.send_command.assert_awaited_once_with("AUTH", *auth_args)
+        in_use.set_re_auth_token.assert_called_once_with(credentials)
+        # Not connected, so the node is not reported unclosed when collected
+        for connection in (free, in_use):
+            connection.is_connected = False
 
     @pytest.mark.fixed_client
     async def test_re_auth_skips_free_connections_that_are_not_usable(
