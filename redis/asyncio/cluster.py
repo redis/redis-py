@@ -2740,17 +2740,35 @@ class ClusterNode:
         It goes back at once, so a command waiting for it gets it.
         One marked for reconnect is closed first, without waiting for the
         close to finish, and connects again on its next use.
+        It goes back also when that close is interrupted, for example
+        cancelled.
+        """
+        try:
+            if connection.should_reconnect() and not self._retired:
+                try:
+                    # Its replies are all read, so there is nothing to wait
+                    # for, and a close without waiting does not suspend
+                    await self.disconnect_if_needed(connection)
+                except Exception:
+                    # Not known to be closed: close it so its next use
+                    # reconnects
+                    connection._force_disconnect()
+        finally:
+            self._return_after_re_auth(connection)
+
+    def _return_after_re_auth(self, connection: Connection) -> None:
+        """
+        Put a connection that re_auth_callback() had out for its AUTH back in
+        the free queue, without suspending, so a rotation interrupted while it
+        cleans up cannot lose one.
+
+        One still marked for reconnect is closed at once, without the close
+        metric that ``disconnect`` records.
         Only on a retired node is it released, which closes it, because no
         command acquires it there again.
         """
         if connection.should_reconnect() and not self._retired:
-            try:
-                # Its replies are all read, so there is nothing to wait for,
-                # and a close without waiting does not suspend
-                await self.disconnect_if_needed(connection)
-            except Exception:
-                # Not known to be closed: close it so its next use reconnects
-                connection._force_disconnect()
+            connection._force_disconnect()
         self._connections_out_for_re_auth.discard(connection)
         if self._retired:
             self.release(connection)
@@ -3257,12 +3275,13 @@ class ClusterNode:
                 conn._force_disconnect()
             raise
         finally:
-            # Release the connections not released yet, also when a
-            # re-authentication raised
+            # Return the connections not returned yet, also when a
+            # re-authentication raised. Without suspending, so a second
+            # cancellation cannot stop this halfway.
             for conn in sent[done:]:
-                await self._release_after_re_auth(conn)
+                self._return_after_re_auth(conn)
             for conn in popped:
-                await self._release_after_re_auth(conn)
+                self._return_after_re_auth(conn)
         if auth_error is not None:
             raise auth_error
         if first_error is not None:

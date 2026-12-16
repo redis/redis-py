@@ -10156,6 +10156,41 @@ class TestNodesManager:
         assert list(node._free) == [marked, disconnected, healthy]
 
     @pytest.mark.fixed_client
+    async def test_re_auth_cancelled_while_closing_a_marked_connection_returns_all(
+        self,
+    ) -> None:
+        """
+        A rotation cancelled while it closes a connection marked for
+        reconnect still puts that connection and the ones it has not handled
+        yet back in the free queue, and leaves none out for AUTH.
+        """
+        node = ClusterNode(default_host, 7000)
+        marked = self._re_auth_connection(True)
+        healthy = self._re_auth_connection(False)
+        node._connections.extend([marked, healthy])
+        node._free.extend([marked, healthy])
+        closing = asyncio.Event()
+
+        async def disconnect(*args, **kwargs) -> None:
+            closing.set()
+            # A close that suspends and never finishes
+            await asyncio.Event().wait()
+
+        marked.disconnect.side_effect = disconnect
+
+        refresh = asyncio.create_task(node.re_auth_callback(mock.Mock()))
+        await asyncio.wait_for(closing.wait(), timeout=5)
+        refresh.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await refresh
+
+        assert set(node._free) == {marked, healthy}
+        assert not node._connections_out_for_re_auth
+        healthy.send_command.assert_not_called()
+        # Still marked when it goes back, so it is closed without waiting
+        marked._force_disconnect.assert_called_once_with()
+
+    @pytest.mark.fixed_client
     async def test_re_auth_skips_a_free_connection_that_needs_the_handshake(
         self,
     ) -> None:

@@ -3462,7 +3462,7 @@ class ConnectionPool(
         wait lasts at most ``socket_timeout``, and never more than one second.
         """
         async with self._lock:
-            if not self._available_connections and self._connections_out_for_re_auth:
+            if not self._can_check_out_without_re_auth():
                 # A new connection would stay in the pool, which grows by one
                 # at every rotation, and at max_connections the checkout would
                 # raise
@@ -3526,7 +3526,9 @@ class ConnectionPool(
             bool(self._available_connections) or not self._connections_out_for_re_auth
         )
 
-    async def _wait_for_re_auth_return(self, condition: asyncio.Condition) -> None:
+    async def _wait_for_re_auth_return(
+        self, condition: asyncio.Condition, timeout: float | None = None
+    ) -> None:
         """
         Wait on ``condition``, which the caller holds, for a free connection
         while some are out for a token rotation's AUTH reply.
@@ -3535,11 +3537,18 @@ class ConnectionPool(
         normally about one round trip.
         It lasts at most ``socket_timeout``, and never more than one second.
         After that, the caller carries on as if none were out.
+
+        Args:
+            condition: The condition that the returns and releases notify:
+                ``_re_auth_returned``, or the blocking pool's own condition.
+            timeout: The checkout timeout in seconds, which the wait does not
+                exceed, or ``None`` when the checkout has none.
         """
+        wait = _re_auth_checkout_wait(self.connection_kwargs.get("socket_timeout"))
+        if timeout is not None:
+            wait = min(wait, timeout)
         try:
-            async with async_timeout(
-                _re_auth_checkout_wait(self.connection_kwargs.get("socket_timeout"))
-            ):
+            async with async_timeout(wait):
                 await condition.wait_for(self._can_check_out_without_re_auth)
         except asyncio.TimeoutError:
             pass
@@ -4017,15 +4026,20 @@ class BlockingConnectionPool(ConnectionPool):
 
         try:
             async with self._condition:
-                async with async_timeout(self.timeout):
-                    if (
-                        not self._available_connections
-                        and self._connections_out_for_re_auth
-                    ):
-                        # Below max_connections the wait below ends at once,
-                        # and the connection opened then would stay in the
-                        # pool, which grows by one at every rotation
-                        await self._wait_for_re_auth_return(self._condition)
+                timeout = self.timeout
+                if not self._can_check_out_without_re_auth():
+                    # Below max_connections the wait below ends at once, and
+                    # the connection opened then would stay in the pool, which
+                    # grows by one at every rotation. Waited out before the
+                    # timeout below starts, so a checkout whose timeout is
+                    # shorter than this wait still opens a connection, as the
+                    # sync pool does, instead of raising.
+                    await self._wait_for_re_auth_return(self._condition, timeout)
+                    if timeout is not None:
+                        timeout = max(
+                            0.0, timeout - (time.monotonic() - start_time_acquired)
+                        )
+                async with async_timeout(timeout):
                     await self._condition.wait_for(self.can_get_connection)
                     async with self._lock:
                         # Track connection count before to detect if a new connection is created

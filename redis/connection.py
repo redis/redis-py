@@ -4632,18 +4632,11 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         is_created = False
 
         with self._lock:
-            if not self._available_connections and self._connections_out_for_re_auth:
-                # Each goes back as soon as its own reply is read, so the wait
-                # is about one round trip. A new connection would stay in the
-                # pool, which grows by one at every rotation, and at
-                # max_connections the checkout would raise. On a timeout, carry
-                # on as if none were out.
-                self._re_auth_returned.wait_for(
-                    self._can_check_out_without_re_auth,
-                    timeout=_re_auth_checkout_wait(
-                        self.connection_kwargs.get("socket_timeout")
-                    ),
-                )
+            if not self._can_check_out_without_re_auth():
+                # A new connection would stay in the pool, which grows by one
+                # at every rotation, and at max_connections the checkout would
+                # raise
+                self._wait_for_re_auth_return()
             try:
                 connection = self._available_connections.pop()
             except IndexError:
@@ -4702,6 +4695,37 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         return (
             bool(self._available_connections) or not self._connections_out_for_re_auth
         )
+
+    def _wait_for_re_auth_return(self, timeout: float | None = None) -> None:
+        """
+        Wait for a free connection while some are out for a token rotation's
+        AUTH reply.
+
+        Each goes back as soon as its own reply is read, so the wait is
+        normally about one round trip.
+        It lasts at most ``socket_timeout``, and never more than one second.
+        After that, the caller carries on as if none were out.
+
+        Taking the pool lock is part of the wait: a pool with a client-side
+        cache holds it for the whole round trip. A caller that holds it
+        already takes it again at once.
+
+        Args:
+            timeout: The checkout timeout in seconds, which the wait does not
+                exceed, or ``None`` when the checkout has none.
+        """
+        wait = _re_auth_checkout_wait(self.connection_kwargs.get("socket_timeout"))
+        if timeout is not None:
+            wait = min(wait, timeout)
+        wait_until = time.monotonic() + wait
+        if self._lock.acquire(timeout=wait):
+            try:
+                self._re_auth_returned.wait_for(
+                    self._can_check_out_without_re_auth,
+                    timeout=max(0.0, wait_until - time.monotonic()),
+                )
+            finally:
+                self._lock.release()
 
     def ensure_connection(self, connection: "Connection") -> None:
         """Ensure that the connection object is connected and valid"""
@@ -5332,7 +5356,7 @@ class BlockingConnectionPool(ConnectionPool):
                 self._lock.acquire()
                 locked = True
             timeout = self.timeout
-            if self._connections_out_for_re_auth:
+            if not self._can_check_out_without_re_auth():
                 # Below max_connections the queue hands out an empty slot at
                 # once, and the connection opened for it would stay in the
                 # pool, which grows by one at every rotation
@@ -5438,40 +5462,22 @@ class BlockingConnectionPool(ConnectionPool):
         return connection
 
     def _can_check_out_without_re_auth(self) -> bool:
-        # None left out for a token rotation's AUTH reply, or a free connection
-        return not self._connections_out_for_re_auth or bool(
-            self._get_free_connections()
-        )
-
-    def _wait_for_re_auth_return(self, timeout: float | None) -> None:
         """
-        Wait for a free connection while some are out for a token rotation's
-        AUTH reply.
+        Whether a checkout can take from the queue now, without waiting for a
+        connection out for a token rotation's AUTH reply.
 
-        Each goes back as soon as its own reply is read, so the wait is
-        normally about one round trip.
-        It lasts at most ``socket_timeout``, and never more than one second.
-        After that, the caller carries on as if none were out.
-
-        Taking the pool lock is part of the wait: a pool with a client-side
-        cache holds it for the whole round trip.
-
-        Args:
-            timeout: The checkout timeout in seconds, which the wait does not
-                exceed, or ``None`` when the checkout has none.
+        It can when none is out, or when the queue hands out a connection and
+        not an empty slot: the queue is last in, first out, so that is the one
+        on top. An empty queue means max_connections are out, and the checkout
+        waits in the queue itself, which any returned connection wakes.
+        Indexing the queue is atomic, so this needs no pool lock.
         """
-        wait = _re_auth_checkout_wait(self.connection_kwargs.get("socket_timeout"))
-        if timeout is not None:
-            wait = min(wait, timeout)
-        wait_until = time.monotonic() + wait
-        if self._lock.acquire(timeout=wait):
-            try:
-                self._re_auth_returned.wait_for(
-                    self._can_check_out_without_re_auth,
-                    timeout=max(0.0, wait_until - time.monotonic()),
-                )
-            finally:
-                self._lock.release()
+        if not self._connections_out_for_re_auth:
+            return True
+        try:
+            return self.pool.queue[-1] is not None
+        except IndexError:
+            return True
 
     def release(self, connection):
         "Releases the connection back to the pool."
@@ -5666,33 +5672,29 @@ class BlockingConnectionPool(ConnectionPool):
         Put connections that ``re_auth_callback`` took out of the queue for its
         AUTH round trip back into it.
 
-        As ``release`` does, and under the pool lock in maintenance like it, a
-        connection is disconnected first when it was marked for reconnect
-        meanwhile, the pool was retired, or the pool no longer owns it. It
-        stays in the queue and reconnects on its next use. No release listener
-        runs and no metric changes: for those, the connections stayed idle. A
-        checkout waiting for one of them is woken.
+        As ``release`` does, a connection is disconnected first when it was
+        marked for reconnect meanwhile, the pool was retired, or the pool no
+        longer owns it. It stays in the queue and reconnects on its next use.
+        No release listener runs and no metric changes: for those, the
+        connections stayed idle. A checkout waiting for one of them is woken.
+
+        Under the pool lock: a newer rotation could otherwise drain one of
+        them from the queue before this one drops it from the connections out
+        for AUTH, which would drop the newer rotation's entry too.
         """
-        locked = False
-        try:
-            if self._in_maintenance:
-                self._lock.acquire()
-                locked = True
-            for conn in connections:
-                if (
-                    self._retired
-                    or conn.should_reconnect()
-                    or not self.owns_connection(conn)
-                ):
-                    conn.disconnect()
-                self.pool.put_nowait(conn)
-        finally:
-            # After they are back in the queue, so a woken checkout finds them
-            with self._lock:
+        with self._lock:
+            try:
+                for conn in connections:
+                    if (
+                        self._retired
+                        or conn.should_reconnect()
+                        or not self.owns_connection(conn)
+                    ):
+                        conn.disconnect()
+                    self.pool.put_nowait(conn)
+            finally:
                 self._connections_out_for_re_auth.difference_update(connections)
                 self._re_auth_returned.notify_all()
-            if locked:
-                self._lock.release()
 
     def _get_free_connections(self):
         with self._lock:
