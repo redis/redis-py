@@ -173,6 +173,21 @@ def test_replica_rotation_opens_a_socket_for_the_next_replica():
 
 
 @pytest.mark.fixed_client
+def test_replica_rotation_continues_on_timeout_error():
+    pool = mock.Mock(is_master=False)
+    pool.rotate_slaves.return_value = iter([("replica-1", 6379), ("replica-2", 6379)])
+    conn = SentinelManagedConnection(connection_pool=pool, retry=Retry(NoBackoff(), 0))
+    conn._connect = mock.Mock(side_effect=[socket.timeout, mock.Mock()])
+    conn.on_connect_check_health = mock.Mock()
+
+    try:
+        conn.connect()
+        assert (conn.host, conn.port) == ("replica-2", 6379)
+    finally:
+        conn.disconnect()
+
+
+@pytest.mark.fixed_client
 class TestSentinelManagedConnectionReadResponseTimeout:
     """
     Tests for timeout parameter propagation in SentinelManagedConnection.read_response().
