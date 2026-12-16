@@ -2180,6 +2180,13 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                     if self.connection:
                         await self.connection.disconnect()
                     raise
+                except Exception:
+                    # Any other error (an error reply, for example) may leave
+                    # the WATCH in place, so disconnect before the connection
+                    # goes back to the pool, then let it raise.
+                    if self.connection:
+                        await self.connection.disconnect()
+                    raise
         finally:
             self.watching = False
             self.explicit_transaction = False
