@@ -1,5 +1,8 @@
+import hashlib
+
 import pytest
 import pytest_asyncio
+import redis.asyncio
 from redis import exceptions
 from redis.commands.core import AsyncScript
 from tests.conftest import skip_if_server_version_lt
@@ -19,6 +22,21 @@ local message = cmsgpack.unpack(ARGV[1])
 local names = message['name']
 return "hello " .. name
 """
+
+
+def test_async_script_sha_does_not_need_sha1_approved_for_security(monkeypatch):
+    # Under a FIPS OpenSSL provider without SHA-1 (e.g. FIPS 140-3 builds),
+    # hashlib.sha1() raises unless usedforsecurity=False is passed.
+    real_sha1 = hashlib.sha1
+
+    def fips_sha1(data=b"", *, usedforsecurity=True):
+        if usedforsecurity:
+            raise ValueError("[digital envelope routines] unsupported")
+        return real_sha1(data, usedforsecurity=False)
+
+    monkeypatch.setattr(hashlib, "sha1", fips_sha1)
+    script = AsyncScript(redis.asyncio.Redis(), "fake-script")
+    assert script.sha == "505e4245f0866b60552741b3cce9a0c3d3b66a87"
 
 
 @pytest.mark.onlynoncluster
