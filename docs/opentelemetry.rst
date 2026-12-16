@@ -300,7 +300,9 @@ OpenTelemetry API
 
 `OpenTelemetry API <https://uptrace.dev/opentelemetry/>`__ is a programming interface that you can use to instrument code and collect telemetry data such as traces, metrics, and logs.
 
-You can use OpenTelemetry API to measure important operations:
+Set attributes while the span is active. If an exception escapes the
+``with`` block, the context manager records it and sets the span status
+to error by default.
 
 .. code-block:: python
 
@@ -308,26 +310,11 @@ You can use OpenTelemetry API to measure important operations:
 
    tracer = trace.get_tracer("app_or_package_name", "1.0.0")
 
-   # Create a span with name "operation-name" and kind="server".
-   with tracer.start_as_current_span("operation-name", kind=trace.SpanKind.CLIENT) as span:
+   with tracer.start_as_current_span("operation-name", kind=trace.SpanKind.SERVER) as span:
+       if span.is_recording():
+           span.set_attribute("http.request.method", "GET")
+           span.set_attribute("http.route", "/projects/:id")
        do_some_work()
-
-Record contextual information using attributes:
-
-.. code-block:: python
-
-   if span.is_recording():
-       span.set_attribute("http.method", "GET")
-       span.set_attribute("http.route", "/projects/:id")
-
-And monitor exceptions:
-
-.. code-block:: python
-
-   except ValueError as exc:
-       # Record the exception and update the span status.
-       span.record_exception(exc)
-       span.set_status(trace.Status(trace.StatusCode.ERROR, str(exc)))
 
 See `OpenTelemetry Python Tracing API <https://uptrace.dev/opentelemetry/python-tracing.html>`_ for details.
 
