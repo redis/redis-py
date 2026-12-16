@@ -14,7 +14,7 @@ import redis
 from packaging.version import Version
 from redis import Sentinel
 from redis.auth.idp import IdentityProviderInterface
-from redis.auth.token import JWToken
+from redis.auth.token import JWToken, SimpleToken
 from redis.backoff import NoBackoff
 from redis.cache import (
     CacheConfig,
@@ -881,6 +881,18 @@ def cache_key(request) -> CacheKey:
     keys = request.param.get("redis_keys")
 
     return CacheKey(command, keys)
+
+
+# What a streaming credential provider may pass to the re-authentication
+# callback, with the AUTH arguments the client must send for it. A token is
+# what providers passed before the callback took credentials.
+RE_AUTH_CREDENTIALS = [
+    pytest.param(("user", "token"), ("user", "token"), id="username and password"),
+    pytest.param(("token",), ("token",), id="password only"),
+    pytest.param(
+        SimpleToken("token", -1, 0, {"oid": "user"}), ("user", "token"), id="token"
+    ),
+]
 
 
 def mock_identity_provider() -> IdentityProviderInterface:

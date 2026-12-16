@@ -1,8 +1,29 @@
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, Callable, Optional, Tuple, Union
+from typing import Any, Callable, Optional
+
+from redis.auth.token import TokenInterface
 
 logger = logging.getLogger(__name__)
+
+# What a credential provider returns: (password,) or (username, password)
+CredentialsT = tuple[str] | tuple[str, str]
+# What a streaming credential provider passes to the re-authentication callback
+ReAuthCredentialsT = CredentialsT | TokenInterface
+
+
+def _re_auth_args(credentials: ReAuthCredentialsT) -> CredentialsT:
+    """
+    Return the ``AUTH`` arguments for the value a streaming credential provider
+    passed to its callback.
+
+    Credentials are sent unchanged. Older providers pass a token instead. For
+    backward compatibility it is mapped as before: its ``oid`` claim is the
+    username and its value is the password.
+    """
+    if isinstance(credentials, (tuple, list)):
+        return credentials
+    return credentials.try_get("oid"), credentials.get_value()
 
 
 class CredentialProvider:
@@ -10,10 +31,10 @@ class CredentialProvider:
     Credentials Provider.
     """
 
-    def get_credentials(self) -> Union[Tuple[str], Tuple[str, str]]:
+    def get_credentials(self) -> CredentialsT:
         raise NotImplementedError("get_credentials must be implemented")
 
-    async def get_credentials_async(self) -> Union[Tuple[str], Tuple[str, str]]:
+    async def get_credentials_async(self) -> CredentialsT:
         logger.warning(
             "This method is added for backward compatibility. "
             "Please override it in your implementation."
@@ -32,8 +53,17 @@ class StreamingCredentialProvider(CredentialProvider, ABC):
         Specifies the callback that should be invoked
         when the next credentials will be retrieved.
 
-        :param callback: Callback with
-        :return:
+        The provider calls it with the new credentials, in the same form that
+        ``get_credentials()`` returns: ``(password,)`` or
+        ``(username, password)``. The client sends them to Redis unchanged, so
+        the provider decides the username.
+
+        For backward compatibility, a provider may still pass a token. The
+        client then uses the token's ``oid`` claim as the username.
+
+        Args:
+            callback: Called with the new credentials. Must be a coroutine
+                function when the provider is used with an asyncio client.
         """
         pass
 
@@ -61,5 +91,5 @@ class UsernamePasswordCredentialProvider(CredentialProvider):
             return self.username, self.password
         return (self.password,)
 
-    async def get_credentials_async(self) -> Union[Tuple[str], Tuple[str, str]]:
+    async def get_credentials_async(self) -> CredentialsT:
         return self.get_credentials()
