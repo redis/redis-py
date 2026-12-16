@@ -10122,8 +10122,8 @@ class TestNodesManager:
         A free connection that is disconnected, or marked for reconnect (its
         socket may be dead), would raise if re-authenticated and stop the
         token renewal. It is skipped - it authenticates with fresh credentials
-        when it reconnects on acquire - and released back to the free queue,
-        which closes the marked one first.
+        when it reconnects on acquire - and goes back to the free queue at
+        once. The marked one is closed on its next acquire.
         """
         node = ClusterNode(default_host, 7000)
         marked = self._re_auth_connection(True, ConnectionError("dead socket"))
@@ -10145,12 +10145,16 @@ class TestNodesManager:
         disconnected.send_command.assert_not_called()
         healthy.send_command.assert_awaited_once_with("AUTH", "oid", "value")
         healthy.read_response.assert_awaited_once()
-        # The marked one is closed in the background and then queued
-        await asyncio.gather(*node._background_tasks)
-        marked.disconnect.assert_awaited_once_with()
+        # Back at once, with nothing closed in the background
+        assert not node._background_tasks
+        marked.disconnect.assert_not_called()
         disconnected.disconnect.assert_not_called()
         healthy.disconnect.assert_not_called()
-        assert list(node._free) == [disconnected, healthy, marked]
+        assert list(node._free) == [marked, disconnected, healthy]
+        # The marked one is closed on its next acquire
+        assert node.acquire_connection() is marked
+        await node._prepare_acquired_connection(marked)
+        marked.disconnect.assert_awaited_once_with(nowait=True)
 
     @pytest.mark.fixed_client
     async def test_re_auth_skips_a_free_connection_that_needs_the_handshake(
@@ -10618,6 +10622,61 @@ class TestNodesManager:
         await asyncio.wait_for(command, timeout=5)
         assert node._connections == [connection]
         assert connection.read_response.await_count == 2
+        assert list(node._free) == [connection]
+        connection.is_connected = False
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("marked", ["before", "during"])
+    async def test_command_gets_a_connection_marked_for_reconnect_after_re_auth(
+        self, marked
+    ) -> None:
+        """
+        A connection marked for reconnect before the rotation, or while its
+        AUTH reply is read, goes back to the free queue at once, so a command
+        at the limit gets it and does not raise MaxConnectionsError. It is
+        closed before the command uses it.
+        """
+        node, connection, read_started, finish_read = self._held_re_auth_node(1)
+        held_read = connection.read_response.side_effect
+
+        async def read_response(*args, **kwargs):
+            response = await held_read(*args, **kwargs)
+            if marked == "during" and connection.read_response.await_count == 1:
+                # Marked by a notification read along with the AUTH reply
+                connection.should_reconnect.return_value = True
+            return response
+
+        async def disconnect(*args, **kwargs) -> None:
+            connection.should_reconnect.return_value = False
+
+        connection.read_response.side_effect = read_response
+        connection.disconnect.side_effect = disconnect
+        if marked == "before":
+            connection.should_reconnect.return_value = True
+            # The rotation sends no AUTH, so the first read is the command's
+            finish_read.set()
+            # The command runs right after the rotation
+            refresh = asyncio.create_task(node.re_auth_callback(mock.Mock()))
+            command = asyncio.create_task(node.execute_command("PING"))
+            await refresh
+        else:
+            refresh = asyncio.create_task(node.re_auth_callback(mock.Mock()))
+            try:
+                await read_started.wait()
+                command = asyncio.create_task(node.execute_command("PING"))
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                assert not command.done()
+            finally:
+                finish_read.set()
+                await refresh
+
+        # The helper replies OK to the first read, which is the command's when
+        # the rotation sent no AUTH
+        expected = b"OK" if marked == "before" else b"PONG"
+        assert await asyncio.wait_for(command, timeout=5) == expected
+        assert node._connections == [connection]
+        connection.disconnect.assert_awaited_once_with(nowait=True)
         assert list(node._free) == [connection]
         connection.is_connected = False
 

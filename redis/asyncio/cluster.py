@@ -2721,24 +2721,37 @@ class ClusterNode:
                 except ValueError:
                     pass
 
-    def _wake_re_auth_waiter(self) -> None:
-        # The oldest command still waiting, skipping any that gave up
+    def _wake_re_auth_waiter(self, wake_all: bool = False) -> None:
+        # The oldest command still waiting, skipping any that gave up, or
+        # every one of them
         while self._re_auth_waiters:
             waiter = self._re_auth_waiters.popleft()
             if not waiter.done():
                 waiter.set_result(None)
-                return
+                if not wake_all:
+                    return
 
     def _release_after_re_auth(self, connection: Connection) -> None:
-        """Release a connection that re_auth_callback() had out for its AUTH."""
+        """
+        Return a connection that re_auth_callback() had out for its AUTH to
+        the free queue.
+
+        It goes back as it was before the rotation took it, so a command
+        waiting for it gets it at once. One marked for reconnect is closed on
+        its next acquire, as any free connection marked for reconnect is.
+        Only on a retired node is it released, which closes it, because no
+        command acquires it there again.
+        """
         self._connections_out_for_re_auth.discard(connection)
-        self.release(connection)
+        if self._retired:
+            self.release(connection)
+        else:
+            self._free.append(connection)
         if not self._connections_out_for_re_auth:
             # None left out: the waiting commands acquire as if none had been
-            while self._re_auth_waiters:
-                waiter = self._re_auth_waiters.popleft()
-                if not waiter.done():
-                    waiter.set_result(None)
+            self._wake_re_auth_waiter(wake_all=True)
+        elif self._re_auth_waiters:
+            self._wake_re_auth_waiter()
 
     async def disconnect_if_needed(self, connection: Connection) -> None:
         """
@@ -3127,10 +3140,10 @@ class ClusterNode:
         Send AUTH with ``token`` on every connected free connection, and defer
         it to the next acquire of every in-use one.
 
-        Each free connection is released as soon as its AUTH reply is read, or
-        at once when no AUTH is sent on it. So one marked for reconnect, or
-        returned after the node was retired, is closed as ``release`` closes
-        it.
+        Each free connection goes back to the free queue as soon as its AUTH
+        reply is read, or at once when no AUTH is sent on it. One marked for
+        reconnect is closed on its next acquire. One returned after the node
+        was retired is closed as ``release`` closes it.
 
         A free connection whose AUTH fails keeps ``token`` pending, like an
         in-use one. Once a newer rotation starts, this one sends no more AUTH,
