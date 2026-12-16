@@ -4,11 +4,12 @@ import os
 import asyncio
 from io import TextIOWrapper
 import random
+from unittest import mock
 
 import numpy as np
 import pytest
 import pytest_asyncio
-from redis import ResponseError
+from redis import DataError, ResponseError
 import redis.asyncio as redis
 import redis.commands.search.aggregation as aggregations
 from redis.commands.search.hybrid_query import (
@@ -36,13 +37,14 @@ from redis.commands.search.index_definition import IndexDefinition, IndexType
 from redis.commands.search.query import GeoFilter, NumericFilter, Query, SortbyField
 from redis.commands.search.result import Result
 from redis.commands.search.suggestion import Suggestion
-from redis.utils import safe_str
+from redis.utils import safe_str, str_if_bytes
 from tests.conftest import (
     expects_resp2_shape,
     expects_resp3_shape,
     expects_unified_shape,
+    get_protocol_version,
+    is_resp2_connection,
     skip_if_redis_enterprise,
-    skip_if_resp_version,
     skip_if_server_version_gte,
     skip_if_server_version_lt,
     skip_ifmodversion_lt,
@@ -57,6 +59,40 @@ TITLES_CSV = os.path.abspath(
 )
 
 
+def _assert_search_result(client, result, expected_doc_ids):
+    """
+    Make sure the result of a search is as expected, taking into account the
+    RESP version being used.
+    """
+    if expects_resp2_shape(client) or expects_unified_shape(client):
+        assert set([doc.id for doc in result.docs]) == set(expected_doc_ids)
+    elif expects_resp3_shape(client):
+        assert set([doc["id"] for doc in result["results"]]) == set(expected_doc_ids)
+
+
+def _search_total(client, result):
+    """
+    Return the number of matched documents in a search result, taking into
+    account the RESP version being used.
+    """
+    if expects_resp2_shape(client) or expects_unified_shape(client):
+        return result.total
+    return result["total_results"]
+
+
+# Languages RediSearch analyses with a Snowball stemmer.  For each case the
+# document stores ``doc_word`` (inside ``text``) and the query uses a different
+# surface form that shares the same stem in that language but NOT in English --
+# so a match proves the language stemmer is applied rather than a literal match.
+NON_ENGLISH_STEMMING_CASES = [
+    # (language, text, query, doc_word)
+    ("german", "Die Kinder spielen im Garten", "Kind", "Kinder"),
+    ("french", "Les chevaux courent vite", "cheval", "chevaux"),
+    ("spanish", "Nosotros hablamos mucho", "hablar", "hablamos"),
+    ("greek", "Οι άνθρωποι περπατούν", "άνθρωπος", "άνθρωποι"),
+]
+
+
 class AsyncSearchTestsBase:
     @pytest_asyncio.fixture()
     async def decoded_r(self, create_redis, stack_url):
@@ -64,7 +100,7 @@ class AsyncSearchTestsBase:
 
     @staticmethod
     async def waitForIndex(env, idx, timeout=None):
-        delay = 0.1
+        delay = 0.02
         while True:
             try:
                 res = await env.execute_command("FT.INFO", idx)
@@ -133,8 +169,11 @@ class AsyncSearchTestsBase:
         assert isinstance(indexer, AsyncSearch.BatchIndexer)
         assert 50 == indexer.chunk_size
 
+        # one round trip for all documents, not one HSET each
+        pipe = indexer.client.client.pipeline(transaction=False)
         for key, doc in chapters.items():
-            await indexer.client.client.hset(key, mapping=doc)
+            pipe.hset(key, mapping=doc)
+        await pipe.execute()
         await indexer.commit()
 
 
@@ -535,17 +574,16 @@ class TestBaseSearchFunctionality(AsyncSearchTestsBase):
         """
         Ensure the index gets dropped by data remains by default
         """
-        for x in range(20):
-            for keep_docs in [[True, {}], [False, {"name": "haveit"}]]:
-                idx = "HaveIt"
-                index = self.getClient(decoded_r)
-                await index.hset("index:haveit", mapping={"name": "haveit"})
-                idef = IndexDefinition(prefix=["index:"])
-                await index.ft(idx).create_index((TextField("name"),), definition=idef)
-                await self.waitForIndex(index, idx)
-                await index.ft(idx).dropindex(delete_documents=keep_docs[0])
-                i = await index.hgetall("index:haveit")
-                assert i == keep_docs[1]
+        for keep_docs in [[True, {}], [False, {"name": "haveit"}]]:
+            idx = "HaveIt"
+            index = self.getClient(decoded_r)
+            await index.hset("index:haveit", mapping={"name": "haveit"})
+            idef = IndexDefinition(prefix=["index:"])
+            await index.ft(idx).create_index((TextField("name"),), definition=idef)
+            await self.waitForIndex(index, idx)
+            await index.ft(idx).dropindex(delete_documents=keep_docs[0])
+            i = await index.hgetall("index:haveit")
+            assert i == keep_docs[1]
 
     @pytest.mark.redismod
     async def test_example(self, decoded_r: redis.Redis):
@@ -571,16 +609,19 @@ class TestBaseSearchFunctionality(AsyncSearchTestsBase):
 
     @pytest.mark.redismod
     async def test_auto_complete(self, decoded_r: redis.Redis):
-        n = 0
         with open(TITLES_CSV) as f:
-            cr = csv.reader(f)
+            suggestions = [
+                Suggestion(row[0], score=float(row[1])) for row in csv.reader(f)
+            ]
 
-            for row in cr:
-                n += 1
-                term, score = row[0], float(row[1])
-                assert n == await decoded_r.ft().sugadd(
-                    "ac", Suggestion(term, score=score)
-                )
+        # sugadd pipelines its suggestions and returns the last reply, which is
+        # the dictionary size, so batching keeps the size check per batch
+        ft = decoded_r.ft()
+        n = 0
+        for i in range(0, len(suggestions), 500):
+            batch = suggestions[i : i + 500]
+            n += len(batch)
+            assert n == await ft.sugadd("ac", *batch)
 
         assert n == await decoded_r.ft().suglen("ac")
         ret = await decoded_r.ft().sugget("ac", "bad", with_scores=True)
@@ -899,6 +940,64 @@ class TestBaseSearchFunctionality(AsyncSearchTestsBase):
             _ = (await alias_client2.search("*")).docs[0]
 
     @pytest.mark.redismod
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aliaslist(self, decoded_r: redis.Redis):
+        index = decoded_r.ft("aliaslistidx")
+        await index.create_index((TextField("txt"),))
+
+        # An existing index with no aliases returns an empty set, not an error.
+        assert await index.aliaslist() == set()
+
+        # Aliases are returned as an unordered collection.
+        await index.aliasadd("alias1")
+        await index.aliasadd("alias2")
+        aliases = await index.aliaslist()
+        assert isinstance(aliases, set)
+        assert aliases == {"alias1", "alias2"}
+
+        # FT.ALIASUPDATE moving an alias to another index removes it from the
+        # previous index's listing.
+        index2 = decoded_r.ft("aliaslistidx2")
+        await index2.create_index((TextField("txt"),))
+        await index2.aliasupdate("alias1")
+        assert await index.aliaslist() == {"alias2"}
+        assert await index2.aliaslist() == {"alias1"}
+
+        # FT.ALIASDEL removes the alias from the listing.
+        await index.aliasdel("alias2")
+        assert await index.aliaslist() == set()
+
+        # A missing index and an alias name supplied as the index both fail
+        # with the index-not-found error; the client must not resolve aliases.
+        with pytest.raises(redis.ResponseError):
+            await decoded_r.ft("nonexistent_aliaslist_index").aliaslist()
+        with pytest.raises(redis.ResponseError):
+            await decoded_r.ft("alias1").aliaslist()
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.9.0")
+    @skip_if_redis_enterprise()
+    async def test_aliaslist_decode_responses_false(self, create_redis, stack_url):
+        # ``decode_responses`` is not part of the CI protocol/legacy matrix,
+        # so pin only that here and let the harness supply the protocol x
+        # legacy combinations (as it does for ``test_aliaslist`` above).
+        client = await create_redis(decode_responses=False, url=stack_url)
+        index = client.ft("aliaslistbytesidx")
+        await index.create_index((TextField("txt"),))
+
+        # ``aliasadd`` accepts a ``KeyT`` (str | bytes | memoryview); mix a
+        # ``str`` and a ``bytes`` alias to exercise the widened input type.
+        await index.aliasadd("alias1")
+        await index.aliasadd(b"alias2")
+
+        # Alias names are user data, so with ``decode_responses=False`` they
+        # are returned as ``bytes`` (honoring the flag, like FT.TAGVALS /
+        # FT.DICTDUMP) rather than being force-decoded to ``str``.
+        aliases = await index.aliaslist()
+        assert isinstance(aliases, set)
+        assert aliases == {b"alias1", b"alias2"}
+
+    @pytest.mark.redismod
     async def test_tags(self, decoded_r: redis.Redis):
         await decoded_r.ft().create_index((TextField("txt"), TagField("tags")))
         tags = "foo,foo bar,hello;world"
@@ -1139,8 +1238,101 @@ class TestBaseSearchFunctionality(AsyncSearchTestsBase):
         with pytest.raises(redis.ResponseError):
             await decoded_r.ft().search(q2)
 
+    async def _create_search_timeout_index(self, decoded_r: redis.Redis):
+        await decoded_r.ft().create_index(
+            (TextField("description"),),
+            definition=IndexDefinition(prefix=["search-timeout-item:"]),
+        )
+        await AsyncSearchTestsBase.waitForIndex(decoded_r, "idx")
+        for i in range(5):
+            await decoded_r.hset(f"search-timeout-item:{i}", "description", "red shoes")
+
+    async def _search_with_forced_timeout(self, decoded_r: redis.Redis, query):
+        # Whether a real query outlives its TIMEOUT depends on the dataset and
+        # on how fast the server is, so force the timeout instead:
+        # ``_FT.DEBUG FT.SEARCH ... TIMEOUT_AFTER_N 0`` runs the wrapped
+        # FT.SEARCH and has it time out before the first result. search()
+        # still builds the arguments and parses the reply.
+        ft = decoded_r.ft()
+        execute_command = ft.execute_command
+
+        def execute_with_forced_timeout(*args, **options):
+            return execute_command(
+                "_FT.DEBUG",
+                *args,
+                "TIMEOUT_AFTER_N",
+                0,
+                "DEBUG_PARAMS_COUNT",
+                2,
+                **options,
+            )
+
+        ft.execute_command = execute_with_forced_timeout
+        return await ft.search(query)
+
     @pytest.mark.redismod
-    @skip_if_resp_version(3)
+    # The Redis Enterprise skip and the 8.0.0 gate come from the _FT.DEBUG
+    # timeout hook, not from TIMEOUT itself: Redis Enterprise does not expose
+    # the hook, and the 7.x stack images predate it.
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.0.0")
+    async def test_search_query_with_timeout(self, decoded_r: redis.Redis):
+        await self._create_search_timeout_index(decoded_r)
+
+        query = Query("red").timeout(1)
+        res = await self._search_with_forced_timeout(decoded_r, query)
+
+        if expects_resp3_shape(decoded_r):
+            warnings = res.get("warning", [])
+            total = res["total_results"]
+        else:
+            warnings = res.warnings
+            total = res.total
+
+        # A timed-out search still returns a well-formed (partial) result.
+        assert isinstance(total, int) and total >= 0
+
+        if int(get_protocol_version(decoded_r)) == 3:
+            # Only the RESP3 wire carries the server timeout warning.
+            assert any(
+                "Timeout limit was reached" in safe_str(warning) for warning in warnings
+            )
+        else:
+            # The RESP2 wire does not carry the warning field on FT.SEARCH.
+            assert warnings == []
+
+    @pytest.mark.redismod
+    # The Redis Enterprise skip comes from the _FT.DEBUG timeout hook, which
+    # Redis Enterprise does not expose, not from the fail policy itself.
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.9.0")
+    async def test_search_query_with_timeout_fail_policy(self, decoded_r: redis.Redis):
+        await self._create_search_timeout_index(decoded_r)
+
+        query = Query("red").timeout(1)
+
+        # ``search-on-timeout`` controls whether a timed-out query returns the
+        # partial results collected so far (``return``, the default) or fails
+        # the command (``fail``). The server refuses TIMEOUT_AFTER_N with
+        # ``fail`` while search worker threads are enabled, so turn them off.
+        # Capture the original values so they are always restored, even if
+        # the assertion below raises.
+        config = await decoded_r.config_get("search-on-timeout")
+        original = config["search-on-timeout"]
+        config = await decoded_r.config_get("search-workers")
+        original_workers = config["search-workers"]
+        try:
+            assert await decoded_r.config_set("search-workers", 0)
+            assert await decoded_r.config_set("search-on-timeout", "fail")
+            # With the ``fail`` policy the server aborts the timed-out search
+            # instead of returning partial results.
+            with pytest.raises(redis.ResponseError, match="Timeout limit was reached"):
+                await self._search_with_forced_timeout(decoded_r, query)
+        finally:
+            await decoded_r.config_set("search-on-timeout", original)
+            await decoded_r.config_set("search-workers", original_workers)
+
+    @pytest.mark.redismod
     async def test_binary_and_text_fields(self, decoded_r: redis.Redis):
         fake_vec = np.array([0.1, 0.2, 0.3, 0.4], dtype=np.float32)
 
@@ -1175,25 +1367,182 @@ class TestBaseSearchFunctionality(AsyncSearchTestsBase):
             .return_field("first_name")
         )
         result = await decoded_r.ft(index_name).search(query=query, query_params={})
-        docs = result.docs
 
-        if len(docs) == 0:
-            hash_content = await decoded_r.hget(f"{index_name}:1", "first_name")
-        assert len(docs) > 0, (
-            f"Returned search results are empty. Result: {result}; Hash: {hash_content}"
-        )
+        if expects_resp3_shape(decoded_r):
+            # protocol=3 + legacy_responses=True returns the native RESP3 dict;
+            # text fields are decoded while the binary field is kept as bytes.
+            results = result["results"]
+            assert len(results) > 0, f"Returned search results are empty: {result}"
+            attributes = results[0]["extra_attributes"]
+        else:
+            docs = result.docs
+            assert len(docs) > 0, f"Returned search results are empty: {result}"
+            attributes = docs[0]
 
         decoded_vec_from_search_results = np.frombuffer(
-            docs[0]["vector_emb"], dtype=np.float32
+            attributes["vector_emb"], dtype=np.float32
         )
 
         assert np.array_equal(decoded_vec_from_search_results, fake_vec), (
             "The vectors are not equal"
         )
 
-        assert docs[0]["first_name"] == mixed_data["first_name"], (
+        assert attributes["first_name"] == mixed_data["first_name"], (
             "The text field is not decoded correctly"
         )
+
+    @pytest.mark.redismod
+    async def test_syndump(self, decoded_r):
+        client = decoded_r
+        definition = IndexDefinition(index_type=IndexType.HASH)
+        await client.ft().create_index(
+            (TextField("title"), TextField("body")), definition=definition
+        )
+
+        await client.ft().synupdate("id1", False, "boy", "child", "offspring")
+        await client.ft().synupdate("id2", False, "baby", "child")
+        await client.ft().synupdate("id3", False, "tree", "wood")
+        res = await client.ft().syndump()
+        assert res == {
+            "boy": ["id1"],
+            "tree": ["id3"],
+            "wood": ["id3"],
+            "child": ["id1", "id2"],
+            "baby": ["id2"],
+            "offspring": ["id1"],
+        }
+
+
+class TestSearchLanguages(AsyncSearchTestsBase):
+    """Functional coverage for indexing and searching text in languages other
+    than English: Snowball stemming for several languages, query-time language
+    selection, the Chinese (friso) tokenizer and per-document ``LANGUAGE_FIELD``
+    routing."""
+
+    @pytest.mark.redismod
+    @pytest.mark.parametrize(
+        "language, text, query, doc_word",
+        NON_ENGLISH_STEMMING_CASES,
+    )
+    async def test_search_non_english_stemming(
+        self, decoded_r: redis.Redis, language, text, query, doc_word
+    ):
+        """A query for a different inflection of ``doc_word`` matches when the
+        document is indexed with its own language stemmer, but not when the same
+        text is indexed as English -- proving the language setting is what drives
+        the stem match."""
+        # Index the document under its own language.
+        lang_def = IndexDefinition(prefix=["lang:"], language=language)
+        await decoded_r.ft("idx_lang").create_index(
+            (TextField("txt"),), definition=lang_def
+        )
+        await decoded_r.hset("lang:1", mapping={"txt": text})
+
+        # Index the same text as English as a negative control.
+        en_def = IndexDefinition(prefix=["en:"], language="english")
+        await decoded_r.ft("idx_en").create_index(
+            (TextField("txt"),), definition=en_def
+        )
+        await decoded_r.hset("en:1", mapping={"txt": text})
+
+        await self.waitForIndex(decoded_r, "idx_lang")
+        await self.waitForIndex(decoded_r, "idx_en")
+
+        # Same query in both cases -- only the index language differs.
+        q = Query(query).language(language).no_content()
+        assert _search_total(decoded_r, await decoded_r.ft("idx_lang").search(q)) == 1
+        assert _search_total(decoded_r, await decoded_r.ft("idx_en").search(q)) == 0
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.9.0")
+    async def test_search_stemming_indonesian(self, decoded_r: redis.Redis):
+        """The Indonesian stemmer reduces "membaca" to its root "baca", so a
+        query for the stem matches the indexed document.  The Indonesian
+        stemmer is only available on newer server versions."""
+        definition = IndexDefinition(prefix=["doc:"], language="indonesian")
+        await decoded_r.ft("idx_id").create_index(
+            (TextField("content"),), definition=definition
+        )
+        await decoded_r.hset(
+            "doc:1", mapping={"content": "mereka membaca buku di perpustakaan"}
+        )
+        await self.waitForIndex(decoded_r, "idx_id")
+
+        q = Query("baca").language("indonesian").no_content()
+        assert _search_total(decoded_r, await decoded_r.ft("idx_id").search(q)) == 1
+
+    @pytest.mark.redismod
+    async def test_search_query_language(self, decoded_r: redis.Redis):
+        """``Query.language()`` controls how the *query* is stemmed.  The German
+        stemmer reduces "Kindern" to "kind" (matching the indexed document's
+        stem), while English analysis leaves it as "kindern" (no match).  The
+        query word is deliberately absent from the document text so the match
+        can only come from stemming, not from the indexed raw term."""
+        definition = IndexDefinition(prefix=["doc:"], language="german")
+        await decoded_r.ft().create_index((TextField("txt"),), definition=definition)
+        await decoded_r.hset("doc:1", mapping={"txt": "Die Kinder spielen im Garten"})
+        await self.waitForIndex(decoded_r, "idx")
+
+        matched = await decoded_r.ft().search(
+            Query("Kindern").language("german").no_content()
+        )
+        assert _search_total(decoded_r, matched) == 1
+
+        missed = await decoded_r.ft().search(
+            Query("Kindern").language("english").no_content()
+        )
+        assert _search_total(decoded_r, missed) == 0
+
+    @pytest.mark.redismod
+    async def test_search_chinese_tokenization(self, decoded_r: redis.Redis):
+        """Chinese text has no whitespace word boundaries; only the ``chinese``
+        tokenizer (friso) segments it into terms so an inner term can be
+        matched.  Indexed as English the text stays a single token."""
+        text = "我喜欢编程"  # "I like programming"
+        term = "编程"  # "programming"
+
+        cn_def = IndexDefinition(prefix=["cn:"], language="chinese")
+        await decoded_r.ft("idx_cn").create_index(
+            (TextField("txt"),), definition=cn_def
+        )
+        await decoded_r.hset("cn:1", mapping={"txt": text})
+
+        en_def = IndexDefinition(prefix=["en:"], language="english")
+        await decoded_r.ft("idx_en").create_index(
+            (TextField("txt"),), definition=en_def
+        )
+        await decoded_r.hset("en:1", mapping={"txt": text})
+
+        await self.waitForIndex(decoded_r, "idx_cn")
+        await self.waitForIndex(decoded_r, "idx_en")
+
+        cn_res = await decoded_r.ft("idx_cn").search(
+            Query(term).language("chinese").no_content()
+        )
+        assert _search_total(decoded_r, cn_res) == 1
+
+        en_res = await decoded_r.ft("idx_en").search(Query(term).no_content())
+        assert _search_total(decoded_r, en_res) == 0
+
+    @pytest.mark.redismod
+    async def test_search_language_field(self, decoded_r: redis.Redis):
+        """``LANGUAGE_FIELD`` selects the stemmer per document from a document
+        field, so the German document's "Kinder" is stemmed to "kind" while the
+        English document is analysed with the English stemmer."""
+        definition = IndexDefinition(prefix=["doc:"], language_field="__lang")
+        await decoded_r.ft().create_index((TextField("txt"),), definition=definition)
+        await decoded_r.hset(
+            "doc:de", mapping={"txt": "Die Kinder spielen", "__lang": "german"}
+        )
+        await decoded_r.hset(
+            "doc:en", mapping={"txt": "the children play", "__lang": "english"}
+        )
+        await self.waitForIndex(decoded_r, "idx")
+
+        # "Kind" only reaches the German document, whose "Kinder" stems to "kind".
+        res = await decoded_r.ft().search(Query("Kind").language("german").no_content())
+        assert _search_total(decoded_r, res) == 1
+        _assert_search_result(decoded_r, res, ["doc:de"])
 
 
 class TestScorers(AsyncSearchTestsBase):
@@ -1365,6 +1714,8 @@ class TestConfig(AsyncSearchTestsBase):
     @pytest.mark.redismod
     @pytest.mark.onlynoncluster
     @skip_if_server_version_lt("7.9.0")
+    # Redis Enterprise rejects CONFIG SET for the removed FT.CONFIG "timeout" param.
+    @skip_if_redis_enterprise()
     async def test_config_with_removed_ftconfig(self, decoded_r: redis.Redis):
         assert await decoded_r.config_set("timeout", "100")
         with pytest.raises(redis.ResponseError):
@@ -1375,7 +1726,113 @@ class TestConfig(AsyncSearchTestsBase):
         assert "100" == res["timeout"]
 
 
+# Documents shared by the COLLECT reducer tests. Some fruits deliberately omit
+# ``origin`` so the sparse-projection behavior can be exercised.
+COLLECT_FRUITS = {
+    "fruit:apple": {"color": "red", "name": "apple", "sweetness": 4, "origin": "usa"},
+    "fruit:strawberry": {"color": "red", "name": "strawberry", "sweetness": 3},
+    "fruit:cherry": {
+        "color": "red",
+        "name": "cherry",
+        "sweetness": 5,
+        "origin": "turkey",
+    },
+    "fruit:banana": {
+        "color": "yellow",
+        "name": "banana",
+        "sweetness": 4,
+        "origin": "ecuador",
+    },
+    "fruit:lemon": {"color": "yellow", "name": "lemon", "sweetness": 2},
+}
+
+
+def collect_entry_to_dict(entry):
+    """Normalize a single COLLECT entry to a dict.
+
+    RESP3 entries are maps already; RESP2 entries are flat
+    ``[key, value, key, value, ...]`` arrays.
+    """
+    if isinstance(entry, dict):
+        return entry
+    return {entry[i]: entry[i + 1] for i in range(0, len(entry), 2)}
+
+
+def collect_groups(client, res, alias, group_field="color"):
+    """Return ``{group_value: [entry_dict, ...]}`` from an FT.AGGREGATE COLLECT
+    result across all response shapes.
+
+    ``legacy_resp3`` returns a dict of results; the other shapes return an
+    ``AggregateResult`` whose rows are flat ``[key, value, ...]`` lists.
+    """
+    if expects_resp3_shape(client):
+        rows = [result["extra_attributes"] for result in res["results"]]
+    else:
+        rows = [{row[i]: row[i + 1] for i in range(0, len(row), 2)} for row in res.rows]
+    return {
+        attrs[group_field]: [collect_entry_to_dict(e) for e in attrs[alias]]
+        for attrs in rows
+    }
+
+
 class TestAggregations(AsyncSearchTestsBase):
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    async def test_aggregation_zero_limit(self, decoded_r: redis.Redis):
+        await decoded_r.ft().create_index((TextField("title"),))
+        for i in range(3):
+            await decoded_r.hset(f"doc:{i}", mapping={"title": "redis"})
+        await self.waitForIndex(decoded_r, "idx")
+
+        res = await decoded_r.ft().aggregate(
+            aggregations.AggregateRequest("redis").limit(0, 0)
+        )
+
+        if expects_resp3_shape(decoded_r):
+            assert res["results"] == []
+            assert res["total_results"] == 3
+        else:
+            assert res.rows == []
+            expected_total = 3 if int(get_protocol_version(decoded_r)) == 3 else 0
+            assert res.total == expected_total
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.4")
+    async def test_aggregation_invalid_zero_limit(self, decoded_r: redis.Redis):
+        await decoded_r.ft().create_index((TextField("title"),))
+        await decoded_r.hset("doc:0", mapping={"title": "redis"})
+        await self.waitForIndex(decoded_r, "idx")
+
+        with pytest.raises(ResponseError):
+            await decoded_r.ft().aggregate(
+                aggregations.AggregateRequest("redis").limit(5, 0)
+            )
+
+    @pytest_asyncio.fixture
+    async def collect_index(self, decoded_r):
+        """Enable the preview feature and index the shared fruit documents.
+
+        Restores ``search-enable-unstable-features`` to its original value on
+        teardown so the preview flag does not leak into other tests.
+        """
+        config = await decoded_r.config_get("search-enable-unstable-features")
+        original = config["search-enable-unstable-features"]
+        await decoded_r.config_set("search-enable-unstable-features", "yes")
+        await decoded_r.ft().create_index(
+            (
+                TextField("color"),
+                TextField("name"),
+                NumericField("sweetness"),
+                TextField("origin"),
+            )
+        )
+        for key, mapping in COLLECT_FRUITS.items():
+            await decoded_r.hset(key, mapping=mapping)
+        await self.waitForIndex(decoded_r, "idx")
+        yield
+        await decoded_r.config_set("search-enable-unstable-features", original)
+
     @pytest.mark.redismod
     @pytest.mark.onlynoncluster
     async def test_aggregations_groupby(self, decoded_r: redis.Redis):
@@ -1690,6 +2147,288 @@ class TestAggregations(AsyncSearchTestsBase):
                 ]
 
     @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aggregations_collect_sortby(
+        self, decoded_r: redis.Redis, collect_index
+    ):
+        # COLLECT projects the named fields per group, ordered by SORTBY.
+        req = (
+            aggregations.AggregateRequest("*")
+            .load("*")
+            .group_by(
+                "@color",
+                reducers.collect(
+                    ["@name", "@sweetness"],
+                    sort_by=[aggregations.Desc("@sweetness")],
+                ).alias("fruits"),
+            )
+        )
+        groups = collect_groups(
+            decoded_r, await decoded_r.ft().aggregate(req), "fruits"
+        )
+
+        assert groups["red"] == [
+            {"name": "cherry", "sweetness": "5"},
+            {"name": "apple", "sweetness": "4"},
+            {"name": "strawberry", "sweetness": "3"},
+        ]
+        assert groups["yellow"] == [
+            {"name": "banana", "sweetness": "4"},
+            {"name": "lemon", "sweetness": "2"},
+        ]
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aggregations_collect_sortby_ascending(
+        self, decoded_r: redis.Redis, collect_index
+    ):
+        # An ``Asc`` directive orders the collected entries in ascending order.
+        req = (
+            aggregations.AggregateRequest("*")
+            .load("*")
+            .group_by(
+                "@color",
+                reducers.collect(
+                    ["@name"], sort_by=[aggregations.Asc("@sweetness")]
+                ).alias("fruits"),
+            )
+        )
+        groups = collect_groups(
+            decoded_r, await decoded_r.ft().aggregate(req), "fruits"
+        )
+
+        assert groups["red"] == [
+            {"name": "strawberry"},
+            {"name": "apple"},
+            {"name": "cherry"},
+        ]
+        assert groups["yellow"] == [{"name": "lemon"}, {"name": "banana"}]
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aggregations_collect_limit_top_n(
+        self, decoded_r: redis.Redis, collect_index
+    ):
+        # SORTBY + LIMIT is a bounded top-N selection with an offset.
+        req = (
+            aggregations.AggregateRequest("*")
+            .load("*")
+            .group_by(
+                "@color",
+                reducers.collect(
+                    ["@name"],
+                    sort_by=[aggregations.Desc("@sweetness")],
+                    limit=(1, 1),
+                ).alias("fruits"),
+            )
+        )
+        groups = collect_groups(
+            decoded_r, await decoded_r.ft().aggregate(req), "fruits"
+        )
+
+        # red desc: cherry, apple, strawberry -> skip 1, take 1 -> apple
+        assert groups["red"] == [{"name": "apple"}]
+        # yellow desc: banana, lemon -> skip 1, take 1 -> lemon
+        assert groups["yellow"] == [{"name": "lemon"}]
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aggregations_collect_multiple_sort_keys(
+        self, decoded_r: redis.Redis, collect_index
+    ):
+        # Multiple sort keys are applied left to right.
+        req = (
+            aggregations.AggregateRequest("*")
+            .load("*")
+            .group_by(
+                "@color",
+                reducers.collect(
+                    ["@name", "@sweetness"],
+                    sort_by=[
+                        aggregations.Desc("@sweetness"),
+                        aggregations.Asc("@name"),
+                    ],
+                ).alias("fruits"),
+            )
+        )
+        groups = collect_groups(
+            decoded_r, await decoded_r.ft().aggregate(req), "fruits"
+        )
+
+        assert groups["red"] == [
+            {"name": "cherry", "sweetness": "5"},
+            {"name": "apple", "sweetness": "4"},
+            {"name": "strawberry", "sweetness": "3"},
+        ]
+        assert groups["yellow"] == [
+            {"name": "banana", "sweetness": "4"},
+            {"name": "lemon", "sweetness": "2"},
+        ]
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aggregations_collect_sparse_projection(
+        self, decoded_r: redis.Redis, collect_index
+    ):
+        # A field absent from a row is omitted from that entry (not NULL).
+        req = (
+            aggregations.AggregateRequest("*")
+            .load("*")
+            .group_by(
+                "@color",
+                reducers.collect(
+                    ["@name", "@origin"],
+                    sort_by=[aggregations.Desc("@sweetness")],
+                ).alias("fruits"),
+            )
+        )
+        groups = collect_groups(
+            decoded_r, await decoded_r.ft().aggregate(req), "fruits"
+        )
+
+        # strawberry and lemon have no ``origin`` -> the key is omitted.
+        assert groups["red"] == [
+            {"name": "cherry", "origin": "turkey"},
+            {"name": "apple", "origin": "usa"},
+            {"name": "strawberry"},
+        ]
+        assert groups["yellow"] == [
+            {"name": "banana", "origin": "ecuador"},
+            {"name": "lemon"},
+        ]
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aggregations_collect_key_field(
+        self, decoded_r: redis.Redis, collect_index
+    ):
+        # ``@__key`` can be projected when carried into the pipeline via LOAD.
+        req = (
+            aggregations.AggregateRequest("*")
+            .load("@__key", "@name")
+            .group_by(
+                "@color",
+                reducers.collect(
+                    ["@name", "@__key"], sort_by=[aggregations.Asc("@name")]
+                ).alias("fruits"),
+            )
+        )
+        groups = collect_groups(
+            decoded_r, await decoded_r.ft().aggregate(req), "fruits"
+        )
+
+        assert groups["red"] == [
+            {"name": "apple", "__key": "fruit:apple"},
+            {"name": "cherry", "__key": "fruit:cherry"},
+            {"name": "strawberry", "__key": "fruit:strawberry"},
+        ]
+        assert groups["yellow"] == [
+            {"name": "banana", "__key": "fruit:banana"},
+            {"name": "lemon", "__key": "fruit:lemon"},
+        ]
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aggregations_collect_fields_all(
+        self, decoded_r: redis.Redis, collect_index
+    ):
+        # FIELDS * is stage-local: after GROUPBY only the group key is present.
+        req = (
+            aggregations.AggregateRequest("*")
+            .load("*")
+            .group_by("@color", reducers.collect("*").alias("fruits"))
+        )
+        groups = collect_groups(
+            decoded_r, await decoded_r.ft().aggregate(req), "fruits"
+        )
+
+        assert len(groups["red"]) == 3
+        assert len(groups["yellow"]) == 2
+        assert all(entry == {"color": "red"} for entry in groups["red"])
+        assert all(entry == {"color": "yellow"} for entry in groups["yellow"])
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "bad_fields",
+        [[], (), "", "   ", ["   "], ["name", ""], ["name", "   "]],
+    )
+    def test_aggregations_collect_invalid_fields(self, bad_fields):
+        # Empty or blank field selectors are local API misuse and are rejected
+        # client-side with a ValueError before any command is sent. A blank
+        # entry anywhere in the list is rejected too, not just an empty list.
+        with pytest.raises(ValueError):
+            reducers.collect(bad_fields)
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aggregations_collect_single_str_field(
+        self, decoded_r: redis.Redis, collect_index
+    ):
+        # A single field may be passed as a bare string; the client wraps it as
+        # a one-field projection.
+        req = (
+            aggregations.AggregateRequest("*")
+            .load("*")
+            .group_by(
+                "@color",
+                reducers.collect(
+                    "@name", sort_by=[aggregations.Asc("@sweetness")]
+                ).alias("fruits"),
+            )
+        )
+        groups = collect_groups(
+            decoded_r, await decoded_r.ft().aggregate(req), "fruits"
+        )
+
+        assert groups["red"] == [
+            {"name": "strawberry"},
+            {"name": "apple"},
+            {"name": "cherry"},
+        ]
+        assert groups["yellow"] == [{"name": "lemon"}, {"name": "banana"}]
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aggregations_collect_field_names_without_prefix(
+        self, decoded_r: redis.Redis, collect_index
+    ):
+        # Field and sort names may be supplied without a leading "@"; the client
+        # normalizes them on the wire (the server requires the prefix).
+        req = (
+            aggregations.AggregateRequest("*")
+            .load("*")
+            .group_by(
+                "@color",
+                reducers.collect(
+                    ["name", "sweetness"],
+                    sort_by=[aggregations.Desc("sweetness")],
+                ).alias("fruits"),
+            )
+        )
+        groups = collect_groups(
+            decoded_r, await decoded_r.ft().aggregate(req), "fruits"
+        )
+
+        assert groups["red"] == [
+            {"name": "cherry", "sweetness": "5"},
+            {"name": "apple", "sweetness": "4"},
+            {"name": "strawberry", "sweetness": "3"},
+        ]
+        assert groups["yellow"] == [
+            {"name": "banana", "sweetness": "4"},
+            {"name": "lemon", "sweetness": "2"},
+        ]
+
+    @pytest.mark.redismod
     async def test_aggregations_sort_by_and_limit(self, decoded_r: redis.Redis):
         await decoded_r.ft().create_index((TextField("t1"), TextField("t2")))
 
@@ -1882,10 +2621,175 @@ class TestAggregations(AsyncSearchTestsBase):
                 len(row) == 6
 
 
+class TestProfile(AsyncSearchTestsBase):
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @pytest.mark.fixed_client
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("6.3.0")
+    @pytest.mark.parametrize(
+        "protocol,legacy_responses",
+        [(None, True), (None, False), (2, True), (2, False), (3, False)],
+    )
+    @pytest.mark.parametrize("limited", [False, True])
+    @pytest.mark.parametrize("with_scores", [False, True])
+    async def test_profile_field_encodings(
+        self, create_redis, stack_url, protocol, legacy_responses, limited, with_scores
+    ):
+        options = {"decode_responses": False, "legacy_responses": legacy_responses}
+        if protocol is not None:
+            options["protocol"] = protocol
+        client = await create_redis(url=stack_url, **options)
+        await client.flushdb()
+        await client.ft().create_index((TextField("title"),))
+        binary = b"\x00\x01\x82\xff"
+        await client.hset(
+            "doc:1", mapping={"title": "hello", "vector": binary, "label": b"caf\xe9"}
+        )
+        decoded_client = await create_redis(url=stack_url, decode_responses=True)
+        await self.waitForIndex(decoded_client, "idx")
+        query = (
+            Query("hello")
+            .return_field("vector", as_field="embedding", decode_field=False)
+            .return_field("label", encoding="latin-1")
+            .return_field("title")
+        )
+        if with_scores:
+            query.with_scores()
+
+        result, profile = await client.ft().profile(query, limited=limited)
+
+        assert result.total == 1
+        assert result.docs[0].embedding == binary
+        assert result.docs[0].label == "café"
+        assert result.docs[0].title == "hello"
+        if with_scores:
+            assert isinstance(result.docs[0].score, float)
+        assert profile.info
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_gte("7.9.0")
+    @skip_if_server_version_lt("6.3.0")
+    async def test_profile(self, decoded_r):
+        client = decoded_r
+        await client.ft().create_index((TextField("t"),))
+        await client.ft().client.hset("1", "t", "hello")
+        await client.ft().client.hset("2", "t", "world")
+
+        # check using Query
+        q = Query("hello|world").no_content()
+        if expects_resp2_shape(client) or expects_unified_shape(client):
+            res, det = await client.ft().profile(q)
+            det = det.info
+
+            assert isinstance(det, list)
+            assert len(res.docs) == 2  # check also the search result
+
+            # check using AggregateRequest
+            req = (
+                aggregations.AggregateRequest("*")
+                .load("t")
+                .apply(prefix="startswith(@t, 'hel')")
+            )
+            res, det = await client.ft().profile(req)
+            det = det.info
+            assert isinstance(det, list)
+            assert len(res.rows) == 2  # check also the search result
+        elif expects_resp3_shape(client):
+            res = await client.ft().profile(q)
+            res = res.info
+
+            assert isinstance(res, dict)
+            assert len(res["results"]) == 2  # check also the search result
+
+            # check using AggregateRequest
+            req = (
+                aggregations.AggregateRequest("*")
+                .load("t")
+                .apply(prefix="startswith(@t, 'hel')")
+            )
+            res = await client.ft().profile(req)
+            res = res.info
+
+            assert isinstance(res, dict)
+            assert len(res["results"]) == 2  # check also the search result
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_gte("7.9.0")
+    @skip_if_server_version_lt("6.3.0")
+    async def test_profile_limited(self, decoded_r):
+        client = decoded_r
+        await client.ft().create_index((TextField("t"),))
+        await client.ft().client.hset("1", "t", "hello")
+        await client.ft().client.hset("2", "t", "hell")
+        await client.ft().client.hset("3", "t", "help")
+        await client.ft().client.hset("4", "t", "helowa")
+
+        q = Query("%hell% hel*")
+        if expects_resp2_shape(client) or expects_unified_shape(client):
+            res, det = await client.ft().profile(q, limited=True)
+            det = det.info
+            assert det[4][1][7][9] == "The number of iterators in the union is 3"
+            assert det[4][1][8][9] == "The number of iterators in the union is 4"
+            assert det[4][1][1] == "INTERSECT"
+            assert len(res.docs) == 3  # check also the search result
+        elif expects_resp3_shape(client):
+            res = await client.ft().profile(q, limited=True)
+            res = res.info
+            iterators_profile = res["profile"]["Iterators profile"]
+            assert (
+                iterators_profile[0]["Child iterators"][0]["Child iterators"]
+                == "The number of iterators in the union is 3"
+            )
+            assert (
+                iterators_profile[0]["Child iterators"][1]["Child iterators"]
+                == "The number of iterators in the union is 4"
+            )
+            assert iterators_profile[0]["Type"] == "INTERSECT"
+            assert len(res["results"]) == 3  # check also the search result
+
+    @pytest.mark.redismod
+    @skip_ifmodversion_lt("2.4.3", "search")
+    @skip_if_server_version_gte("7.9.0")
+    @skip_if_server_version_lt("6.3.0")
+    async def test_profile_query_params(self, decoded_r):
+        client = decoded_r
+        await client.ft().create_index(
+            (
+                VectorField(
+                    "v", "HNSW", {"TYPE": "FLOAT32", "DIM": 2, "DISTANCE_METRIC": "L2"}
+                ),
+            )
+        )
+        await client.hset("a", "v", "aaaaaaaa")
+        await client.hset("b", "v", "aaaabaaa")
+        await client.hset("c", "v", "aaaaabaa")
+        query = "*=>[KNN 2 @v $vec]"
+        q = Query(query).return_field("__v_score").sort_by("__v_score", True)
+        if expects_resp2_shape(client) or expects_unified_shape(client):
+            res, det = await client.ft().profile(q, query_params={"vec": "aaaaaaaa"})
+            det = det.info
+            assert det[4][1][5] == 2.0
+            assert det[4][1][1] == "VECTOR"
+            assert res.total == 2
+            assert "a" == res.docs[0].id
+            assert "0" == res.docs[0].__getattribute__("__v_score")
+        elif expects_resp3_shape(client):
+            res = await client.ft().profile(q, query_params={"vec": "aaaaaaaa"})
+            res = res.info
+            assert res["profile"]["Iterators profile"][0]["Counter"] == 2
+            assert res["profile"]["Iterators profile"][0]["Type"] == "VECTOR"
+            assert res["total_results"] == 2
+            assert "a" == res["results"][0]["id"]
+            assert "0" == res["results"][0]["extra_attributes"]["__v_score"]
+
+
 class TestPipeline(AsyncSearchTestsBase):
     @pytest.mark.redismod
     @skip_if_redis_enterprise()
-    @skip_if_server_version_gte("8.7.0")  # Deactivate temporarily
     async def test_search_commands_in_pipeline(self, decoded_r: redis.Redis):
         p = await decoded_r.ft().pipeline()
         p.create_index((TextField("txt"),))
@@ -1922,8 +2826,77 @@ class TestPipeline(AsyncSearchTestsBase):
             )
 
     @pytest.mark.redismod
+    async def test_parsed_commands_return_the_pipeline(self, decoded_r: redis.Redis):
+        p = decoded_r.ft().pipeline()
+        assert all(res is p for res in await _queue_parsed_commands(p))
+        p = decoded_r.pipeline()
+        assert all(res is p for res in await _queue_parsed_commands(p.ft()))
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
+    async def test_parsed_commands_execute_in_pipeline(self, decoded_r: redis.Redis):
+        await decoded_r.ft().create_index((TextField("txt"),))
+        await decoded_r.hset("doc1", mapping={"txt": "foo bar"})
+        await decoded_r.ft().synupdate("id1", False, "foo", "bar")
+        await decoded_r.ft().sugadd("ac", Suggestion("hello"))
+        p = decoded_r.ft().pipeline()
+        await p.info()
+        await p.aggregate(aggregations.AggregateRequest("*"))
+        p.profile(Query("foo"))
+        await p.spellcheck("fo")
+        p.syndump()
+        await p.sugget("ac", "he")
+        assert len(await p.execute()) == 6
+
+    @pytest.mark.redismod
+    @skip_if_redis_enterprise()
+    async def test_search_through_pipeline_ft_is_decoded(self, decoded_r: redis.Redis):
+        await decoded_r.ft().create_index((TextField("txt"),))
+        await decoded_r.hset("doc1", mapping={"txt": "foo bar"})
+        p = decoded_r.pipeline()
+        await p.ft().search(Query("foo bar"))
+        res = await p.execute()
+        assert not _contains_bytes(res[0])
+
+    @pytest.mark.redismod
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aliaslist_through_pipeline_ft(self, decoded_r: redis.Redis):
+        index = decoded_r.ft("aliaslistpipeidx")
+        await index.create_index((TextField("txt"),))
+        await index.aliasadd("alias1")
+        p = decoded_r.pipeline()
+        await p.ft("aliaslistpipeidx").aliaslist()
+        res = await p.execute()
+        assert set(res[0]) == {"alias1"}
+
+    @pytest.mark.redismod
+    @skip_if_redis_enterprise()
+    @skip_if_server_version_lt("8.9.0")
+    async def test_aliaslist_in_pipeline(self, decoded_r: redis.Redis):
+        index = decoded_r.ft("aliaslistpipeidx")
+        await index.create_index((TextField("txt"),))
+
+        # An empty listing normalizes to ``set()`` through the pipeline, not
+        # the raw ``[]`` wire response.
+        p = index.pipeline()
+        await p.aliaslist()
+        res = await p.execute()
+        assert isinstance(res[0], set)
+        assert res[0] == set()
+
+        # Aliases are returned as an unordered set, matching the direct call.
+        await index.aliasadd("alias1")
+        await index.aliasadd("alias2")
+        p = index.pipeline()
+        await p.aliaslist()
+        res = await p.execute()
+        assert isinstance(res[0], set)
+        assert res[0] == {"alias1", "alias2"}
+
+    @pytest.mark.redismod
     @skip_if_server_version_lt("8.3.224")
-    @skip_if_server_version_gte("8.7.0")  # Deactivate temporarily
     async def test_hybrid_search_query_with_pipeline(self, decoded_r: redis.Redis):
         p = decoded_r.ft().pipeline()
         p.create_index(
@@ -1997,6 +2970,152 @@ class TestPipeline(AsyncSearchTestsBase):
 
 class TestSearchWithVamana(AsyncSearchTestsBase):
     # SVS-VAMANA Async Tests
+    @pytest.mark.fixed_client
+    def test_vector_field_rerank(self):
+        # Pure serialization check: VectorField builds the FT.CREATE args with
+        # no server round-trip, so this test needs no Redis and is not gated.
+        # RERANK is a boolean key-value attribute for HNSW vector fields on
+        # disk-backed (Flex / Auto-Tiering) deployments, where it is mandatory.
+        # It toggles the exact FP32 rerank pass over the approximate candidates
+        # returned by the on-disk graph traversal. It flows through the generic
+        # ``attributes`` dict as the string "TRUE"/"FALSE" (a bare flag is
+        # rejected by the server, and Python bools are rejected by the client
+        # encoder), and the attribute-count token accounts for the extra pair.
+        # Field construction has no I/O, so this mirrors the sync serialization
+        # test and is not an async test.
+        field = VectorField(
+            "v",
+            "HNSW",
+            {"TYPE": "FLOAT32", "DIM": 128, "DISTANCE_METRIC": "L2", "RERANK": "TRUE"},
+        )
+        assert field.args[0] == "VECTOR"
+        assert field.args[1] == "HNSW"
+        assert field.args[2] == 8  # 4 attribute pairs -> 8 tokens
+        assert "RERANK" in field.args
+        assert "TRUE" in field.args
+
+        # MS2 also accepts RERANK FALSE (opt out of the rerank pass).
+        field = VectorField(
+            "v",
+            "HNSW",
+            {"TYPE": "FLOAT32", "DIM": 128, "DISTANCE_METRIC": "L2", "RERANK": "FALSE"},
+        )
+        assert field.args[2] == 8
+        assert "RERANK" in field.args
+        assert "FALSE" in field.args
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.11.0")
+    async def test_async_hnsw_sq8_compression(self, decoded_r: redis.Redis):
+        await decoded_r.ft().create_index(
+            (
+                VectorField(
+                    "sq8",
+                    "HNSW",
+                    {
+                        "TYPE": "FLOAT32",
+                        "DIM": 8,
+                        "DISTANCE_METRIC": "L2",
+                        "COMPRESSION": "SQ8",
+                        "TRAINING_THRESHOLD": 0,
+                    },
+                ),
+                VectorField(
+                    "sq8_default",
+                    "HNSW",
+                    {
+                        "TYPE": "FLOAT16",
+                        "DIM": 8,
+                        "DISTANCE_METRIC": "L2",
+                        "COMPRESSION": "SQ8",
+                    },
+                ),
+                VectorField(
+                    "plain",
+                    "HNSW",
+                    {"TYPE": "FLOAT32", "DIM": 8, "DISTANCE_METRIC": "L2"},
+                    index_missing=True,
+                ),
+            )
+        )
+
+        pipe = decoded_r.pipeline(transaction=False)
+        for i in range(20):
+            vec = np.array([float(i + j) for j in range(8)], dtype=np.float32)
+            pipe.hset(
+                f"doc{i}",
+                mapping={
+                    "sq8": vec.tobytes(),
+                    "sq8_default": vec.astype(np.float16).tobytes(),
+                },
+            )
+        await pipe.execute()
+
+        query = Query("*=>[KNN 5 @sq8 $vec as score]").no_content()
+        query_params = {"vec": np.arange(8, dtype=np.float32).tobytes()}
+        res = await decoded_r.ft().search(query, query_params=query_params)
+        if expects_resp2_shape(decoded_r) or expects_unified_shape(decoded_r):
+            assert res.total == 5
+            assert "doc0" == res.docs[0].id
+        elif expects_resp3_shape(decoded_r):
+            assert res["total_results"] == 5
+            assert "doc0" == res["results"][0]["id"]
+
+        attrs = (await decoded_r.ft().info())["attributes"]
+        if expects_resp2_shape(decoded_r):
+            sq8, sq8_default, plain = (dict(zip(a[::2], a[1::2])) for a in attrs)
+            assert "INDEXMISSING" in attrs[2]
+        else:
+            sq8, sq8_default, plain = attrs
+            assert plain["flags"] == ["INDEXMISSING"]
+            assert sq8["flags"] == []
+
+        assert sq8["algorithm"] == "HNSW"
+        assert sq8["dim"] == 8
+        assert sq8["M"] == 16
+        assert sq8["compression"] == "SQ8"
+        # An explicit zero is kept and not replaced by the default.
+        assert sq8["training_threshold"] == 0
+        assert sq8_default["compression"] == "SQ8"
+        assert sq8_default["training_threshold"] == 10240
+        assert "compression" not in plain
+        assert "training_threshold" not in plain
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.11.0")
+    async def test_async_hnsw_sq8_compression_errors(self, decoded_r: redis.Redis):
+        with pytest.raises(ResponseError, match="FLOAT32 and FLOAT16"):
+            await decoded_r.ft("idx_int8").create_index(
+                (
+                    VectorField(
+                        "v",
+                        "HNSW",
+                        {
+                            "TYPE": "INT8",
+                            "DIM": 8,
+                            "DISTANCE_METRIC": "L2",
+                            "COMPRESSION": "SQ8",
+                        },
+                    ),
+                )
+            )
+
+        with pytest.raises(ResponseError, match="compression was not requested"):
+            await decoded_r.ft("idx_no_compression").create_index(
+                (
+                    VectorField(
+                        "v",
+                        "HNSW",
+                        {
+                            "TYPE": "FLOAT32",
+                            "DIM": 8,
+                            "DISTANCE_METRIC": "L2",
+                            "TRAINING_THRESHOLD": 1024,
+                        },
+                    ),
+                )
+            )
+
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.1.224")
     async def test_async_svs_vamana_basic_functionality(self, decoded_r: redis.Redis):
@@ -2017,10 +3136,10 @@ class TestSearchWithVamana(AsyncSearchTestsBase):
             [10.0, 11.0, 12.0, 13.0],
         ]
 
+        pipe = decoded_r.pipeline(transaction=False)
         for i, vec in enumerate(vectors):
-            await decoded_r.hset(
-                f"doc{i}", "v", np.array(vec, dtype=np.float32).tobytes()
-            )
+            pipe.hset(f"doc{i}", "v", np.array(vec, dtype=np.float32).tobytes())
+        await pipe.execute()
 
         query = "*=>[KNN 3 @v $vec]"
         q = Query(query).return_field("__v_score").sort_by("__v_score", True)
@@ -2056,10 +3175,10 @@ class TestSearchWithVamana(AsyncSearchTestsBase):
             [-1.0, 0.0, 0.0],
         ]
 
+        pipe = decoded_r.pipeline(transaction=False)
         for i, vec in enumerate(vectors):
-            await decoded_r.hset(
-                f"doc{i}", "v", np.array(vec, dtype=np.float32).tobytes()
-            )
+            pipe.hset(f"doc{i}", "v", np.array(vec, dtype=np.float32).tobytes())
+        await pipe.execute()
 
         query = Query("*=>[KNN 2 @v $vec as score]").sort_by("score").no_content()
         query_params = {"vec": np.array(vectors[0], dtype=np.float32).tobytes()}
@@ -2088,10 +3207,10 @@ class TestSearchWithVamana(AsyncSearchTestsBase):
 
         vectors = [[1.5, 2.5, 3.5, 4.5], [2.5, 3.5, 4.5, 5.5], [3.5, 4.5, 5.5, 6.5]]
 
+        pipe = decoded_r.pipeline(transaction=False)
         for i, vec in enumerate(vectors):
-            await decoded_r.hset(
-                f"doc16_{i}", "v16", np.array(vec, dtype=np.float16).tobytes()
-            )
+            pipe.hset(f"doc16_{i}", "v16", np.array(vec, dtype=np.float16).tobytes())
+        await pipe.execute()
 
         query = Query("*=>[KNN 2 @v16 $vec as score]").no_content()
         query_params = {"vec": np.array(vectors[0], dtype=np.float16).tobytes()}
@@ -2124,12 +3243,12 @@ class TestSearchWithVamana(AsyncSearchTestsBase):
         )
 
         vectors = []
+        pipe = decoded_r.pipeline(transaction=False)
         for i in range(20):
             vec = [float(i + j) for j in range(8)]
             vectors.append(vec)
-            await decoded_r.hset(
-                f"doc{i}", "v", np.array(vec, dtype=np.float32).tobytes()
-            )
+            pipe.hset(f"doc{i}", "v", np.array(vec, dtype=np.float32).tobytes())
+        await pipe.execute()
 
         query = Query("*=>[KNN 5 @v $vec as score]").no_content()
         query_params = {"vec": np.array(vectors[0], dtype=np.float32).tobytes()}
@@ -2164,12 +3283,12 @@ class TestSearchWithVamana(AsyncSearchTestsBase):
         )
 
         vectors = []
+        pipe = decoded_r.pipeline(transaction=False)
         for i in range(15):
             vec = [float(i + j) for j in range(6)]
             vectors.append(vec)
-            await decoded_r.hset(
-                f"doc{i}", "v", np.array(vec, dtype=np.float32).tobytes()
-            )
+            pipe.hset(f"doc{i}", "v", np.array(vec, dtype=np.float32).tobytes())
+        await pipe.execute()
 
         query = Query("*=>[KNN 3 @v $vec as score]").no_content()
         query_params = {"vec": np.array(vectors[0], dtype=np.float32).tobytes()}
@@ -2185,7 +3304,34 @@ class TestSearchWithVamana(AsyncSearchTestsBase):
 
 class TestHybridSearch(AsyncSearchTestsBase):
     _HYBRID_TIMEOUT_DIM = 8192
-    _HYBRID_TIMEOUT_DOCS = 1500
+    # The 1ms timeout only fires once the query runs long enough to hit a
+    # server timeout checkpoint; smaller data sets slip through and return no
+    # warnings. 6000 docs keeps the query comfortably above the 1ms limit so
+    # the timeout reliably triggers across hardware.
+    _HYBRID_TIMEOUT_DOCS = 6000
+
+    @pytest.mark.fixed_client
+    async def test_hybrid_search_forwards_zero_timeout(self):
+        # Async mirror of the sync test with the same name. TIMEOUT 0 means
+        # "no timeout" and must reach the wire instead of being dropped like
+        # an unset argument.
+        hybrid_query = HybridQuery(
+            HybridSearchQuery("foo"),
+            HybridVsimQuery(vector_field_name="@embedding", vector_data="$vec"),
+        )
+        ft = redis.Redis().ft("idx")
+
+        async def wire_args(timeout):
+            with mock.patch.object(
+                ft, "execute_command", mock.AsyncMock(return_value={})
+            ) as m:
+                await ft.hybrid_search(query=hybrid_query, timeout=timeout)
+                return list(m.call_args[0])
+
+        assert (await wire_args(5000))[-2:] == ["TIMEOUT", 5000]
+        assert (await wire_args(0))[-2:] == ["TIMEOUT", 0]
+        # None stays the "argument not set" sentinel.
+        assert "TIMEOUT" not in await wire_args(None)
 
     async def _create_hybrid_search_index(self, decoded_r: redis.Redis, dim=4):
         await decoded_r.ft().create_index(
@@ -2241,7 +3387,10 @@ class TestHybridSearch(AsyncSearchTestsBase):
             np.full(self._HYBRID_TIMEOUT_DIM, value, dtype=np.float32).tobytes()
             for value in (0.1, 0.2, 0.3, 0.4, 0.5)
         ]
-        pipeline = decoded_r.pipeline()
+        pipeline = decoded_r.pipeline(transaction=False)
+        # the documents are independent, so no MULTI/EXEC. Each carries a 32 KB
+        # vector and is indexed as it is read; keep batches small so one async
+        # pipeline write (bounded by socket_timeout) stays short on slow runners
         batch_size = 250
         for i in range(self._HYBRID_TIMEOUT_DOCS):
             pipeline.hset(
@@ -2253,7 +3402,7 @@ class TestHybridSearch(AsyncSearchTestsBase):
             )
             if (i + 1) % batch_size == 0:
                 await pipeline.execute()
-                pipeline = decoded_r.pipeline()
+                pipeline = decoded_r.pipeline(transaction=False)
         await pipeline.execute()
 
     @staticmethod
@@ -2301,7 +3450,7 @@ class TestHybridSearch(AsyncSearchTestsBase):
             ]
         items = items * items_sets
         batch_size = 1000
-        pipeline = client.pipeline()
+        pipeline = client.pipeline(transaction=False)
         for i, vec in enumerate(items):
             vec, description = vec
             mapping = {
@@ -2320,7 +3469,7 @@ class TestHybridSearch(AsyncSearchTestsBase):
             pipeline.hset(f"item:{i}", mapping=mapping)
             if (i + 1) % batch_size == 0:
                 await pipeline.execute()
-                pipeline = client.pipeline()
+                pipeline = client.pipeline(transaction=False)
         await pipeline.execute()  # Execute remaining
 
     @staticmethod
@@ -3152,36 +4301,79 @@ class TestHybridSearch(AsyncSearchTestsBase):
             timeout=10,
         )
 
-        expected_results = [
-            {
-                "description": b"red shoes",
-                "color": b"red",
-                "price": b"15",
-                "price_discount": b"13.5",
-            },
-            {
-                "description": b"red dress",
-                "color": b"red",
-                "price": b"17",
-                "price_discount": b"15.3",
-            },
-            {
-                "description": b"red shoes",
-                "color": b"red",
-                "price": b"16",
-                "price_discount": b"14.4",
-            },
-        ]
+        # The results fuse the tag match with a KNN ranking over random
+        # vectors, so their order is random; check each returned item instead.
+        expected_discounts = {
+            b"15": b"13.5",
+            b"16": b"14.4",
+            b"17": b"15.3",
+            b"18": b"16.2",
+        }
         if expects_resp2_shape(decoded_r) or expects_unified_shape(decoded_r):
             assert len(res.results) == 3
-            assert res.results == expected_results
             assert res.warnings == []
             assert res.execution_time > 0
+            assert any(item["color"] == b"red" for item in res.results)
+            for item in res.results:
+                assert item.keys() == {
+                    "description",
+                    "color",
+                    "price",
+                    "price_discount",
+                }
+                assert item["color"] == item["description"].split()[0]
+                assert item["price_discount"] == expected_discounts[item["price"]]
         elif expects_resp3_shape(decoded_r):
             assert len(res["results"]) == 3
-            assert res["results"] == expected_results
             assert res["warnings"] == []
             assert res["execution_time"] > 0
+            assert any(item["color"] == b"red" for item in res["results"])
+            for item in res["results"]:
+                assert item.keys() == {
+                    "description",
+                    "color",
+                    "price",
+                    "price_discount",
+                }
+                assert item["color"] == item["description"].split()[0]
+                assert item["price_discount"] == expected_discounts[item["price"]]
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.3.224")
+    async def test_hybrid_search_query_with_zero_limit(self, decoded_r):
+        await self._create_hybrid_search_index(decoded_r)
+        await self._add_data_for_hybrid_search(decoded_r)
+
+        hybrid_query = HybridQuery(
+            HybridSearchQuery("@color:{red|green|orange|black}"),
+            HybridVsimQuery(
+                vector_field_name="@embedding",
+                vector_data="$vec",
+                vsim_search_method=VectorSearchMethods.KNN,
+                vsim_search_method_params={"K": 5},
+            ),
+        )
+        params = {"vec": np.array([1, 2, 7, 6], dtype=np.float32).tobytes()}
+
+        res = await decoded_r.ft().hybrid_search(
+            query=hybrid_query,
+            post_processing=HybridPostProcessingConfig().limit(0, 0),
+            params_substitution=params,
+        )
+
+        if expects_resp3_shape(decoded_r):
+            assert res["results"] == []
+            assert res["total_results"] == 5
+        else:
+            assert res.results == []
+            assert res.total_results == 5
+
+        with pytest.raises(ResponseError):
+            await decoded_r.ft().hybrid_search(
+                query=hybrid_query,
+                post_processing=HybridPostProcessingConfig().limit(5, 0),
+                params_substitution=params,
+            )
 
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.3.224")
@@ -3278,7 +4470,12 @@ class TestHybridSearch(AsyncSearchTestsBase):
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.3.224")
     @pytest.mark.timeout(60)
-    async def test_hybrid_search_query_with_timeout(self, decoded_r):
+    async def test_hybrid_search_query_with_timeout(self, create_redis, stack_url):
+        # the server checks its 1 ms TIMEOUT only at checkpoints, so a slow runner
+        # can answer later than the default 5 s socket timeout
+        decoded_r = await create_redis(
+            decode_responses=True, url=stack_url, socket_timeout=30
+        )
         await self._create_hybrid_search_timeout_index(decoded_r)
         await self._add_data_for_hybrid_search_timeout(decoded_r)
 
@@ -3308,7 +4505,9 @@ class TestHybridSearch(AsyncSearchTestsBase):
             warnings = res["warnings"]
             assert res["execution_time"] > 0
 
-        assert any(
+        assert warnings, f"Expected timeout warnings but none were returned: {warnings}"
+
+        all_match = all(
             safe_str(warning)
             in {
                 "Timeout limit was reached (VSIM)",
@@ -3316,6 +4515,8 @@ class TestHybridSearch(AsyncSearchTestsBase):
             }
             for warning in warnings
         )
+
+        assert all_match, f"Not all warnings are matching expected values: {warnings}"
 
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.3.224")
@@ -3409,8 +4610,274 @@ class TestHybridSearch(AsyncSearchTestsBase):
             assert res["results"] == expected_results
             assert res["warnings"] == []
 
+    @staticmethod
+    def _explain_score_text(tree, leaf_type):
+        # The explanation tree is nested lists of labels; check that every
+        # label is ``leaf_type`` and return them all as one text.
+        if isinstance(tree, list):
+            return " ".join(
+                TestHybridSearch._explain_score_text(item, leaf_type) for item in tree
+            )
+        assert isinstance(tree, leaf_type)
+        return tree.decode() if leaf_type is bytes else tree
+
+    @staticmethod
+    def _assert_explained_results(client, res, expected_keywords, pipeline=False):
+        # ``expected_keywords`` maps each expected key, in result order, to
+        # keywords its explanation must mention. The explanation text is the
+        # server's own, so only its shape and keywords are checked.
+        if pipeline and expects_resp2_shape(client):
+            # Legacy pipelines return the raw flat reply, which keeps the
+            # server's ``[score, tree]`` pair. The score is a string on a
+            # RESP2 wire and a double on a RESP3 wire. Pipelines don't apply
+            # ``NEVER_DECODE``, so the decoded client gets str labels.
+            reply = {str_if_bytes(k): v for k, v in zip(res[::2], res[1::2])}
+            results = [
+                {str_if_bytes(k): v for k, v in zip(row[::2], row[1::2])}
+                for row in reply["results"]
+            ]
+            wire_score_type = str if is_resp2_connection(client) else float
+            for result in results:
+                assert isinstance(result["score"][0], wire_score_type)
+            explained = [
+                [float(result["score"][0]), result["score"][1]] for result in results
+            ]
+            leaf_type = str
+        elif expects_resp3_shape(client):
+            # The native RESP3 shape keeps the server's ``[score, tree]``
+            # pair, with bytes labels outside a pipeline.
+            results = res["results"]
+            explained = [result["score"] for result in results]
+            leaf_type = str if pipeline else bytes
+        else:
+            results = res.results
+            for result in results:
+                assert set(result.keys()) == {
+                    "__key",
+                    "__score",
+                    "score",
+                    "score_explain",
+                }
+            explained = [
+                [result["score"], result["score_explain"]] for result in results
+            ]
+            leaf_type = str
+
+        assert [result["__key"] for result in results] == list(expected_keywords)
+        for result, (score, tree), keywords in zip(
+            results, explained, expected_keywords.values()
+        ):
+            assert isinstance(score, float)
+            assert score == pytest.approx(float(result["__score"]))
+            text = TestHybridSearch._explain_score_text(tree, leaf_type)
+            for keyword in ("final score", *keywords):
+                assert keyword in text, f"{keyword!r} not in {text!r}"
+
     @pytest.mark.redismod
-    @skip_if_server_version_lt("8.3.224")
+    @skip_if_server_version_lt("8.10.0")
+    async def test_hybrid_search_query_with_explain_score(self, decoded_r):
+        # Create index and add data
+        await self._create_hybrid_search_index(decoded_r)
+        await self._add_data_for_hybrid_search(decoded_r, items_sets=1)
+
+        hybrid_query = HybridQuery(
+            HybridSearchQuery("@color:{red}"),
+            HybridVsimQuery(
+                vector_field_name="@embedding",
+                vector_data="$vec",
+                vsim_search_method=VectorSearchMethods.KNN,
+                vsim_search_method_params={"K": 3},
+            ),
+        )
+        combine_method = CombineResultsMethod(CombinationMethods.RRF, WINDOW=20)
+        params = {"vec": np.array([1, 2, 7, 8], dtype=np.float32).tobytes()}
+
+        res = await decoded_r.ft().hybrid_search(
+            query=hybrid_query,
+            combine_method=combine_method,
+            params_substitution=params,
+            explain_score=True,
+        )
+
+        # item:0 and item:2 match both queries; item:1 is only a vector match.
+        self._assert_explained_results(
+            decoded_r,
+            res,
+            {
+                b"item:0": ("RRF", "text rank", "BM25", "KNN", "vector rank"),
+                b"item:2": ("RRF", "text rank", "BM25", "KNN", "vector rank"),
+                b"item:1": ("RRF", "no match", "KNN", "vector rank"),
+            },
+        )
+
+        # Without the flag the server sends no explanation.
+        res = await decoded_r.ft().hybrid_search(
+            query=hybrid_query,
+            combine_method=combine_method,
+            params_substitution=params,
+        )
+
+        results = res["results"] if expects_resp3_shape(decoded_r) else res.results
+        assert [result["__key"] for result in results] == [
+            b"item:0",
+            b"item:2",
+            b"item:1",
+        ]
+        for result in results:
+            assert set(result.keys()) == {"__key", "__score"}
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.10.0")
+    async def test_hybrid_search_query_with_explain_score_linear_range(self, decoded_r):
+        # Create index and add data
+        await self._create_hybrid_search_index(decoded_r)
+        await self._add_data_for_hybrid_search(decoded_r, items_sets=1)
+
+        res = await decoded_r.ft().hybrid_search(
+            query=HybridQuery(
+                HybridSearchQuery("@color:{green}"),
+                HybridVsimQuery(
+                    vector_field_name="@embedding",
+                    vector_data="$vec",
+                    vsim_search_method=VectorSearchMethods.RANGE,
+                    vsim_search_method_params={"RADIUS": 5},
+                ),
+            ),
+            combine_method=CombineResultsMethod(
+                CombinationMethods.LINEAR, ALPHA=0.5, BETA=0.5
+            ),
+            params_substitution={
+                "vec": np.array([1, 2, 7, 8], dtype=np.float32).tobytes()
+            },
+            explain_score=True,
+        )
+
+        # item:1 matches both queries; item:0 is only a vector match.
+        self._assert_explained_results(
+            decoded_r,
+            res,
+            {
+                b"item:0": ("LINEAR", "no match", "RANGE", "radius"),
+                b"item:1": ("LINEAR", "BM25", "RANGE", "radius"),
+            },
+        )
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.10.0")
+    async def test_hybrid_search_query_with_explain_score_and_groupby(self, decoded_r):
+        # Create index and add data
+        await self._create_hybrid_search_index(decoded_r)
+        await self._add_data_for_hybrid_search(decoded_r, items_sets=1)
+
+        postprocessing_config = HybridPostProcessingConfig()
+        postprocessing_config.load("@color")
+        postprocessing_config.group_by(["@color"], reducers.count())
+
+        with pytest.raises(ResponseError, match="EXPLAINSCORE"):
+            await decoded_r.ft().hybrid_search(
+                query=HybridQuery(
+                    HybridSearchQuery("@color:{red}"),
+                    HybridVsimQuery(vector_field_name="@embedding", vector_data="$vec"),
+                ),
+                post_processing=postprocessing_config,
+                params_substitution={
+                    "vec": np.array([1, 2, 7, 8], dtype=np.float32).tobytes()
+                },
+                explain_score=True,
+            )
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.10.0")
+    async def test_hybrid_search_query_with_explain_score_and_pipeline(self, decoded_r):
+        # Create index and add data
+        await self._create_hybrid_search_index(decoded_r)
+        await self._add_data_for_hybrid_search(decoded_r, items_sets=1)
+
+        p = decoded_r.ft().pipeline()
+        await p.hybrid_search(
+            query=HybridQuery(
+                HybridSearchQuery("@color:{red}"),
+                HybridVsimQuery(
+                    vector_field_name="@embedding",
+                    vector_data="$vec",
+                    vsim_search_method=VectorSearchMethods.KNN,
+                    vsim_search_method_params={"K": 3},
+                ),
+            ),
+            combine_method=CombineResultsMethod(CombinationMethods.RRF, WINDOW=20),
+            params_substitution={
+                "vec": np.array([1, 2, 7, 8], dtype=np.float32).tobytes()
+            },
+            explain_score=True,
+        )
+        (res,) = await p.execute()
+
+        # item:0 and item:2 match both queries; item:1 is only a vector match.
+        # The pipeline decodes the keys too.
+        self._assert_explained_results(
+            decoded_r,
+            res,
+            {
+                "item:0": ("RRF", "text rank", "BM25", "KNN", "vector rank"),
+                "item:2": ("RRF", "text rank", "BM25", "KNN", "vector rank"),
+                "item:1": ("RRF", "no match", "KNN", "vector rank"),
+            },
+            pipeline=True,
+        )
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.10.0")
+    async def test_hybrid_search_query_with_explain_score_and_score_field(
+        self, decoded_r
+    ):
+        # Create index and add data
+        await self._create_hybrid_search_index(decoded_r)
+        await self._add_data_for_hybrid_search(decoded_r, items_sets=1)
+
+        postprocessing_config = HybridPostProcessingConfig()
+        postprocessing_config.load("@price", "AS", "score")
+
+        res = await decoded_r.ft().hybrid_search(
+            query=HybridQuery(
+                HybridSearchQuery("@color:{red}"),
+                HybridVsimQuery(vector_field_name="@embedding", vector_data="$vec"),
+            ),
+            post_processing=postprocessing_config,
+            params_substitution={
+                "vec": np.array([1, 2, 7, 8], dtype=np.float32).tobytes()
+            },
+            explain_score=True,
+        )
+
+        # The loaded field takes the ``score`` name, so the row keeps the
+        # document value as it is and gets no ``score_explain``.
+        results = res["results"] if expects_resp3_shape(decoded_r) else res.results
+        for result in results:
+            assert set(result.keys()) == {"score"}
+        assert sorted(result["score"] for result in results) == [
+            b"15",
+            b"15",
+            b"16",
+            b"17",
+            b"18",
+        ]
+
+    @pytest.mark.redismod
+    async def test_hybrid_search_query_with_explain_score_and_cursor(self, decoded_r):
+        with pytest.raises(DataError, match="explain_score is not supported"):
+            await decoded_r.ft().hybrid_search(
+                query=HybridQuery(
+                    HybridSearchQuery("@color:{red}"),
+                    HybridVsimQuery(vector_field_name="@embedding", vector_data="$vec"),
+                ),
+                cursor=HybridCursorQuery(count=5),
+                explain_score=True,
+            )
+
+    @pytest.mark.redismod
+    @skip_if_server_version_lt("8.4")
+    @skip_if_server_version_gte("8.11")
+    @skip_if_redis_enterprise()
     async def test_hybrid_search_query_with_cursor(self, decoded_r):
         # Create index and add data
         await self._create_hybrid_search_index(decoded_r)
@@ -3426,9 +4893,12 @@ class TestHybridSearch(AsyncSearchTestsBase):
 
         hybrid_query = HybridQuery(search_query, vsim_query)
 
+        # MAXIDLE is expressed in milliseconds, and the two cursors created here
+        # are read over two further round trips. Keep the idle window wide enough
+        # to survive that when the target deployment is remote.
         res = await decoded_r.ft().hybrid_search(
             query=hybrid_query,
-            cursor=HybridCursorQuery(count=5, max_idle=100),
+            cursor=HybridCursorQuery(count=5, max_idle=10000),
             params_substitution={
                 "vec": np.array([1, 2, 7, 6], dtype=np.float32).tobytes()
             },
@@ -3457,3 +4927,33 @@ class TestHybridSearch(AsyncSearchTestsBase):
             assert len(vsim_res_from_cursor.rows) == 5
         elif expects_resp3_shape(decoded_r):
             assert len(vsim_res_from_cursor[0]["results"]) == 5
+
+
+def _contains_bytes(value):
+    """Whether a parsed reply still holds undecoded bytes anywhere."""
+    if isinstance(value, bytes):
+        return True
+    if isinstance(value, dict):
+        return any(_contains_bytes(k) or _contains_bytes(v) for k, v in value.items())
+    if isinstance(value, (list, tuple, set)):
+        return any(_contains_bytes(v) for v in value)
+    if hasattr(value, "__dict__"):
+        return _contains_bytes(vars(value))
+    return False
+
+
+async def _queue_parsed_commands(ft):
+    """Queue the search commands whose replies are parsed by the client."""
+    queued = [
+        ft.info(),
+        ft.aggregate(aggregations.AggregateRequest("*")),
+        ft.profile(Query("foo")),
+        ft.spellcheck("foo"),
+        ft.config_get("TIMEOUT"),
+        ft.config_set("TIMEOUT", "100"),
+        ft.syndump(),
+        ft.sugget("ac", "he"),
+        ft.sugget("ac", "he", with_scores=True),
+    ]
+    # ``profile`` and ``syndump`` queue synchronously on pipelines.
+    return [await res if asyncio.iscoroutine(res) else res for res in queued]

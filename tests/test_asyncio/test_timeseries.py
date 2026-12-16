@@ -1,9 +1,9 @@
 import time
-from time import sleep
 
 import pytest
 import pytest_asyncio
 import redis.asyncio as redis
+from redis.utils import SENTINEL
 from tests.conftest import (
     assert_resp_response,
     expected_response_shape,
@@ -13,6 +13,7 @@ from tests.conftest import (
     skip_if_server_version_lt,
     skip_ifmodversion_lt,
 )
+from tests.test_timeseries import _assert_nrange_rows
 
 KEY1 = "key1"
 KEY2 = "key2"
@@ -83,6 +84,8 @@ async def test_alter(decoded_r: redis.Redis):
     assert_resp_response(
         decoded_r, 10, info.get("retention_msecs"), info.get("retentionTime")
     )
+    assert await decoded_r.ts().alter(KEY1, labels={})
+    assert {} == (await decoded_r.ts().info(KEY1))["labels"]
 
 
 @pytest.mark.redismod
@@ -197,13 +200,12 @@ async def test_madd(decoded_r: redis.Redis):
 
 @pytest.mark.redismod
 async def test_incrby_decrby(decoded_r: redis.Redis):
-    for _ in range(100):
-        assert await decoded_r.ts().incrby(KEY1, 1)
-        sleep(0.001)
-    assert 100 == (await decoded_r.ts().get(KEY1))[1]
-    for _ in range(100):
-        assert await decoded_r.ts().decrby(KEY1, 1)
-        sleep(0.001)
+    # explicit, increasing timestamps give each call its own sample
+    for ts in range(1, 6):
+        assert await decoded_r.ts().incrby(KEY1, 1, timestamp=ts)
+    assert 5 == (await decoded_r.ts().get(KEY1))[1]
+    for ts in range(6, 11):
+        assert await decoded_r.ts().decrby(KEY1, 1, timestamp=ts)
     assert 0 == (await decoded_r.ts().get(KEY1))[1]
 
     assert await decoded_r.ts().incrby(KEY2, 1.5, timestamp=5)
@@ -235,14 +237,16 @@ async def test_create_and_delete_rule(decoded_r: redis.Redis):
     await decoded_r.ts().create(KEY1)
     await decoded_r.ts().create(KEY2)
     await decoded_r.ts().createrule(KEY1, KEY2, "avg", 100)
+    pipe = decoded_r.pipeline(transaction=False)
     for i in range(50):
-        await decoded_r.ts().add(KEY1, time + i * 2, 1)
-        await decoded_r.ts().add(KEY1, time + i * 2 + 1, 2)
+        pipe.execute_command("TS.ADD", KEY1, time + i * 2, 1)
+        pipe.execute_command("TS.ADD", KEY1, time + i * 2 + 1, 2)
+    await pipe.execute()
     await decoded_r.ts().add(KEY1, time * 2, 1.5)
     assert round((await decoded_r.ts().get(KEY2))[1], 5) == 1.5
     info = await decoded_r.ts().info(KEY1)
-    if is_resp2_connection(decoded_r):
-        assert info.rules[0][1] == 100
+    if expects_resp2_shape(decoded_r):
+        assert info.rules[0][:2] == [KEY2, 100]
     else:
         assert info["rules"][KEY2][0] == 100
 
@@ -260,8 +264,10 @@ async def test_del_range(decoded_r: redis.Redis):
     except Exception as e:
         assert e.__str__() != ""
 
+    pipe = decoded_r.pipeline(transaction=False)
     for i in range(100):
-        await decoded_r.ts().add(KEY1, i, i % 7)
+        pipe.execute_command("TS.ADD", KEY1, i, i % 7)
+    await pipe.execute()
     assert 22 == await decoded_r.ts().delete(KEY1, 0, 21)
     assert [] == await decoded_r.ts().range(KEY1, 0, 21)
     assert_resp_response(
@@ -274,11 +280,15 @@ async def test_del_range(decoded_r: redis.Redis):
 
 @pytest.mark.redismod
 async def test_range(decoded_r: redis.Redis):
+    pipe = decoded_r.pipeline(transaction=False)
     for i in range(100):
-        await decoded_r.ts().add(KEY1, i, i % 7)
+        pipe.execute_command("TS.ADD", KEY1, i, i % 7)
+    await pipe.execute()
     assert 100 == len(await decoded_r.ts().range(KEY1, 0, 200))
+    pipe = decoded_r.pipeline(transaction=False)
     for i in range(100):
-        await decoded_r.ts().add(KEY1, i + 200, i % 7)
+        pipe.execute_command("TS.ADD", KEY1, i + 200, i % 7)
+    await pipe.execute()
     assert 200 == len(await decoded_r.ts().range(KEY1, 0, 500))
     # last sample isn't returned
     assert 20 == len(
@@ -292,9 +302,11 @@ async def test_range(decoded_r: redis.Redis):
 @pytest.mark.redismod
 @skip_ifmodversion_lt("1.10.0", "timeseries")
 async def test_range_advanced(decoded_r: redis.Redis):
+    pipe = decoded_r.pipeline(transaction=False)
     for i in range(100):
-        await decoded_r.ts().add(KEY1, i, i % 7)
-        await decoded_r.ts().add(KEY1, i + 200, i % 7)
+        pipe.execute_command("TS.ADD", KEY1, i, i % 7)
+        pipe.execute_command("TS.ADD", KEY1, i + 200, i % 7)
+    await pipe.execute()
 
     assert 2 == len(
         await decoded_r.ts().range(
@@ -323,11 +335,15 @@ async def test_range_advanced(decoded_r: redis.Redis):
 @pytest.mark.redismod
 @skip_ifmodversion_lt("1.10.0", "timeseries")
 async def test_rev_range(decoded_r: redis.Redis):
+    pipe = decoded_r.pipeline(transaction=False)
     for i in range(100):
-        await decoded_r.ts().add(KEY1, i, i % 7)
+        pipe.execute_command("TS.ADD", KEY1, i, i % 7)
+    await pipe.execute()
     assert 100 == len(await decoded_r.ts().range(KEY1, 0, 200))
+    pipe = decoded_r.pipeline(transaction=False)
     for i in range(100):
-        await decoded_r.ts().add(KEY1, i + 200, i % 7)
+        pipe.execute_command("TS.ADD", KEY1, i + 200, i % 7)
+    await pipe.execute()
     assert 200 == len(await decoded_r.ts().range(KEY1, 0, 500))
     # first sample isn't returned
     assert 20 == len(
@@ -364,6 +380,116 @@ async def test_rev_range(decoded_r: redis.Redis):
     )
 
 
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_read(decoded_r: redis.Redis):
+    await decoded_r.ts().create(1)
+    await decoded_r.ts().add(1, 100, 1.0)
+    await decoded_r.ts().add(1, 200, 2.0)
+    await decoded_r.ts().add(1, 300, 3.0)
+
+    # Read everything at or after the cursor. TS.READ always returns the same
+    # unified sample shape (list of [timestamp, value]) regardless of protocol.
+    assert await decoded_r.ts().read(1, 0) == [[100, 1.0], [200, 2.0], [300, 3.0]]
+
+    # The cursor is inclusive.
+    assert await decoded_r.ts().read(1, 200) == [[200, 2.0], [300, 3.0]]
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_read_max_count(decoded_r: redis.Redis):
+    await decoded_r.ts().create(1)
+    await decoded_r.ts().add(1, 100, 1.0)
+    await decoded_r.ts().add(1, 200, 2.0)
+    await decoded_r.ts().add(1, 300, 3.0)
+
+    # Bounded paging: read the oldest max_count, then page from last_ts + 1.
+    assert await decoded_r.ts().read(1, "-", max_count=2) == [[100, 1.0], [200, 2.0]]
+    assert await decoded_r.ts().read(1, 201, max_count=2) == [[300, 3.0]]
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_read_sentinels(decoded_r: redis.Redis):
+    await decoded_r.ts().create(1)
+    await decoded_r.ts().add(1, 100, 1.0)
+    await decoded_r.ts().add(1, 200, 2.0)
+    await decoded_r.ts().add(1, 300, 3.0)
+
+    # `+` resolves to the latest sample, inclusive; returned even without BLOCK.
+    assert await decoded_r.ts().read(1, "+") == [[300, 3.0]]
+
+    # `-` reads from the earliest sample.
+    assert len(await decoded_r.ts().read(1, "-")) == 3
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_read_empty(decoded_r: redis.Redis):
+    await decoded_r.ts().create(1)
+    await decoded_r.ts().add(1, 100, 1.0)
+
+    # A cursor past the newest sample yields an empty (successful) reply.
+    assert [] == await decoded_r.ts().read(1, 301)
+    # A missing key is also an empty reply, not an error.
+    assert [] == await decoded_r.ts().read("missing", 0)
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_read_block(decoded_r: redis.Redis):
+    await decoded_r.ts().create(1)
+    await decoded_r.ts().add(1, 100, 1.0)
+    await decoded_r.ts().add(1, 200, 2.0)
+    await decoded_r.ts().add(1, 300, 3.0)
+
+    # min_count is already met, so the blocking call returns immediately.
+    res = await decoded_r.ts().read(1, 0, block_milliseconds=1000, block_min_count=1)
+    assert len(res) == 3
+
+    # min_count cannot be reached; after the timeout the available samples flush.
+    res = await decoded_r.ts().read(1, 101, block_milliseconds=100, block_min_count=10)
+    assert res == [[200, 2.0], [300, 3.0]]
+
+    # A blocking timeout with nothing available is a successful empty reply.
+    assert [] == await decoded_r.ts().read(
+        1, 301, block_milliseconds=100, block_min_count=1
+    )
+
+
+@pytest.mark.redismod
+async def test_range_filter_by_value_requires_both_bounds(decoded_r: redis.Redis):
+    await decoded_r.ts().add(1, 100, 1)
+    await decoded_r.ts().add(1, 200, 5)
+
+    for cmd in (decoded_r.ts().range, decoded_r.ts().revrange):
+        with pytest.raises(
+            redis.DataError,
+            match="filter_by_min_value and filter_by_max_value must be set together",
+        ):
+            await cmd(1, 0, 500, filter_by_min_value=1)
+        with pytest.raises(
+            redis.DataError,
+            match="filter_by_min_value and filter_by_max_value must be set together",
+        ):
+            await cmd(1, 0, 500, filter_by_max_value=5)
+        # Both bounds still emit FILTER_BY_VALUE and filter server-side.
+        assert 1 == len(
+            await cmd(1, 0, 500, filter_by_min_value=1, filter_by_max_value=1)
+        )
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_read_block_min_count_requires_milliseconds(decoded_r: redis.Redis):
+    # BLOCK is all-or-nothing: min_count without milliseconds is invalid usage.
+    with pytest.raises(
+        redis.DataError, match="block_min_count requires block_milliseconds"
+    ):
+        await decoded_r.ts().read(1, 0, block_min_count=5)
+
+
 @pytest.mark.onlynoncluster
 @pytest.mark.redismod
 async def test_multi_range(decoded_r: redis.Redis):
@@ -371,9 +497,11 @@ async def test_multi_range(decoded_r: redis.Redis):
     await decoded_r.ts().create(
         KEY2, labels={"Test": "This", "Taste": "That", "team": "sf"}
     )
+    pipe = decoded_r.pipeline(transaction=False)
     for i in range(100):
-        await decoded_r.ts().add(KEY1, i, i % 7)
-        await decoded_r.ts().add(KEY2, i, i % 11)
+        pipe.execute_command("TS.ADD", KEY1, i, i % 7)
+        pipe.execute_command("TS.ADD", KEY2, i, i % 11)
+    await pipe.execute()
 
     res = await decoded_r.ts().mrange(0, 200, filters=["Test=This"])
     assert res is not None
@@ -385,8 +513,10 @@ async def test_multi_range(decoded_r: redis.Redis):
         assert res is not None
         assert 10 == len(res[0][KEY1][1])
 
+        pipe = decoded_r.pipeline(transaction=False)
         for i in range(100):
-            await decoded_r.ts().add(KEY1, i + 200, i % 7)
+            pipe.execute_command("TS.ADD", KEY1, i + 200, i % 7)
+        await pipe.execute()
         res = await decoded_r.ts().mrange(
             0, 500, filters=["Test=This"], aggregation_type="avg", bucket_size_msec=10
         )
@@ -408,8 +538,10 @@ async def test_multi_range(decoded_r: redis.Redis):
         assert res is not None
         assert 10 == len(res[KEY1][2])
 
+        pipe = decoded_r.pipeline(transaction=False)
         for i in range(100):
-            await decoded_r.ts().add(KEY1, i + 200, i % 7)
+            pipe.execute_command("TS.ADD", KEY1, i + 200, i % 7)
+        await pipe.execute()
         res = await decoded_r.ts().mrange(
             0, 500, filters=["Test=This"], aggregation_type="avg", bucket_size_msec=10
         )
@@ -426,6 +558,146 @@ async def test_multi_range(decoded_r: redis.Redis):
         assert {"Test": "This", "team": "ny"} == res[KEY1][0]
 
 
+def _mrange_returned_keys(decoded_r, res):
+    """Return the set of series key names in a TS.MRANGE/MREVRANGE reply,
+    normalizing the RESP2 (list of single-key dicts) and RESP3/unified
+    (dict keyed by name) shapes."""
+    if expects_resp2_shape(decoded_r):
+        return {next(iter(entry)) for entry in res}
+    return set(res.keys())
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_mrange_exclude_empty(decoded_r: redis.Redis):
+    await decoded_r.ts().create("s", labels={"sensor": "1", "type": "demo"})
+    await decoded_r.ts().create("t", labels={"sensor": "1", "type": "demo"})
+    await decoded_r.ts().create("u", labels={"sensor": "1", "type": "demo"})
+    await decoded_r.ts().madd(
+        [
+            ("s", 100, 100),
+            ("t", 100, 100),
+            ("s", 200, 200),
+            ("t", 300, 300),
+            ("s", 400, 400),
+            ("t", 400, 400),
+            ("u", 2000, 2000),
+        ]
+    )
+
+    # Without EXCLUDEEMPTY, "u" matches the filter but has no samples in range.
+    res = await decoded_r.ts().mrange("-", 500, filters=["sensor=1"])
+    assert {"s", "t", "u"} == _mrange_returned_keys(decoded_r, res)
+
+    # With EXCLUDEEMPTY, "u" is omitted from the top-level reply.
+    res = await decoded_r.ts().mrange(
+        "-", 500, filters=["sensor=1"], exclude_empty=True
+    )
+    assert {"s", "t"} == _mrange_returned_keys(decoded_r, res)
+
+    # Composing with WITHLABELS should not change the exclusion behavior.
+    res = await decoded_r.ts().mrange(
+        "-", 500, filters=["sensor=1"], with_labels=True, exclude_empty=True
+    )
+    assert {"s", "t"} == _mrange_returned_keys(decoded_r, res)
+
+    # Composing with AGGREGATION should still omit the empty series.
+    res = await decoded_r.ts().mrange(
+        "-",
+        500,
+        filters=["sensor=1"],
+        aggregation_type="min",
+        bucket_size_msec=100,
+        exclude_empty=True,
+    )
+    assert {"s", "t"} == _mrange_returned_keys(decoded_r, res)
+
+    # When every matching series is empty, no series is reported (an empty
+    # top-level reply; shape is [] in RESP2 and {} in RESP3).
+    res = await decoded_r.ts().mrange(1, 50, filters=["sensor=1"], exclude_empty=True)
+    assert 0 == len(res)
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_mrevrange_exclude_empty(decoded_r: redis.Redis):
+    await decoded_r.ts().create("s", labels={"sensor": "1", "type": "demo"})
+    await decoded_r.ts().create("t", labels={"sensor": "1", "type": "demo"})
+    await decoded_r.ts().create("u", labels={"sensor": "1", "type": "demo"})
+    await decoded_r.ts().madd(
+        [
+            ("s", 100, 100),
+            ("t", 100, 100),
+            ("s", 200, 200),
+            ("t", 300, 300),
+            ("s", 400, 400),
+            ("t", 400, 400),
+            ("u", 2000, 2000),
+        ]
+    )
+
+    res = await decoded_r.ts().mrevrange("-", 500, filters=["sensor=1"])
+    assert {"s", "t", "u"} == _mrange_returned_keys(decoded_r, res)
+
+    res = await decoded_r.ts().mrevrange(
+        "-", 500, filters=["sensor=1"], exclude_empty=True
+    )
+    assert {"s", "t"} == _mrange_returned_keys(decoded_r, res)
+
+    # All matching series empty -> empty top-level reply ([] in RESP2, {} in RESP3).
+    res = await decoded_r.ts().mrevrange(
+        1, 50, filters=["sensor=1"], exclude_empty=True
+    )
+    assert 0 == len(res)
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
+async def test_mrange_exclude_empty_with_groupby_raises(decoded_r: redis.Redis):
+    # EXCLUDEEMPTY is mutually exclusive with GROUPBY. This is validated
+    # client-side, so it does not require server support.
+    with pytest.raises(
+        redis.DataError, match="EXCLUDEEMPTY is not allowed with GROUPBY"
+    ):
+        await decoded_r.ts().mrange(
+            "-",
+            500,
+            filters=["sensor=1"],
+            groupby="type",
+            reduce="max",
+            exclude_empty=True,
+        )
+    with pytest.raises(
+        redis.DataError, match="EXCLUDEEMPTY is not allowed with GROUPBY"
+    ):
+        await decoded_r.ts().mrevrange(
+            "-",
+            500,
+            filters=["sensor=1"],
+            groupby="type",
+            reduce="max",
+            exclude_empty=True,
+        )
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
+async def test_mrange_groupby_requires_reduce(decoded_r: redis.Redis):
+    # GROUPBY and REDUCE are all-or-nothing. This is validated client-side,
+    # so it does not require server support.
+    for cmd in (decoded_r.ts().mrange, decoded_r.ts().mrevrange):
+        with pytest.raises(
+            redis.DataError, match="groupby and reduce must be set together"
+        ):
+            await cmd("-", 500, filters=["sensor=1"], groupby="type")
+        with pytest.raises(
+            redis.DataError, match="groupby and reduce must be set together"
+        ):
+            await cmd("-", 500, filters=["sensor=1"], reduce="max")
+
+
 @pytest.mark.onlynoncluster
 @pytest.mark.redismod
 @skip_ifmodversion_lt("1.10.0", "timeseries")
@@ -434,9 +706,11 @@ async def test_multi_range_advanced(decoded_r: redis.Redis):
     await decoded_r.ts().create(
         KEY2, labels={"Test": "This", "Taste": "That", "team": "sf"}
     )
+    pipe = decoded_r.pipeline(transaction=False)
     for i in range(100):
-        await decoded_r.ts().add(KEY1, i, i % 7)
-        await decoded_r.ts().add(KEY2, i, i % 11)
+        pipe.execute_command("TS.ADD", KEY1, i, i % 7)
+        pipe.execute_command("TS.ADD", KEY2, i, i % 11)
+    await pipe.execute()
 
     # test with selected labels
     res = await decoded_r.ts().mrange(
@@ -583,9 +857,11 @@ async def test_multi_reverse_range(decoded_r: redis.Redis):
     await decoded_r.ts().create(
         KEY2, labels={"Test": "This", "Taste": "That", "team": "sf"}
     )
+    pipe = decoded_r.pipeline(transaction=False)
     for i in range(100):
-        await decoded_r.ts().add(KEY1, i, i % 7)
-        await decoded_r.ts().add(KEY2, i, i % 11)
+        pipe.execute_command("TS.ADD", KEY1, i, i % 7)
+        pipe.execute_command("TS.ADD", KEY2, i, i % 11)
+    await pipe.execute()
 
     # ``expected_response_shape`` is ``"unified"`` for
     # ``legacy_responses=False`` (any protocol) and ``"legacy_resp3"`` for
@@ -605,8 +881,10 @@ async def test_multi_reverse_range(decoded_r: redis.Redis):
         assert res is not None
         assert 10 == len(res[0][KEY1][1])
 
+        pipe = decoded_r.pipeline(transaction=False)
         for i in range(100):
-            await decoded_r.ts().add(KEY1, i + 200, i % 7)
+            pipe.execute_command("TS.ADD", KEY1, i + 200, i % 7)
+        await pipe.execute()
         res = await decoded_r.ts().mrevrange(
             0, 500, filters=["Test=This"], aggregation_type="avg", bucket_size_msec=10
         )
@@ -689,8 +967,10 @@ async def test_multi_reverse_range(decoded_r: redis.Redis):
         assert res is not None
         assert 10 == len(res[KEY1][2])
 
+        pipe = decoded_r.pipeline(transaction=False)
         for i in range(100):
-            await decoded_r.ts().add(KEY1, i + 200, i % 7)
+            pipe.execute_command("TS.ADD", KEY1, i + 200, i % 7)
+        await pipe.execute()
         res = await decoded_r.ts().mrevrange(
             0, 500, filters=["Test=This"], aggregation_type="avg", bucket_size_msec=10
         )
@@ -839,6 +1119,34 @@ async def test_info(decoded_r: redis.Redis):
 
 
 @pytest.mark.redismod
+@pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "protocol", [pytest.param(2, id="resp2"), pytest.param(SENTINEL, id="default")]
+)
+async def test_info_without_decode_responses(create_redis, stack_url, protocol):
+    if protocol is SENTINEL:
+        # Built directly, because create_redis applies --protocol. An explicit
+        # protocol=3 returns the native RESP3 dict, not the default TSInfo.
+        r = redis.Redis.from_url(stack_url, decode_responses=False)
+        await r.flushdb()
+    else:
+        r = await create_redis(decode_responses=False, url=stack_url, protocol=protocol)
+    try:
+        await r.ts().create(
+            KEY1, retention_msecs=5, labels={"currentLabel": "currentData"}
+        )
+        await r.ts().add(KEY1, 1, 1.5)
+        info = await r.ts().info(KEY1)
+        assert info.total_samples == 1
+        assert info.retention_msecs == 5
+        assert info.labels == {"currentLabel": "currentData"}
+    finally:
+        if protocol is SENTINEL:
+            await r.flushdb()
+            await r.aclose()
+
+
+@pytest.mark.redismod
 @skip_ifmodversion_lt("1.4.0", "timeseries")
 @skip_if_server_version_lt("7.9.0")
 async def test_info_duplicate_policy(decoded_r: redis.Redis):
@@ -892,18 +1200,135 @@ async def test_query_index(decoded_r: redis.Redis):
 
 
 @pytest.mark.redismod
+@pytest.mark.onlynoncluster
+async def test_null_key_and_label_on_server(decoded_r: redis.Redis):
+    # Live: a series key and a label value literally named "null" stay
+    # "null" when read back with TS.INFO, TS.MGET and TS.QUERYINDEX
+    # (the JSON null mapping applies to values, not names).
+    await decoded_r.ts().create("null", labels={"region": "null", "env": "prod"})
+    await decoded_r.ts().add("null", 1, 1.0)
+    info = await decoded_r.ts().info("null")
+    assert info["labels"] == {"region": "null", "env": "prod"}
+    assert await decoded_r.ts().queryindex(["region=null"]) == ["null"]
+    res = await decoded_r.ts().mget(["region=null"], with_labels=True)
+    assert_resp_response(
+        decoded_r,
+        res,
+        [{"null": [{"region": "null", "env": "prod"}, 1, 1.0]}],
+        {"null": [{"region": "null", "env": "prod"}, [1, 1.0]]},
+    )
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_query_labels(decoded_r: redis.Redis):
+    await decoded_r.ts().create(
+        1, labels={"type": "sensor", "location": "LivingRoom", "sensortype": "temp"}
+    )
+    await decoded_r.ts().create(
+        2, labels={"type": "sensor", "location": "Kitchen", "sensortype": "temp"}
+    )
+    await decoded_r.ts().create(3, labels={"type": "gauge", "location": "BedRoom"})
+
+    # LABELS mode with a filter returns the union of label names across the
+    # matching series, including the label used in the filter itself.
+    labels = await decoded_r.ts().querylabels(filters=["type=sensor"])
+    assert isinstance(labels, set)
+    assert sorted(labels) == ["location", "sensortype", "type"]
+
+    # Omitting the filter queries all indexed series.
+    assert sorted(await decoded_r.ts().querylabels()) == [
+        "location",
+        "sensortype",
+        "type",
+    ]
+
+    # A filter that matches nothing is a normal empty reply, not an error.
+    assert await decoded_r.ts().querylabels(filters=["type=missing"]) == set()
+
+    # `filters` accepts any iterable, not just a list (a tuple and a single-pass
+    # generator both work).
+    assert sorted(await decoded_r.ts().querylabels(filters=("type=sensor",))) == [
+        "location",
+        "sensortype",
+        "type",
+    ]
+    assert sorted(
+        await decoded_r.ts().querylabels(filters=(f for f in ["type=sensor"]))
+    ) == ["location", "sensortype", "type"]
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_query_label_values(decoded_r: redis.Redis):
+    await decoded_r.ts().create(1, labels={"type": "sensor", "location": "LivingRoom"})
+    await decoded_r.ts().create(2, labels={"type": "sensor", "location": "Kitchen"})
+    await decoded_r.ts().create(3, labels={"type": "gauge", "location": "BedRoom"})
+
+    # VALUES mode returns the deduplicated union of a label's values.
+    values = await decoded_r.ts().querylabels("location", filters=["type=sensor"])
+    assert isinstance(values, set)
+    assert sorted(values) == ["Kitchen", "LivingRoom"]
+
+    # Omitting the filter collects values across all indexed series.
+    assert sorted(await decoded_r.ts().querylabels("location")) == [
+        "BedRoom",
+        "Kitchen",
+        "LivingRoom",
+    ]
+
+    # A label carried by no matching series yields an empty reply.
+    assert (
+        await decoded_r.ts().querylabels("nonexistent", filters=["type=sensor"])
+        == set()
+    )
+
+    # Values are byte-exact strings and are never coerced to numbers.
+    await decoded_r.ts().create(4, labels={"type": "sensor", "code": "123"})
+    assert await decoded_r.ts().querylabels("code", filters=["type=sensor"]) == {"123"}
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_query_labels_empty_filters_raises(decoded_r: redis.Redis):
+    # An explicitly empty filter collection is a local usage error; pass None
+    # (omit the argument) to query all indexed series instead.
+    with pytest.raises(redis.DataError):
+        await decoded_r.ts().querylabels(filters=[])
+    with pytest.raises(redis.DataError):
+        await decoded_r.ts().querylabels("location", filters=[])
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_query_labels_server_errors(decoded_r: redis.Redis):
+    # Server-side filter parsing errors surface unchanged as ResponseError.
+    with pytest.raises(redis.ResponseError):
+        await decoded_r.ts().querylabels("location", filters=["badexpr"])
+
+
+@pytest.mark.redismod
 async def test_uncompressed(decoded_r: redis.Redis):
     await decoded_r.ts().create("compressed")
     await decoded_r.ts().create("uncompressed", uncompressed=True)
+    # Append the samples with a single TS.MADD instead of 2000 individual TS.ADD
+    # round trips, which are slow enough to hit the test timeout when the target
+    # deployment is remote.
+    samples = []
     for i in range(1000):
-        await decoded_r.ts().add("compressed", i, i)
-        await decoded_r.ts().add("uncompressed", i, i)
+        samples.append(("compressed", i, i))
+        samples.append(("uncompressed", i, i))
+    assert len(await decoded_r.ts().madd(samples)) == 2000
     compressed_info = await decoded_r.ts().info("compressed")
     uncompressed_info = await decoded_r.ts().info("uncompressed")
     if is_resp2_connection(decoded_r):
-        assert compressed_info.memory_usage != uncompressed_info.memory_usage
+        assert compressed_info.memory_usage < uncompressed_info.memory_usage
     else:
-        assert compressed_info["memoryUsage"] != uncompressed_info["memoryUsage"]
+        assert compressed_info["memoryUsage"] < uncompressed_info["memoryUsage"]
 
 
 @pytest.mark.redismod
@@ -1017,6 +1442,52 @@ async def test_decrby_with_insertion_filters(decoded_r: redis.Redis):
 
     data_points = await decoded_r.ts().range("time-series-1", "-", "+")
     assert_resp_response(decoded_r, data_points, [(1000, -11.1)], [[1000, -11.1]])
+
+
+@pytest.mark.redismod
+@skip_ifmodversion_lt("1.12.0", "timeseries")
+async def test_labels_with_insertion_filters_and_on_duplicate(decoded_r: redis.Redis):
+    ts = decoded_r.ts()
+    filters = {
+        "duplicate_policy": "last",
+        "ignore_max_time_diff": 5,
+        "ignore_max_val_diff": 10.0,
+    }
+    labels = {"sensor": "1"}
+
+    assert await ts.create("create", labels=labels, **filters)
+    assert labels == (await ts.info("create"))["labels"]
+    assert 1000 == await ts.add("create", 1000, 1.0)
+    assert 1000 == await ts.add("create", 1004, 3.0)
+
+    assert await ts.alter("create", labels={}, **filters)
+    assert {} == (await ts.info("create"))["labels"]
+    assert 1000 == await ts.add("create", 1003, 2.0)
+
+    assert 1000 == await ts.add("add", 1000, 1.0, labels=labels, **filters)
+    assert labels == (await ts.info("add"))["labels"]
+    assert 1000 == await ts.add("add", 1004, 3.0)
+
+    assert 1000 == await ts.add("add-dup", 1000, 1.0)
+    assert 1000 == await ts.add(
+        "add-dup", 1000, 2.0, labels=labels, on_duplicate="last"
+    )
+    assert {} == (await ts.info("add-dup"))["labels"]
+
+    assert 1000 == await ts.add(
+        "add-new", 1000, 1.0, labels=labels, on_duplicate="last"
+    )
+    assert labels == (await ts.info("add-new"))["labels"]
+
+    assert 1000 == await ts.incrby(
+        "incrby", 1.0, timestamp=1000, labels=labels, **filters
+    )
+    assert labels == (await ts.info("incrby"))["labels"]
+
+    assert 1000 == await ts.decrby(
+        "decrby", 1.0, timestamp=1000, labels=labels, **filters
+    )
+    assert labels == (await ts.info("decrby"))["labels"]
 
 
 @pytest.mark.redismod
@@ -1282,7 +1753,7 @@ async def test_mrevrange_with_count_nan_count_all_aggregators(decoded_r: redis.R
 
 
 @pytest.mark.redismod
-@skip_if_server_version_lt("8.7.0")
+@skip_if_server_version_lt("8.8.0")
 async def test_range_multiple_aggregators(decoded_r: redis.Redis):
     """Test TS.RANGE with multiple aggregators (Redis 8.8+)."""
     await decoded_r.ts().create("ts:multi_agg")
@@ -1305,7 +1776,7 @@ async def test_range_multiple_aggregators(decoded_r: redis.Redis):
 
 
 @pytest.mark.redismod
-@skip_if_server_version_lt("8.7.0")
+@skip_if_server_version_lt("8.8.0")
 async def test_revrange_multiple_aggregators(decoded_r: redis.Redis):
     """Test TS.REVRANGE with multiple aggregators (Redis 8.8+)."""
     await decoded_r.ts().create("ts:multi_agg")
@@ -1328,7 +1799,7 @@ async def test_revrange_multiple_aggregators(decoded_r: redis.Redis):
 
 
 @pytest.mark.redismod
-@skip_if_server_version_lt("8.7.0")
+@skip_if_server_version_lt("8.8.0")
 async def test_mrange_multiple_aggregators(decoded_r: redis.Redis):
     """Test TS.MRANGE with multiple aggregators (Redis 8.8+)."""
     await decoded_r.ts().create("ts:multi_agg_a", labels={"type": "test_multi_agg"})
@@ -1356,7 +1827,7 @@ async def test_mrange_multiple_aggregators(decoded_r: redis.Redis):
 
 
 @pytest.mark.redismod
-@skip_if_server_version_lt("8.7.0")
+@skip_if_server_version_lt("8.8.0")
 async def test_mrevrange_multiple_aggregators(decoded_r: redis.Redis):
     """Test TS.MREVRANGE with multiple aggregators (Redis 8.8+)."""
     await decoded_r.ts().create("ts:multi_agg_b", labels={"type": "test_multi_agg_rev"})
@@ -1415,3 +1886,212 @@ async def test_mrevrange_groupby_multiple_aggregators_raises(decoded_r: redis.Re
             groupby="type",
             reduce="max",
         )
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrange_raw_rows_and_missing_cells(decoded_r: redis.Redis):
+    nan = float("nan")
+    await decoded_r.ts().add("{s}:a", 10, 1.0)
+    await decoded_r.ts().add("{s}:a", 20, 2.0)
+    await decoded_r.ts().add("{s}:b", 20, 3.0)
+    await decoded_r.ts().add("{s}:b", 30, 4.0)
+
+    # Forward: one row per distinct timestamp, values follow key order,
+    # missing cells are NaN.
+    res = await decoded_r.ts().nrange(["{s}:a", "{s}:b"], from_time="-", to_time="+")
+    _assert_nrange_rows(res, [[10, [1.0, nan]], [20, [2.0, 3.0]], [30, [nan, 4.0]]])
+    assert all(len(row[1]) == 2 for row in res)
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrange_preserves_duplicate_keys(decoded_r: redis.Redis):
+    await decoded_r.ts().add("{s}:a", 10, 1.0)
+    await decoded_r.ts().add("{s}:a", 20, 2.0)
+
+    # Duplicate keys produce repeated value columns and are not deduplicated.
+    res = await decoded_r.ts().nrange(["{s}:a", "{s}:a"], from_time="-", to_time="+")
+    _assert_nrange_rows(res, [[10, [1.0, 1.0]], [20, [2.0, 2.0]]])
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrange_aggregation_one_per_key(decoded_r: redis.Redis):
+    for ts, val in [(0, 1.0), (1, 2.0), (10, 3.0), (11, 4.0)]:
+        await decoded_r.ts().add("{s}:a", ts, val)
+    for ts, val in [(0, 5.0), (1, 6.0), (10, 7.0), (11, 8.0)]:
+        await decoded_r.ts().add("{s}:b", ts, val)
+
+    # One aggregator per key: max for {s}:a, min for {s}:b.
+    res = await decoded_r.ts().nrange(
+        ["{s}:a", "{s}:b"],
+        from_time=0,
+        to_time=20,
+        aggregators=["max", "min"],
+        bucket_size_msec=10,
+    )
+    _assert_nrange_rows(res, [[0, [2.0, 5.0]], [10, [4.0, 7.0]]])
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrange_multiple_aggregators_per_key_layout(decoded_r: redis.Redis):
+    # A per-key spec may list several aggregators. That key then contributes one
+    # value per aggregator (in spec order), and each row's value array is the
+    # per-key blocks concatenated in key order: here [a_avg, a_max, b_sum].
+    # key a: bucket [0,10) avg=2 max=3; bucket [10,20) avg=15 max=20
+    for ts, val in [(0, 1.0), (5, 3.0), (10, 10.0), (15, 20.0)]:
+        await decoded_r.ts().add("{s}:a", ts, val)
+    # key b: bucket [0,10) sum=10; bucket [10,20) sum=7
+    for ts, val in [(0, 5.0), (5, 5.0), (10, 7.0)]:
+        await decoded_r.ts().add("{s}:b", ts, val)
+
+    res = await decoded_r.ts().nrange(
+        ["{s}:a", "{s}:b"],
+        from_time=0,
+        to_time=20,
+        aggregators=["avg,max", "sum"],
+        bucket_size_msec=10,
+    )
+    _assert_nrange_rows(res, [[0, [2.0, 3.0, 10.0]], [10, [15.0, 20.0, 7.0]]])
+    # 2 columns for key a (avg, max) + 1 for key b (sum).
+    assert all(len(row[1]) == 3 for row in res)
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrange_count_limits_rows(decoded_r: redis.Redis):
+    for ts in range(5):
+        await decoded_r.ts().add("{s}:a", ts, ts)
+    res = await decoded_r.ts().nrange(["{s}:a"], from_time="-", to_time="+", count=2)
+    assert len(res) == 2
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrange_empty_result(decoded_r: redis.Redis):
+    await decoded_r.ts().create("{s}:a")
+    assert await decoded_r.ts().nrange(["{s}:a"], from_time="-", to_time="+") == []
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrange_single_aggregator_multi_key_raises(decoded_r: redis.Redis):
+    # A single aggregator is NOT broadcast across keys (RedisTimeSeries PR
+    # #2079): with more than one key, each needs its own spec token. Raised
+    # client-side before any server round trip.
+    with pytest.raises(redis.DataError, match="one aggregation spec per key"):
+        await decoded_r.ts().nrange(
+            ["{s}:a", "{s}:b"],
+            from_time=0,
+            to_time=20,
+            aggregators="max",
+            bucket_size_msec=10,
+        )
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrange_aggregator_count_mismatch_raises(decoded_r: redis.Redis):
+    # A spec list whose length differs from the key count is invalid.
+    with pytest.raises(redis.DataError, match="one aggregation spec per key"):
+        await decoded_r.ts().nrange(
+            ["{s}:a", "{s}:b"],
+            from_time=0,
+            to_time=1,
+            aggregators=["min"],
+            bucket_size_msec=10,
+        )
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrange_empty_keys_raises(decoded_r: redis.Redis):
+    with pytest.raises(redis.DataError, match="At least one key"):
+        await decoded_r.ts().nrange([], from_time=0, to_time=1)
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrevrange_reverse_order(decoded_r: redis.Redis):
+    nan = float("nan")
+    await decoded_r.ts().add("{s}:a", 10, 1.0)
+    await decoded_r.ts().add("{s}:a", 20, 2.0)
+    await decoded_r.ts().add("{s}:b", 20, 3.0)
+    await decoded_r.ts().add("{s}:b", 30, 4.0)
+
+    # Reverse: rows in decreasing-timestamp order, same NaN cells.
+    res = await decoded_r.ts().nrevrange(["{s}:a", "{s}:b"], from_time="-", to_time="+")
+    _assert_nrange_rows(res, [[30, [nan, 4.0]], [20, [2.0, 3.0]], [10, [1.0, nan]]])
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrevrange_aggregation_one_per_key(decoded_r: redis.Redis):
+    for ts, val in [(0, 1.0), (1, 2.0), (10, 3.0), (11, 4.0)]:
+        await decoded_r.ts().add("{s}:a", ts, val)
+    for ts, val in [(0, 5.0), (1, 6.0), (10, 7.0), (11, 8.0)]:
+        await decoded_r.ts().add("{s}:b", ts, val)
+
+    # One aggregator per key, rows in decreasing-timestamp order.
+    res = await decoded_r.ts().nrevrange(
+        ["{s}:a", "{s}:b"],
+        from_time=0,
+        to_time=20,
+        aggregators=["max", "min"],
+        bucket_size_msec=10,
+    )
+    _assert_nrange_rows(res, [[10, [4.0, 7.0]], [0, [2.0, 5.0]]])
+
+
+@pytest.mark.redismod
+@skip_if_server_version_lt("8.9.0")
+async def test_nrevrange_count_keeps_highest_timestamps(decoded_r: redis.Redis):
+    for ts in range(5):
+        await decoded_r.ts().add("{s}:a", ts, ts)
+    # COUNT is applied after the merge in decreasing-timestamp order, so the
+    # highest timestamps are kept (the opposite end from nrange).
+    res = await decoded_r.ts().nrange(["{s}:a"], from_time="-", to_time="+", count=2)
+    _assert_nrange_rows(res, [[0, [0.0]], [1, [1.0]]])
+    res = await decoded_r.ts().nrevrange(["{s}:a"], from_time="-", to_time="+", count=2)
+    _assert_nrange_rows(res, [[4, [4.0]], [3, [3.0]]])
+
+
+@pytest.mark.redismod
+async def test_pipeline(decoded_r: redis.Redis):
+    pipeline = decoded_r.ts().pipeline()
+    pipeline.create("with_pipeline")
+    for i in range(100):
+        pipeline.add("with_pipeline", i, 1.1 * i)
+    pipeline.set("k", "v")
+    res = await pipeline.execute()
+    assert res == [True] + list(range(100)) + ["OK"]
+
+    info = await decoded_r.ts().info("with_pipeline")
+    assert_resp_response(
+        decoded_r, 99, info.get("last_timestamp"), info.get("lastTimestamp")
+    )
+    assert (await decoded_r.ts().get("with_pipeline"))[1] == 99 * 1.1
+
+
+@pytest.mark.fixed_client
+def test_ts_callbacks_keep_null_key_and_labels():
+    """Server-free: the async client's registered TimeSeries callbacks
+    keep a literal "null" key/label instead of mapping it to None.
+
+    The TS parsers are shared with the sync stack (``_TimeSeriesBase``);
+    this exercises the async registration path
+    (``redis.asyncio.Redis(...).ts()``) rather than calling the parsers
+    directly.
+    """
+    r = redis.Redis(protocol=2)
+    callbacks = r.ts()._MODULE_CALLBACKS
+    assert callbacks["TS.QUERYINDEX"]([b"null", b"cpu"]) == ["null", "cpu"]
+    info = callbacks["TS.INFO"](
+        [b"labels", [[b"region", b"null"], [b"env", b"prod"]], b"totalSamples", 0]
+    )
+    assert info.labels == {"region": "null", "env": "prod"}
+    assert callbacks["TS.MGET"]([[b"null", [[b"region", b"null"]], []]]) == [
+        {"null": [{"region": "null"}, None, None]}
+    ]

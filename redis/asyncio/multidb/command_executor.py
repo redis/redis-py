@@ -1,6 +1,6 @@
 from abc import abstractmethod
-from asyncio import iscoroutinefunction
 from datetime import datetime
+from inspect import isawaitable
 from typing import Any, Awaitable, Callable, List, Optional, Union
 
 from redis.asyncio import RedisCluster
@@ -27,6 +27,7 @@ from redis.multidb.circuit import State as CBState
 from redis.multidb.command_executor import BaseCommandExecutor, CommandExecutor
 from redis.multidb.config import DEFAULT_AUTO_FALLBACK_INTERVAL
 from redis.observability.attributes import GeoFailoverReason
+from redis.observability.config import OTelConfig
 from redis.typing import KeyT
 
 
@@ -134,6 +135,7 @@ class DefaultCommandExecutor(BaseCommandExecutor, AsyncCommandExecutor):
         failover_attempts: int = DEFAULT_FAILOVER_ATTEMPTS,
         failover_delay: float = DEFAULT_FAILOVER_DELAY,
         auto_fallback_interval: float = DEFAULT_AUTO_FALLBACK_INTERVAL,
+        otel_config: OTelConfig | None = None,
     ):
         """
         Initialize the DefaultCommandExecutor instance.
@@ -147,6 +149,7 @@ class DefaultCommandExecutor(BaseCommandExecutor, AsyncCommandExecutor):
             failover_attempts: Number of failover attempts
             failover_delay: Delay between failover attempts
             auto_fallback_interval: Time interval in seconds between attempts to fall back to a primary database
+            otel_config: Per-client OpenTelemetry configuration supplying custom attributes
         """
         super().__init__(auto_fallback_interval)
 
@@ -160,6 +163,7 @@ class DefaultCommandExecutor(BaseCommandExecutor, AsyncCommandExecutor):
             failover_strategy, failover_attempts, failover_delay
         )
         self._event_dispatcher = event_dispatcher
+        self._otel_config = otel_config
         self._active_database: Optional[Database] = None
         self._active_pubsub: Optional[PubSub] = None
         self._active_pubsub_kwargs = {}
@@ -192,6 +196,7 @@ class DefaultCommandExecutor(BaseCommandExecutor, AsyncCommandExecutor):
                 fail_from=old_active,
                 fail_to=database,
                 reason=reason,
+                otel_config=self._otel_config,
             )
             await self._event_dispatcher.dispatch_async(
                 AsyncActiveDatabaseChanged(
@@ -272,15 +277,17 @@ class DefaultCommandExecutor(BaseCommandExecutor, AsyncCommandExecutor):
     async def execute_pubsub_method(self, method_name: str, *args, **kwargs):
         async def callback():
             method = getattr(self.active_pubsub, method_name)
-            if iscoroutinefunction(method):
-                response = await method(*args, **kwargs)
-            else:
-                response = method(*args, **kwargs)
+            response = method(*args, **kwargs)
+            # Some PubSub methods (e.g. unsubscribe/sunsubscribe) are plain
+            # methods that return an awaitable, so await by result, not by
+            # whether the method is a coroutine function.
+            if isawaitable(response):
+                response = await response
 
             await self._register_command_execution(args)
             return response
 
-        return await self._execute_with_failure_detection(callback, *args)
+        return await self._execute_with_failure_detection(callback, args)
 
     async def execute_pubsub_run(
         self, sleep_time: float, exception_handler=None, pubsub=None

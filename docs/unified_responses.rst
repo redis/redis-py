@@ -217,6 +217,14 @@ Core Commands
      - Flat function data becomes nested dictionaries.
      - ``[[b"library_name", b"lib", ...]]``
      - ``[{b"library_name": b"lib", b"functions": [...]}]``
+   * - ``FUNCTION STATS``
+     - Flat stats become nested dictionaries.
+     - ``[b"running_script", None, b"engines", [b"LUA", [...]]]``
+     - ``{b"running_script": None, b"engines": {b"LUA": {...}}}``
+   * - ``INCREX`` with ``BYFLOAT``
+     - The new value and the increment are floats.
+     - ``[b"1.75", b"0.25"]``
+     - ``[1.75, 0.25]``
    * - ``MEMORY STATS``
      - Structural keys are decoded and numeric values use native types.
      - ``{b"peak.allocated": b"1024"}``
@@ -273,6 +281,10 @@ TimeSeries
      - Sorted list of dicts becomes a dict with metadata slot.
      - ``[{b"k": [labels, samples]}]``
      - ``{b"k": [labels, metadata, samples]}``
+   * - ``TS.INFO``
+     - ``rules`` list becomes a dict keyed by destination key.
+     - ``[[b"dst", 100, b"AVG", 0]]``
+     - ``{b"dst": [100, b"AVG", 0]}``
    * - ``TS.QUERYINDEX``
      - Key strings are preserved instead of coerced to numbers.
      - ``2``
@@ -329,6 +341,34 @@ Probabilistic
      - Item names are preserved instead of coerced through numeric parsing.
      - ``"42"`` could become ``42``
      - ``"42"`` stays ``"42"``
+   * - ``TDIGEST.BYRANK``, ``TDIGEST.BYREVRANK``, ``TDIGEST.CDF``, ``TDIGEST.QUANTILE``
+     - Values are always floats, as on RESP3, including ``nan``.
+     - ``[3, "nan"]``
+     - ``[3.0, nan]``
+   * - ``TOPK.INFO``
+     - The decay is a float, as on RESP3.
+     - ``info.decay == "0.9"``
+     - ``info.decay == 0.9``
+
+Vector Sets
+^^^^^^^^^^^
+
+.. list-table::
+   :header-rows: 1
+   :widths: 24 32 22 22
+
+   * - Command
+     - Change
+     - RESP2 legacy example
+     - Unified example
+   * - ``VEMB``
+     - Vector components are always floats, as on RESP3.
+     - ``[1, 0.5, 0]``
+     - ``[1.0, 0.5, 0.0]``
+   * - ``VADD``, ``VREM``, ``VSETATTR``
+     - The integer reply becomes a boolean, as on RESP3.
+     - ``1``
+     - ``True``
 
 
 RESP3 Legacy to Unified
@@ -368,6 +408,10 @@ Core Commands
      - ``age-seconds`` is float, ``client-info`` is parsed, and structural strings are decoded.
      - ``{"age-seconds": "0.5"}``
      - ``{"age-seconds": 0.5, "client-info": {...}}``
+   * - ``BGREWRITEAOF``, ``BGSAVE``
+     - The status reply becomes ``True``.
+     - ``b"Background saving started"``
+     - ``True``
    * - ``CLIENT TRACKINGINFO``
      - Structural keys and string lists are decoded.
      - ``{b"flags": [b"on"]}``
@@ -380,6 +424,10 @@ Core Commands
      - Dict keys are strings at the exposed structural levels.
      - ``[{b"direction": b"to"}]``
      - ``[{"direction": b"to"}]``
+   * - ``DEBUG OBJECT``
+     - The status string is parsed into a dict.
+     - ``b"Value at:0x... refcount:1 encoding:embstr ..."``
+     - ``{"type": "Value", "refcount": 1, "encoding": "embstr", ...}``
    * - ``GEOHASH``
      - Hash strings are decoded.
      - ``[b"sqc8b49rny0"]``

@@ -111,12 +111,17 @@ TimeSeriesSample = tuple[int, float] | list[int | float]
 TimeSeriesRangeResponse = list[TimeSeriesSample]
 TimeSeriesMRangeSeries = list[Any]
 TimeSeriesMRangeResponse = list[Any] | dict[bytes | str, TimeSeriesMRangeSeries]
+# Timestamp-major row ``[timestamp, [value_for_key_0, value_for_key_1, ...]]``
+# returned by TS.NRANGE / TS.NREVRANGE.
+TimeSeriesNRangeResponse = list[list[int | list[float]]]
 BloomScanDumpResponse = tuple[int, bytes | None]
 ModuleListResponse = list[bytes | int | float | str | None]
 BlockingZSetPopResponse = (
     tuple[bytes | str, bytes | str, float] | list[bytes | str | float] | None
 )
 ZMPopResponse = list[bytes | str | list[list[Any]]] | None
+# ZMOVE/BZMOVE/ZMOVEMEMBER: ``[[member, score], ...]`` or ``None`` if nothing moved.
+ZMoveResponse = list[list[Any]] | None
 ZRandMemberResponse = (
     bytes | str | None | list[bytes | str] | list[bytes | str | float] | list[list[Any]]
 )

@@ -1,37 +1,71 @@
 import binascii
+from contextlib import contextmanager
 import datetime
+import gc
+import platform
 import select
 import socket
 import socketserver
+import ssl
 import threading
 from typing import List
 import warnings
+import weakref
 from queue import LifoQueue, Queue
 from time import monotonic, sleep
-from unittest.mock import DEFAULT, Mock, call, patch
+from unittest.mock import DEFAULT, MagicMock, Mock, call, patch
 
 import pytest
 import redis
 from redis import Redis
 from redis._parsers import CommandsParser
 from redis.backoff import (
+    AbstractBackoff,
     ExponentialBackoff,
     ExponentialWithJitterBackoff,
     NoBackoff,
 )
 from redis.cluster import (
+    _REPLICAS_ONLY_STRATEGIES,
+    _RESPONSE_POLICY_CALLBACKS,
     PRIMARY,
+    PIPELINE_BLOCKED_COMMANDS,
     REDIS_CLUSTER_HASH_SLOTS,
     REPLICA,
     ClusterNode,
+    ClusterPipeline,
+    ExecutionStrategy,
     LoadBalancingStrategy,
     NodesManager,
     RedisCluster,
+    _can_be_resent_after_failover,
+    _should_request_refresh,
+    _shows_failover,
+    _resolve_localhost,
     get_node_name,
+    parse_cluster_shards,
+    parse_cluster_shards_unified,
+    parse_cluster_shards_with_str_keys,
 )
+from redis.cache import CacheConfig
+from redis.commands.cluster import ClusterMultiKeyCommands
 from redis.commands.core import HotkeysMetricsTypes
-from redis.connection import BlockingConnectionPool, Connection, ConnectionPool
+from redis.commands.metadata import (
+    CommandMetadata,
+    DynamicMetadataResolver,
+    RequestPolicy,
+    ResponsePolicy,
+    StaticMetadataResolver,
+)
+from redis.commands.policies import DynamicPolicyResolver, StaticPolicyResolver
+from redis.connection import (
+    BlockingConnectionPool,
+    Connection,
+    ConnectionPool,
+    SSLConnection,
+)
 from redis.crc import key_slot
+from redis.credentials import StreamingCredentialProvider
 from redis.event import (
     AfterSlotsCacheRefreshEvent,
     EventDispatcher,
@@ -39,21 +73,38 @@ from redis.event import (
 )
 from redis.exceptions import (
     AskError,
+    AuthenticationError,
     ClusterDownError,
+    ClusterError,
     ConnectionError,
+    CrossSlotTransactionError,
     DataError,
+    ExecAbortError,
+    ExternalAuthProviderError,
+    MaxClientsReachedError,
+    MaxConnectionsError,
     MovedError,
     NoPermissionError,
+    ReadOnlyError,
     RedisClusterException,
+    RedisClusterUnreachableError,
     RedisError,
     ResponseError,
+    SlotNotCoveredError,
     TimeoutError,
+    TryAgainError,
 )
+from redis.himport import HIMPORT_SET
 from redis.observability import recorder
 from redis.observability.config import OTelConfig, MetricGroup
 from redis.observability.metrics import RedisMetricsCollector
 from redis.retry import Retry
 from redis.utils import str_if_bytes
+from tests.test_command_metadata import (
+    CACHEABLE_KEYED,
+    slot_routed_args,
+    slot_routed_static_commands,
+)
 from tests.test_pubsub import wait_for_message
 
 from .conftest import (
@@ -61,6 +112,8 @@ from .conftest import (
     assert_resp_response,
     expects_resp2_shape,
     expects_unified_shape,
+    is_resp2_connection,
+    patch_monotonic,
     skip_if_redis_enterprise,
     skip_if_server_version_lt,
     skip_unless_arch_bits,
@@ -113,6 +166,14 @@ class ProxyRequestHandler(socketserver.BaseRequestHandler):
             stop = True  # for safety
             thread.join()
             conn.close()
+
+
+# Three primaries, so one can answer while two others fail
+three_primary_cluster_slots = [
+    [0, 5460, ["127.0.0.1", 7000, "node_0"]],
+    [5461, 10922, ["127.0.0.1", 7001, "node_1"]],
+    [10923, 16383, ["127.0.0.1", 7002, "node_2"]],
+]
 
 
 class NodeProxy:
@@ -352,42 +413,6 @@ class TestRedisClusterObj:
     Tests for the RedisCluster class
     """
 
-    def test_host_port_startup_node(self):
-        """
-        Test that it is possible to use host & port arguments as startup node
-        args
-        """
-        cluster = get_mocked_redis_client(host=default_host, port=default_port)
-        assert cluster.get_node(host=default_host, port=default_port) is not None
-
-    def test_startup_nodes(self):
-        """
-        Test that it is possible to use startup_nodes
-        argument to init the cluster
-        """
-        port_1 = 7000
-        port_2 = 7001
-        startup_nodes = [
-            ClusterNode(default_host, port_1),
-            ClusterNode(default_host, port_2),
-        ]
-        cluster = get_mocked_redis_client(startup_nodes=startup_nodes)
-        assert (
-            cluster.get_node(host=default_host, port=port_1) is not None
-            and cluster.get_node(host=default_host, port=port_2) is not None
-        )
-
-    def test_empty_startup_nodes(self):
-        """
-        Test that exception is raised when empty providing empty startup_nodes
-        """
-        with pytest.raises(RedisClusterException) as ex:
-            RedisCluster(startup_nodes=[])
-
-        assert str(ex.value).startswith(
-            "RedisCluster requires at least one node to discover the cluster"
-        ), str_if_bytes(ex.value)
-
     def test_from_url(self, r):
         redis_url = f"redis://{default_host}:{default_port}/0"
         with patch.object(RedisCluster, "from_url") as from_url:
@@ -398,6 +423,34 @@ class TestRedisClusterObj:
             from_url.side_effect = from_url_mocked
             cluster = RedisCluster.from_url(redis_url)
         assert cluster.get_node(host=default_host, port=default_port) is not None
+
+    def test_keyed_command_computes_its_slot_once(self, r):
+        """
+        A keyed command the policy resolver does not know is routed by the slot that
+        resolving its policies computed, instead of hashing its keys a second time.
+        """
+        with patch.object(r, "determine_slot", wraps=r.determine_slot) as determine:
+            assert r.set("foo", "bar") is True
+
+        determine.assert_called_once_with("SET", "foo", "bar")
+
+    def test_pipeline_keyed_command_finds_its_keys_once(self, r):
+        """
+        The pipeline routes each keyed command by the slot of the keys that resolving
+        its policies found, instead of finding its keys a second time.
+        """
+        with r.pipeline() as pipe:
+            with patch.object(
+                pipe, "_get_command_keys", wraps=pipe._get_command_keys
+            ) as get_keys:
+                pipe.set("foo", "bar")
+                pipe.set("bar", "foo")
+                assert pipe.execute() == [True, True]
+
+        assert get_keys.call_args_list == [
+            call("SET", "foo", "bar"),
+            call("SET", "bar", "foo"),
+        ]
 
     def test_execute_command_errors(self, r):
         """
@@ -424,6 +477,7 @@ class TestRedisClusterObj:
             conn = replica.redis_connection.connection
             assert conn.read_response.called is not True
 
+    @skip_if_redis_enterprise()
     def test_execute_command_node_flag_replicas(self, r):
         """
         Test command execution with nodes flag REPLICAS
@@ -501,6 +555,57 @@ class TestRedisClusterObj:
 
             assert r.execute_command("SET", "foo", "bar") == "MOCK_OK"
 
+    def test_himport_set_moved_after_ask_uses_moved_target(self, r):
+        """An HIMPORT SET that is ASK-redirected and then hits a MOVED
+        mid-exchange must retry against the MOVED target, not the stale ASK
+        target.
+
+        HIMPORT SET folds the ASK allowance into its own packed write, so the
+        retry loop keeps ``asking`` set until ``_himport_execute_set`` returns.
+        Regression guard: if that method raises a MOVED before returning,
+        ``asking`` must still be cleared so the next iteration takes the
+        moved-retry branch instead of re-sending to the old ASK node.
+        """
+        key = "himport:key"
+        slot = r.keyslot(key)
+        primary = r.nodes_manager.get_node_from_slot(slot)
+        others = [n for n in r.get_primaries() if n.name != primary.name]
+        if len(others) < 2:
+            pytest.skip("requires at least 3 primaries")
+        ask_node, moved_node = others[0], others[1]
+
+        calls = []
+
+        def himport_effect(redis_node, connection, *args, **kwargs):
+            calls.append((connection.host, connection.port))
+            if len(calls) == 1:
+                raise AskError(f"{slot} {ask_node.host}:{ask_node.port}")
+            if len(calls) == 2:
+                # MOVED raised from within the HIMPORT SET exchange, before the
+                # caller could clear ``asking``.
+                raise MovedError(f"{slot} {moved_node.host}:{moved_node.port}")
+            return "MOCK_OK"
+
+        # ``determine_slot`` parses HIMPORT SET keys via COMMAND INFO, which the
+        # test server may not know; pin it so the moved branch can recompute the
+        # target without a live HIMPORT-capable server.
+        with (
+            patch.object(RedisCluster, "determine_slot", return_value=slot),
+            patch.object(
+                RedisCluster, "_himport_execute_set", side_effect=himport_effect
+            ),
+        ):
+            assert (
+                r._execute_command(primary, HIMPORT_SET, key, "shared", "alice")
+                == "MOCK_OK"
+            )
+
+        assert calls[0] == (primary.host, primary.port)
+        assert calls[1] == (ask_node.host, ask_node.port)
+        # Third attempt must follow the MOVED redirect, not the stale ASK target.
+        assert calls[2] == (moved_node.host, moved_node.port)
+
+    @pytest.mark.usefixtures("no_topology_refresh_interval", "no_cluster_retry_delay")
     def test_handling_cluster_failover_to_a_replica(self, r):
         # Set the key we'll test for
         key = "key"
@@ -659,6 +764,736 @@ class TestRedisClusterObj:
                         assert parse_response.failed_calls == 1
                         assert parse_response.successful_calls == 1
 
+    def test_keyslot(self, r):
+        """
+        Test that method will compute correct key in all supported cases
+        """
+        assert r.keyslot("foo") == 12182
+        assert r.keyslot("{foo}bar") == 12182
+        assert r.keyslot("{foo}") == 12182
+        assert r.keyslot(1337) == 4314
+
+        assert r.keyslot(125) == r.keyslot(b"125")
+        assert r.keyslot(125) == r.keyslot("\x31\x32\x35")
+        assert r.keyslot("大奖") == r.keyslot(b"\xe5\xa4\xa7\xe5\xa5\x96")
+        assert r.keyslot("大奖") == r.keyslot(b"\xe5\xa4\xa7\xe5\xa5\x96")
+        assert r.keyslot(1337.1234) == r.keyslot("1337.1234")
+        assert r.keyslot(1337) == r.keyslot("1337")
+        assert r.keyslot(b"abc") == r.keyslot("abc")
+
+    def test_all_nodes(self, r):
+        """
+        Set a list of nodes and it should be possible to iterate over all
+        """
+        nodes = [node for node in r.nodes_manager.nodes_cache.values()]
+
+        for i, node in enumerate(r.get_nodes()):
+            assert node in nodes
+
+    def test_all_nodes_masters(self, r):
+        """
+        Set a list of nodes with random primaries/replicas config and it shold
+        be possible to iterate over all of them.
+        """
+        nodes = [
+            node
+            for node in r.nodes_manager.nodes_cache.values()
+            if node.server_type == PRIMARY
+        ]
+
+        for node in r.get_primaries():
+            assert node in nodes
+
+    def test_user_on_connect_function(self, request):
+        """
+        Test support in passing on_connect function by the user
+        """
+
+        def on_connect(connection):
+            assert connection is not None
+
+        mock = Mock(side_effect=on_connect)
+
+        _get_client(RedisCluster, request, redis_connect_func=mock)
+        assert mock.called is True
+
+    def test_user_connection_pool_timeout(self, request):
+        """
+        Test support in passing timeout value by the user when setting
+        up a RedisCluster with a BlockingConnectionPool
+        """
+
+        timeout = 3
+        client = _get_client(
+            RedisCluster,
+            request,
+            timeout=timeout,
+            connection_pool_class=redis.BlockingConnectionPool,
+        )
+        for _, node_config in client.nodes_manager.startup_nodes.items():
+            assert node_config.redis_connection.connection_pool.timeout == timeout
+
+    def test_set_default_node_success(self, r):
+        """
+        test successful replacement of the default cluster node
+        """
+        default_node = r.get_default_node()
+        # get a different node
+        new_def_node = None
+        for node in r.get_nodes():
+            if node != default_node:
+                new_def_node = node
+                break
+        assert r.set_default_node(new_def_node) is True
+        assert r.get_default_node() == new_def_node
+
+    def test_set_default_node_failure(self, r):
+        """
+        test failed replacement of the default cluster node
+        """
+        default_node = r.get_default_node()
+        new_def_node = ClusterNode("1.1.1.1", 1111)
+        assert r.set_default_node(None) is False
+        assert r.set_default_node(new_def_node) is False
+        assert r.get_default_node() == default_node
+
+    def test_get_node_from_key(self, r):
+        """
+        Test that get_node_from_key function returns the correct node
+        """
+        key = "bar"
+        slot = r.keyslot(key)
+        slot_nodes = r.nodes_manager.slots_cache.get(slot)
+        primary = slot_nodes[0]
+        assert r.get_node_from_key(key, replica=False) == primary
+        replica = r.get_node_from_key(key, replica=True)
+        if replica is not None:
+            assert replica.server_type == REPLICA
+            assert replica in slot_nodes
+
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @skip_if_redis_enterprise()
+    def test_not_require_full_coverage_cluster_down_error(self, r):
+        """
+        When require_full_coverage is set to False (default client config) and not
+        all slots are covered, if one of the nodes has 'cluster-require_full_coverage'
+        config set to 'yes' some key-based commands should throw ClusterDownError
+        """
+        node = r.get_node_from_key("foo")
+        missing_slot = r.keyslot("foo")
+        assert r.set("foo", "bar") is True
+        try:
+            assert all(r.cluster_delslots(missing_slot))
+            with pytest.raises(ClusterDownError):
+                r.exists("foo")
+        except ResponseError as e:
+            assert "CLUSTERDOWN" in str(e)
+        finally:
+            try:
+                # Add back the missing slot
+                assert r.cluster_addslots(node, missing_slot) is True
+                # Make sure we are not getting ClusterDownError anymore
+                assert r.exists("foo") == 1
+            except ResponseError as e:
+                if f"Slot {missing_slot} is already busy" in str(e):
+                    # It can happen if the test failed to delete this slot
+                    pass
+                else:
+                    raise e
+
+    def test_timeout_error_topology_refresh_reuse_connections(self, r):
+        """
+        By mucking TIMEOUT errors, we'll force the cluster topology to be reinitialized,
+        and then ensure that only the impacted connection is replaced
+        """
+        node = r.get_node_from_key("key")
+        r.set("key", "value")
+        node_conn_origin = {}
+        for n in r.get_nodes():
+            node_conn_origin[n.name] = n.redis_connection
+        real_func = r.get_redis_connection(node).parse_response
+
+        class counter:
+            def __init__(self, val=0):
+                self.val = int(val)
+
+        count = counter(0)
+        with patch.object(Redis, "parse_response") as parse_response:
+
+            def moved_redirect_effect(connection, *args, **options):
+                # Only GET times out: the topology refresh the timeouts ask for
+                # runs once due, and its CLUSTER SLOTS must reach the nodes
+                if args[0] != "GET":
+                    return real_func(connection, *args, **options)
+                # raise a timeout for 5 times so we'll need to reinitialize the topology
+                if count.val == 4:
+                    parse_response.side_effect = real_func
+                count.val += 1
+                raise TimeoutError()
+
+            parse_response.side_effect = moved_redirect_effect
+            assert r.get("key") == b"value"
+            for node_name, conn in node_conn_origin.items():
+                # all nodes' redis connection should have been reused during the
+                # topology refresh
+                # even the failing node doesn't need to establish a
+                # new Redis connection (which is actually a new Redis Client instance)
+                # but the connection pool is reused and all connections are reset and reconnected
+                cur_node = r.get_node(node_name=node_name)
+                assert conn == r.get_redis_connection(cur_node)
+
+    def test_cluster_get_set_retry_object(self, request):
+        retry = Retry(NoBackoff(), 2)
+        r = _get_client(RedisCluster, request, retry=retry)
+        assert r.retry.get_retries() == retry.get_retries()
+        assert isinstance(r.retry._backoff, NoBackoff)
+        for node in r.get_nodes():
+            assert node.redis_connection.get_retry().get_retries() == 0
+            assert isinstance(node.redis_connection.get_retry()._backoff, NoBackoff)
+        rand_node = r.get_random_node()
+        existing_conn = rand_node.redis_connection.connection_pool.get_connection()
+        # Change retry policy
+        new_retry = Retry(ExponentialBackoff(), 3)
+        r.set_retry(new_retry)
+        assert r.retry.get_retries() == new_retry.get_retries()
+        assert isinstance(r.retry._backoff, ExponentialBackoff)
+        for node in r.get_nodes():
+            assert node.redis_connection.get_retry()._retries == 0
+            assert isinstance(node.redis_connection.get_retry()._backoff, NoBackoff)
+        assert existing_conn.retry._retries == 0
+        new_conn = rand_node.redis_connection.connection_pool.get_connection()
+        assert new_conn.retry._retries == 0
+
+    @skip_if_redis_enterprise()
+    def test_cluster_retry_object(self, r) -> None:
+        # Test default retry
+        # FIXME: Workaround for https://github.com/redis/redis-py/issues/3030
+        host = r.get_default_node().host
+
+        # test default retry config
+        retry = r.retry
+        assert isinstance(retry, Retry)
+        assert retry.get_retries() == 10
+        assert isinstance(retry._backoff, type(ExponentialWithJitterBackoff()))
+        assert retry._backoff._base == 0.01
+        assert retry._backoff._cap == 1
+        node1_connection = r.get_node(host, 16379).redis_connection
+        node2_connection = r.get_node(host, 16380).redis_connection
+        assert node1_connection.get_retry()._retries == 0
+        assert node2_connection.get_retry()._retries == 0
+
+        # Test custom retry is not applied to nodes
+        retry = Retry(ExponentialBackoff(10, 5), 5)
+        rc_custom_retry = RedisCluster(host, 16379, retry=retry)
+        assert (
+            rc_custom_retry.get_node(host, 16379)
+            .redis_connection.get_retry()
+            .get_retries()
+            == 0
+        )
+
+    def test_replace_cluster_node(self, r) -> None:
+        prev_default_node = r.get_default_node()
+        r.replace_default_node()
+        assert r.get_default_node() != prev_default_node
+        r.replace_default_node(prev_default_node)
+        assert r.get_default_node() == prev_default_node
+
+    def test_default_node_is_replaced_after_exception(self, r):
+        curr_default_node = r.get_default_node()
+        # CLUSTER NODES command is being executed on the default node
+        nodes = r.cluster_nodes()
+        assert "myself" in nodes.get(curr_default_node.name).get("flags")
+
+        def raise_connection_error():
+            raise ConnectionError("error")
+
+        # Mock connection error for the default node
+        mock_node_resp_func(curr_default_node, raise_connection_error)
+        # Test that the command succeed from a different node
+        nodes = r.cluster_nodes()
+        assert "myself" not in nodes.get(curr_default_node.name).get("flags")
+        assert r.get_default_node() != curr_default_node
+
+    @pytest.mark.parametrize("refresh_due", [False, True])
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_refused_default_node_is_replaced_for_command_keys(self, r, refresh_due):
+        """
+        The keys of XREAD are found by asking the default node (COMMAND GETKEYS).
+        When that node refuses connections, the lookup asks for a topology refresh
+        that tries it last and replaces the default node, so the retry asks another
+        node rather than dialing the refusing one again until the refresh runs.
+        """
+        bad_node = r.get_default_node()
+        stream = next(
+            key
+            for key in _keys_on_every_shard(r, "stream")
+            if r.get_node_from_key(key) != bad_node
+        )
+        r.xadd(stream, {"f": "v"})
+        events = []
+        real_connect = Connection.connect
+
+        def connect(connection):
+            if (connection.host, connection.port) == (bad_node.host, bad_node.port):
+                events.append("dial")
+                raise ConnectionError(
+                    f"Error 61 connecting to {bad_node.name}. Connection refused."
+                )
+            return real_connect(connection)
+
+        def initialize(nodes_manager, **kwargs):
+            events.append(("refresh", kwargs.get("last_failed_node_name")))
+
+        nm = r.nodes_manager
+        # The last refresh ended long ago, or just now
+        nm._last_refresh_at = None if refresh_due else monotonic()
+        nm._refresh_due_at = None
+        bad_node.redis_connection.connection_pool.disconnect()
+        with (
+            patch.object(Connection, "connect", autospec=True, side_effect=connect),
+            patch.object(
+                NodesManager, "initialize", autospec=True, side_effect=initialize
+            ),
+            patch.object(
+                RedisCluster, "_record_error_metric", autospec=True
+            ) as record_error_metric,
+        ):
+            assert r.xread({stream: "0-0"}, count=1)
+
+        # The failed attempt is reported with the node that refused
+        assert [
+            call.kwargs["connection"] for call in record_error_metric.call_args_list
+        ] == [bad_node]
+        # One refused connect, and a refresh run before the retry once due
+        if refresh_due:
+            assert events == ["dial", ("refresh", bad_node.name)]
+        else:
+            assert events == ["dial"]
+            assert nm._refresh_requested
+            assert nm._requested_last_failed_node_name == bad_node.name
+        assert r.get_default_node() != bad_node
+
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_default_node_is_replaced_once_per_failed_attempt(self, r):
+        """
+        An attempt that fails on the default node replaces it. When the next
+        attempt fails in the lookup of the keys of XREAD (COMMAND GETKEYS) on the
+        new default node, that node is replaced once, by the lookup: the attempt
+        failed before its nodes were determined, so it does not replace the
+        default node again.
+        """
+        default_node = r.get_default_node()
+        stream = next(
+            key
+            for key in _keys_on_every_shard(r, "stream")
+            if r.get_node_from_key(key) == default_node
+        )
+        r.xadd(stream, {"f": "v"})
+        failed = []
+        real_execute_command = RedisCluster._execute_command
+        real_get_keys = r.commands_parser.get_keys
+        real_replace_default_node = RedisCluster.replace_default_node
+
+        def execute_command(cluster, target_node, *args, **kwargs):
+            if not failed:
+                failed.append("command")
+                raise ConnectionError(f"Error 61 connecting to {target_node.name}.")
+            return real_execute_command(cluster, target_node, *args, **kwargs)
+
+        def get_keys(*args):
+            if failed == ["command"]:
+                failed.append("lookup")
+                raise ConnectionError("Error 61 connecting. Connection refused.")
+            return real_get_keys(*args)
+
+        nm = r.nodes_manager
+        # The last refresh ended just now, so none runs between the attempts
+        nm._last_refresh_at = monotonic()
+        nm._refresh_due_at = None
+        with (
+            patch.object(
+                RedisCluster,
+                "_execute_command",
+                autospec=True,
+                side_effect=execute_command,
+            ),
+            patch.object(r.commands_parser, "get_keys", side_effect=get_keys),
+            patch.object(
+                RedisCluster,
+                "replace_default_node",
+                autospec=True,
+                side_effect=real_replace_default_node,
+            ) as replace_default_node,
+        ):
+            assert r.xread({stream: "0-0"}, count=1)
+
+        assert failed == ["command", "lookup"]
+        assert replace_default_node.call_count == 2
+
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_default_node_is_replaced_once_for_lookup_failure_after_moved(self, r):
+        """
+        A command sent to the default node that gets MOVED looks its keys up again
+        (COMMAND GETKEYS). When that lookup fails on the default node, the lookup
+        replaces it, and the attempt, although it targeted the default node, does
+        not replace the new default node as well.
+        """
+        default_node = r.get_default_node()
+        stream = next(
+            key
+            for key in _keys_on_every_shard(r, "stream")
+            if r.get_node_from_key(key) == default_node
+        )
+        r.xadd(stream, {"f": "v"})
+        events = []
+        real_parse_response = Redis.parse_response
+        real_get_keys = r.commands_parser.get_keys
+        real_replace_default_node = RedisCluster.replace_default_node
+
+        def parse_response(redis_node, connection, command_name, **kwargs):
+            response = real_parse_response(
+                redis_node, connection, command_name, **kwargs
+            )
+            if command_name == "XREAD" and not events:
+                events.append("moved")
+                raise MovedError(
+                    f"{r.keyslot(stream)} {default_node.host}:{default_node.port}"
+                )
+            return response
+
+        def get_keys(*args):
+            if events == ["moved"]:
+                events.append("lookup")
+                raise ConnectionError("Error 61 connecting. Connection refused.")
+            return real_get_keys(*args)
+
+        nm = r.nodes_manager
+        # The last refresh ended just now, so none runs between the attempts
+        nm._last_refresh_at = monotonic()
+        nm._refresh_due_at = None
+        with (
+            patch.object(
+                Redis, "parse_response", autospec=True, side_effect=parse_response
+            ),
+            patch.object(r.commands_parser, "get_keys", side_effect=get_keys),
+            patch.object(
+                RedisCluster,
+                "replace_default_node",
+                autospec=True,
+                side_effect=real_replace_default_node,
+            ) as replace_default_node,
+        ):
+            assert r.xread({stream: "0-0"}, count=1)
+
+        assert events == ["moved", "lookup"]
+        assert replace_default_node.call_count == 1
+        assert r.get_default_node() != default_node
+
+    def test_exhausted_default_node_pool_is_kept_for_command_keys(self, r):
+        """
+        An exhausted pool of the default node is not a node failure. A lookup of the
+        keys of XREAD that fails with it is raised as it is: no topology refresh is
+        asked for, and the default node and its place in the cached nodes are kept.
+        """
+        default_node = r.get_default_node()
+        nm = r.nodes_manager
+        cached_nodes = list(nm.nodes_cache)
+        assert not nm._refresh_requested
+
+        with patch.object(
+            default_node.redis_connection.connection_pool,
+            "get_connection",
+            side_effect=MaxConnectionsError("Too many connections"),
+        ):
+            with pytest.raises(MaxConnectionsError):
+                r.xread({"stream": "0-0"}, count=1)
+
+        assert not nm._refresh_requested
+        assert nm._requested_last_failed_node_name is None
+        assert r.get_default_node() is default_node
+        assert list(nm.nodes_cache) == cached_nodes
+
+    @skip_if_redis_enterprise()
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_address_remap(self, request, master_host):
+        """Test that we can create a rediscluster object with
+        a host-port remapper and map connections through proxy objects
+        """
+
+        # we remap the first n nodes
+        offset = 1000
+        n = 6
+        hostname, master_port = master_host
+        ports = [master_port + i for i in range(n)]
+
+        def address_remap(address):
+            # remap first three nodes to our local proxy
+            # old = host, port
+            host, port = address
+            if int(port) in ports:
+                host, port = "127.0.0.1", int(port) + offset
+            # print(f"{old} {host, port}")
+            return host, port
+
+        # create the proxies
+        proxies = [
+            NodeProxy(("127.0.0.1", port + offset), (hostname, port)) for port in ports
+        ]
+        for p in proxies:
+            p.start()
+        try:
+            # create cluster:
+            r = _get_client(
+                RedisCluster, request, flushdb=False, address_remap=address_remap
+            )
+            try:
+                assert r.ping() is True
+                assert r.set("byte_string", b"giraffe")
+                assert r.get("byte_string") == b"giraffe"
+            finally:
+                r.close()
+        finally:
+            for p in proxies:
+                p.close()
+
+        # verify that the proxies were indeed used
+        n_used = sum((1 if p.n_connections else 0) for p in proxies)
+        assert n_used > 1
+
+    @skip_if_redis_enterprise()
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize(
+        "remap_host, offset",
+        # Not the ports of the other remap tests: their listeners may still be open
+        [("127.0.0.1", 2000), ("localhost", 2100)],
+    )
+    def test_address_remap_applies_to_redirects(
+        self, request, master_host, remap_host, offset
+    ):
+        """
+        A MOVED or ASK redirect names the address the node advertises, so the
+        retry must go through address_remap like the CLUSTER SLOTS addresses do.
+        A remap to localhost is cached under the resolved address, so the retry
+        must look the node up the same way.
+        """
+        n = 6
+        hostname, master_port = master_host
+        ports = [master_port + i for i in range(n)]
+
+        def address_remap(address):
+            host, port = address
+            if int(port) in ports:
+                host, port = remap_host, int(port) + offset
+            return host, port
+
+        proxies = [
+            NodeProxy(("127.0.0.1", port + offset), (hostname, port)) for port in ports
+        ]
+        for p in proxies:
+            p.start()
+        try:
+            r = _get_client(
+                RedisCluster, request, flushdb=False, address_remap=address_remap
+            )
+            try:
+                slot = r.keyslot("foo")
+                owner = r.nodes_manager.get_node_from_slot(slot)
+                other = next(p for p in r.get_primaries() if p.name != owner.name)
+                # The address the redirected-to node advertises, not its proxy
+                redirect_port = other.port - offset
+                for redirect_error in (AskError, MovedError):
+                    with patch.object(Redis, "parse_response") as parse_response:
+
+                        def redirect_effect(connection, *args, **options):
+                            def ok_response(connection, *args, **options):
+                                assert (connection.host, connection.port) == (
+                                    "127.0.0.1",
+                                    other.port,
+                                )
+                                return "MOCK_OK"
+
+                            parse_response.side_effect = ok_response
+                            raise redirect_error(f"{slot} {hostname}:{redirect_port}")
+
+                        parse_response.side_effect = redirect_effect
+
+                        assert r.execute_command("SET", "foo", "bar") == "MOCK_OK"
+            finally:
+                r.close()
+        finally:
+            for p in proxies:
+                p.close()
+
+
+@pytest.mark.fixed_client
+class TestRedisClusterObjMocked:
+    """RedisCluster behaviour checked against mocked nodes; no server needed."""
+
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize("error", RedisCluster.ERRORS_ALLOW_RETRY)
+    def test_cluster_down_overreaches_retry_attempts(self, error):
+        """
+        When error that allows retry is thrown, test that we retry executing
+        the command as many times as configured in cluster_error_retry_attempts
+        and then raise the exception
+        """
+        with patch.object(RedisCluster, "_execute_command") as execute_command:
+
+            def raise_error(target_node, *args, **kwargs):
+                execute_command.failed_calls += 1
+                raise error("mocked error")
+
+            execute_command.side_effect = raise_error
+            # Without this the attribute is a MagicMock, so the comparison below
+            # is never an integer comparison.
+            execute_command.failed_calls = 0
+
+            rc = get_mocked_redis_client(host=default_host, port=default_port)
+
+            with pytest.raises(error):
+                rc.get("bar")
+            # retry counts retries, so the first attempt is one more.
+            assert execute_command.failed_calls == rc.retry.get_retries() + 1
+
+    @pytest.mark.parametrize(
+        "pool_kwargs",
+        [
+            {"connection_pool_class": ConnectionPool},
+            {"connection_pool_class": BlockingConnectionPool, "timeout": 0.01},
+        ],
+        ids=["ConnectionPool", "BlockingConnectionPool"],
+    )
+    def test_failed_retry_checkout_keeps_previous_connection_released(
+        self, pool_kwargs
+    ):
+        """
+        A retry whose connection checkout fails must not release the previous
+        attempt's connection again: that attempt already released it, and by
+        then another caller may have checked it out. A second release would
+        hand that caller's connection to the next one as well.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            max_connections=1,
+            retry=Retry(NoBackoff(), 0),
+            **pool_kwargs,
+        )
+        pool = rc.get_node_from_key("foo").redis_connection.connection_pool
+        checkout = pool.get_connection
+        checkouts = []
+        held_by_other_caller = []
+
+        def get_connection():
+            checkouts.append(None)
+            if len(checkouts) == 2:
+                # The retry: another caller gets the connection the first
+                # attempt released, which leaves the pool empty.
+                held_by_other_caller.append(checkout())
+            return checkout()
+
+        with (
+            patch.object(Connection, "connect"),
+            patch.object(Connection, "can_read", return_value=False),
+            patch.object(Connection, "send_command"),
+            patch.object(
+                Redis,
+                "parse_response",
+                side_effect=TryAgainError("Multiple keys request during rehashing"),
+            ),
+            patch.object(pool, "get_connection", side_effect=get_connection),
+        ):
+            with pytest.raises(ConnectionError):
+                rc.get("foo")
+            assert len(held_by_other_caller) == 1
+
+            # The other caller still holds the pool's only connection, so the
+            # next checkout must not get it too
+            with pytest.raises(ConnectionError):
+                checkout()
+
+    def test_empty_startup_nodes(self):
+        """
+        Test that exception is raised when empty providing empty startup_nodes
+        """
+        with pytest.raises(RedisClusterException) as ex:
+            RedisCluster(startup_nodes=[])
+
+        assert str(ex.value).startswith(
+            "RedisCluster requires at least one node to discover the cluster"
+        ), str_if_bytes(ex.value)
+
+    def test_ssl_with_non_ssl_connection_class_raises(self):
+        with pytest.raises(RedisClusterException) as ex:
+            RedisCluster(
+                host=default_host,
+                port=default_port,
+                ssl=True,
+                connection_class=Connection,
+            )
+
+        assert "SSLConnection subclass" in str(ex.value)
+
+    def test_unix_socket_path_raises(self):
+        with pytest.raises(RedisClusterException) as ex:
+            RedisCluster(
+                host=default_host,
+                port=default_port,
+                unix_socket_path="/tmp/redis.sock",
+            )
+
+        assert "Unix Domain Socket" in str(ex.value)
+
+    def test_unix_socket_path_none_uses_tcp(self):
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            cluster_slots=default_cluster_slots,
+            unix_socket_path=None,
+        )
+
+        for node in rc.nodes_manager.nodes_cache.values():
+            connection = node.redis_connection.connection_pool.make_connection()
+            assert isinstance(connection, Connection)
+
+    def test_get_node_name(self):
+        assert (
+            get_node_name(default_host, default_port)
+            == f"{default_host}:{default_port}"
+        )
+
+    def test_ssl_options_reach_node_connections(self):
+        """
+        TLS options accepted by Redis must not be dropped by cleanup_kwargs
+        before they reach the per-node connection pools
+        """
+        cluster = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            ssl=True,
+            ssl_min_version=ssl.TLSVersion.TLSv1_3,
+            ssl_ciphers="ECDHE-RSA-AES256-GCM-SHA384",
+            ssl_validate_ocsp=True,
+            ssl_validate_ocsp_stapled=True,
+            ssl_ocsp_expected_cert="expected-cert",
+        )
+        node = cluster.get_node(host=default_host, port=default_port)
+        connection = node.redis_connection.connection_pool.make_connection()
+        assert connection.ssl_min_version == ssl.TLSVersion.TLSv1_3
+        assert connection.ssl_ciphers == "ECDHE-RSA-AES256-GCM-SHA384"
+        assert connection.ssl_validate_ocsp is True
+        assert connection.ssl_validate_ocsp_stapled is True
+        assert connection.ssl_ocsp_expected_cert == "expected-cert"
+
+    def test_host_port_startup_node(self):
+        """
+        Test that it is possible to use host & port arguments as startup node
+        args
+        """
+        cluster = get_mocked_redis_client(host=default_host, port=default_port)
+        assert cluster.get_node(host=default_host, port=default_port) is not None
+
     @pytest.mark.parametrize(
         "read_from_replicas,load_balancing_strategy,mocks_srv_ports",
         [
@@ -778,322 +1613,139 @@ class TestRedisClusterObj:
 
                 mocks["send_command"].assert_has_calls(expected_calls_list)
 
-    def test_keyslot(self, r):
+    def test_startup_nodes(self):
         """
-        Test that method will compute correct key in all supported cases
+        Test that it is possible to use startup_nodes
+        argument to init the cluster
         """
-        assert r.keyslot("foo") == 12182
-        assert r.keyslot("{foo}bar") == 12182
-        assert r.keyslot("{foo}") == 12182
-        assert r.keyslot(1337) == 4314
-
-        assert r.keyslot(125) == r.keyslot(b"125")
-        assert r.keyslot(125) == r.keyslot("\x31\x32\x35")
-        assert r.keyslot("大奖") == r.keyslot(b"\xe5\xa4\xa7\xe5\xa5\x96")
-        assert r.keyslot("大奖") == r.keyslot(b"\xe5\xa4\xa7\xe5\xa5\x96")
-        assert r.keyslot(1337.1234) == r.keyslot("1337.1234")
-        assert r.keyslot(1337) == r.keyslot("1337")
-        assert r.keyslot(b"abc") == r.keyslot("abc")
-
-    def test_get_node_name(self):
+        port_1 = 7000
+        port_2 = 7001
+        startup_nodes = [
+            ClusterNode(default_host, port_1),
+            ClusterNode(default_host, port_2),
+        ]
+        cluster = get_mocked_redis_client(startup_nodes=startup_nodes)
         assert (
-            get_node_name(default_host, default_port)
-            == f"{default_host}:{default_port}"
+            cluster.get_node(host=default_host, port=port_1) is not None
+            and cluster.get_node(host=default_host, port=port_2) is not None
         )
 
-    def test_all_nodes(self, r):
+    @pytest.mark.parametrize("error", [AskError, MovedError])
+    def test_redirect_without_host(self, error):
         """
-        Set a list of nodes and it should be possible to iterate over all
+        A node whose endpoint is unknown (cluster-preferred-endpoint-type
+        unknown-endpoint) redirects with only a port, and the command follows
+        the redirect to that port on the host of the node that sent it.
         """
-        nodes = [node for node in r.nodes_manager.nodes_cache.values()]
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        slot = rc.keyslot("foo")
+        origin = rc.get_node_from_key("foo")
+        target = next(node for node in rc.get_primaries() if node is not origin)
+        calls = []
+        redirects = []
 
-        for i, node in enumerate(r.get_nodes()):
-            assert node in nodes
+        def parse_response(redis_node, connection, command, **kwargs):
+            calls.append((redis_node, command))
+            if redis_node is origin.redis_connection:
+                redirects.append(error(f"{slot} :{target.port}"))
+                raise redirects[-1]
+            return b"value"
 
-    def test_all_nodes_masters(self, r):
-        """
-        Set a list of nodes with random primaries/replicas config and it shold
-        be possible to iterate over all of them.
-        """
-        nodes = [
-            node
-            for node in r.nodes_manager.nodes_cache.values()
-            if node.server_type == PRIMARY
+        with (
+            patch("redis.cluster.get_connection"),
+            patch.object(
+                Redis, "parse_response", autospec=True, side_effect=parse_response
+            ),
+        ):
+            assert rc.get("foo") == b"value"
+
+        expected = [(origin.redis_connection, "GET"), (target.redis_connection, "GET")]
+        if error is AskError:
+            expected.insert(1, (target.redis_connection, "ASKING"))
+        assert calls == expected
+        assert [redirect.node_addr for redirect in redirects] == [
+            (origin.host, target.port)
         ]
 
-        for node in r.get_primaries():
-            assert node in nodes
-
-    @pytest.mark.parametrize("error", RedisCluster.ERRORS_ALLOW_RETRY)
-    def test_cluster_down_overreaches_retry_attempts(self, error):
+    @pytest.mark.parametrize("error", [AskError, MovedError])
+    def test_redirect_without_host_with_address_remap(self, error):
         """
-        When error that allows retry is thrown, test that we retry executing
-        the command as many times as configured in cluster_error_retry_attempts
-        and then raise the exception
+        The host filled in for a redirect without one has already been through
+        address_remap, and following the redirect remaps it again. With a remap
+        that only picks the port, as for a proxy, the command still reaches the
+        remapped address of the node the redirect names.
         """
-        with patch.object(RedisCluster, "_execute_command") as execute_command:
-
-            def raise_error(target_node, *args, **kwargs):
-                execute_command.failed_calls += 1
-                raise error("mocked error")
-
-            execute_command.side_effect = raise_error
-
-            rc = get_mocked_redis_client(host=default_host, port=default_port)
-
-            with pytest.raises(error):
-                rc.get("bar")
-                assert execute_command.failed_calls == rc.cluster_error_retry_attempts
-
-    def test_user_on_connect_function(self, request):
-        """
-        Test support in passing on_connect function by the user
-        """
-
-        def on_connect(connection):
-            assert connection is not None
-
-        mock = Mock(side_effect=on_connect)
-
-        _get_client(RedisCluster, request, redis_connect_func=mock)
-        assert mock.called is True
-
-    def test_user_connection_pool_timeout(self, request):
-        """
-        Test support in passing timeout value by the user when setting
-        up a RedisCluster with a BlockingConnectionPool
-        """
-
-        timeout = 3
-        client = _get_client(
-            RedisCluster,
-            request,
-            timeout=timeout,
-            connection_pool_class=redis.BlockingConnectionPool,
-        )
-        for _, node_config in client.nodes_manager.startup_nodes.items():
-            assert node_config.redis_connection.connection_pool.timeout == timeout
-
-    def test_set_default_node_success(self, r):
-        """
-        test successful replacement of the default cluster node
-        """
-        default_node = r.get_default_node()
-        # get a different node
-        new_def_node = None
-        for node in r.get_nodes():
-            if node != default_node:
-                new_def_node = node
-                break
-        assert r.set_default_node(new_def_node) is True
-        assert r.get_default_node() == new_def_node
-
-    def test_set_default_node_failure(self, r):
-        """
-        test failed replacement of the default cluster node
-        """
-        default_node = r.get_default_node()
-        new_def_node = ClusterNode("1.1.1.1", 1111)
-        assert r.set_default_node(None) is False
-        assert r.set_default_node(new_def_node) is False
-        assert r.get_default_node() == default_node
-
-    def test_get_node_from_key(self, r):
-        """
-        Test that get_node_from_key function returns the correct node
-        """
-        key = "bar"
-        slot = r.keyslot(key)
-        slot_nodes = r.nodes_manager.slots_cache.get(slot)
-        primary = slot_nodes[0]
-        assert r.get_node_from_key(key, replica=False) == primary
-        replica = r.get_node_from_key(key, replica=True)
-        if replica is not None:
-            assert replica.server_type == REPLICA
-            assert replica in slot_nodes
-
-    @skip_if_redis_enterprise()
-    def test_not_require_full_coverage_cluster_down_error(self, r):
-        """
-        When require_full_coverage is set to False (default client config) and not
-        all slots are covered, if one of the nodes has 'cluster-require_full_coverage'
-        config set to 'yes' some key-based commands should throw ClusterDownError
-        """
-        node = r.get_node_from_key("foo")
-        missing_slot = r.keyslot("foo")
-        assert r.set("foo", "bar") is True
-        try:
-            assert all(r.cluster_delslots(missing_slot))
-            with pytest.raises(ClusterDownError):
-                r.exists("foo")
-        except ResponseError as e:
-            assert "CLUSTERDOWN" in str(e)
-        finally:
-            try:
-                # Add back the missing slot
-                assert r.cluster_addslots(node, missing_slot) is True
-                # Make sure we are not getting ClusterDownError anymore
-                assert r.exists("foo") == 1
-            except ResponseError as e:
-                if f"Slot {missing_slot} is already busy" in str(e):
-                    # It can happen if the test failed to delete this slot
-                    pass
-                else:
-                    raise e
-
-    def test_timeout_error_topology_refresh_reuse_connections(self, r):
-        """
-        By mucking TIMEOUT errors, we'll force the cluster topology to be reinitialized,
-        and then ensure that only the impacted connection is replaced
-        """
-        node = r.get_node_from_key("key")
-        r.set("key", "value")
-        node_conn_origin = {}
-        for n in r.get_nodes():
-            node_conn_origin[n.name] = n.redis_connection
-        real_func = r.get_redis_connection(node).parse_response
-
-        class counter:
-            def __init__(self, val=0):
-                self.val = int(val)
-
-        count = counter(0)
-        with patch.object(Redis, "parse_response") as parse_response:
-
-            def moved_redirect_effect(connection, *args, **options):
-                # raise a timeout for 5 times so we'll need to reinitialize the topology
-                if count.val == 4:
-                    parse_response.side_effect = real_func
-                count.val += 1
-                raise TimeoutError()
-
-            parse_response.side_effect = moved_redirect_effect
-            assert r.get("key") == b"value"
-            for node_name, conn in node_conn_origin.items():
-                # all nodes' redis connection should have been reused during the
-                # topology refresh
-                # even the failing node doesn't need to establish a
-                # new Redis connection (which is actually a new Redis Client instance)
-                # but the connection pool is reused and all connections are reset and reconnected
-                cur_node = r.get_node(node_name=node_name)
-                assert conn == r.get_redis_connection(cur_node)
-
-    def test_cluster_get_set_retry_object(self, request):
-        retry = Retry(NoBackoff(), 2)
-        r = _get_client(RedisCluster, request, retry=retry)
-        assert r.retry.get_retries() == retry.get_retries()
-        assert isinstance(r.retry._backoff, NoBackoff)
-        for node in r.get_nodes():
-            assert node.redis_connection.get_retry().get_retries() == 0
-            assert isinstance(node.redis_connection.get_retry()._backoff, NoBackoff)
-        rand_node = r.get_random_node()
-        existing_conn = rand_node.redis_connection.connection_pool.get_connection()
-        # Change retry policy
-        new_retry = Retry(ExponentialBackoff(), 3)
-        r.set_retry(new_retry)
-        assert r.retry.get_retries() == new_retry.get_retries()
-        assert isinstance(r.retry._backoff, ExponentialBackoff)
-        for node in r.get_nodes():
-            assert node.redis_connection.get_retry()._retries == 0
-            assert isinstance(node.redis_connection.get_retry()._backoff, NoBackoff)
-        assert existing_conn.retry._retries == 0
-        new_conn = rand_node.redis_connection.connection_pool.get_connection()
-        assert new_conn.retry._retries == 0
-
-    def test_cluster_retry_object(self, r) -> None:
-        # Test default retry
-        # FIXME: Workaround for https://github.com/redis/redis-py/issues/3030
-        host = r.get_default_node().host
-
-        # test default retry config
-        retry = r.retry
-        assert isinstance(retry, Retry)
-        assert retry.get_retries() == 10
-        assert isinstance(retry._backoff, type(ExponentialWithJitterBackoff()))
-        assert retry._backoff._base == 0.01
-        assert retry._backoff._cap == 1
-        node1_connection = r.get_node(host, 16379).redis_connection
-        node2_connection = r.get_node(host, 16380).redis_connection
-        assert node1_connection.get_retry()._retries == 0
-        assert node2_connection.get_retry()._retries == 0
-
-        # Test custom retry is not applied to nodes
-        retry = Retry(ExponentialBackoff(10, 5), 5)
-        rc_custom_retry = RedisCluster(host, 16379, retry=retry)
-        assert (
-            rc_custom_retry.get_node(host, 16379)
-            .redis_connection.get_retry()
-            .get_retries()
-            == 0
-        )
-
-    def test_replace_cluster_node(self, r) -> None:
-        prev_default_node = r.get_default_node()
-        r.replace_default_node()
-        assert r.get_default_node() != prev_default_node
-        r.replace_default_node(prev_default_node)
-        assert r.get_default_node() == prev_default_node
-
-    def test_default_node_is_replaced_after_exception(self, r):
-        curr_default_node = r.get_default_node()
-        # CLUSTER NODES command is being executed on the default node
-        nodes = r.cluster_nodes()
-        assert "myself" in nodes.get(curr_default_node.name).get("flags")
-
-        def raise_connection_error():
-            raise ConnectionError("error")
-
-        # Mock connection error for the default node
-        mock_node_resp_func(curr_default_node, raise_connection_error)
-        # Test that the command succeed from a different node
-        nodes = r.cluster_nodes()
-        assert "myself" not in nodes.get(curr_default_node.name).get("flags")
-        assert r.get_default_node() != curr_default_node
-
-    def test_address_remap(self, request, master_host):
-        """Test that we can create a rediscluster object with
-        a host-port remapper and map connections through proxy objects
-        """
-
-        # we remap the first n nodes
         offset = 1000
-        n = 6
-        hostname, master_port = master_host
-        ports = [master_port + i for i in range(n)]
 
         def address_remap(address):
-            # remap first three nodes to our local proxy
-            # old = host, port
             host, port = address
-            if int(port) in ports:
-                host, port = "127.0.0.1", int(port) + offset
-            # print(f"{old} {host, port}")
-            return host, port
+            return host, port + offset
 
-        # create the proxies
-        proxies = [
-            NodeProxy(("127.0.0.1", port + offset), (hostname, port)) for port in ports
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, address_remap=address_remap
+        )
+        slot = rc.keyslot("foo")
+        origin = rc.get_node_from_key("foo")
+        target = next(node for node in rc.get_primaries() if node is not origin)
+        calls = []
+
+        def parse_response(redis_node, connection, command, **kwargs):
+            calls.append((redis_node, command))
+            if redis_node is origin.redis_connection:
+                # A node redirects to the port it advertises, not the remapped one
+                raise error(f"{slot} :{target.port - offset}")
+            return b"value"
+
+        with (
+            patch("redis.cluster.get_connection"),
+            patch.object(
+                Redis, "parse_response", autospec=True, side_effect=parse_response
+            ),
+        ):
+            assert rc.get("foo") == b"value"
+
+        expected = [(origin.redis_connection, "GET"), (target.redis_connection, "GET")]
+        if error is AskError:
+            expected.insert(1, (target.redis_connection, "ASKING"))
+        assert calls == expected
+
+    @pytest.mark.parametrize("error", [AskError, MovedError])
+    def test_transaction_redirect_without_host(self, error):
+        """
+        A transaction redirected with only a port is retried on that port of the
+        host of the node that sent the redirect.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        slot = rc.keyslot("foo")
+        origin = rc.get_node_from_key("foo")
+        target = next(node for node in rc.get_primaries() if node is not origin)
+        calls = []
+
+        def parse_response(redis_node, connection, command, **kwargs):
+            calls.append((redis_node, command))
+            if redis_node is origin.redis_connection:
+                if command == "_":
+                    raise error(f"{slot} :{target.port}")
+                if command == "EXEC":
+                    raise ExecAbortError()
+            if command == "EXEC":
+                return [b"bar"]
+            return b"QUEUED" if command == "_" else b"OK"
+
+        with (
+            patch("redis.cluster.get_connection"),
+            patch.object(
+                Redis, "parse_response", autospec=True, side_effect=parse_response
+            ),
+        ):
+            with rc.pipeline(transaction=True) as pipe:
+                assert pipe.get("foo").execute() == [b"bar"]
+
+        assert calls == [
+            (node.redis_connection, command)
+            for node in (origin, target)
+            for command in ("MULTI", "_", "EXEC")
         ]
-        for p in proxies:
-            p.start()
-        try:
-            # create cluster:
-            r = _get_client(
-                RedisCluster, request, flushdb=False, address_remap=address_remap
-            )
-            try:
-                assert r.ping() is True
-                assert r.set("byte_string", b"giraffe")
-                assert r.get("byte_string") == b"giraffe"
-            finally:
-                r.close()
-        finally:
-            for p in proxies:
-                p.close()
-
-        # verify that the proxies were indeed used
-        n_used = sum((1 if p.n_connections else 0) for p in proxies)
-        assert n_used > 1
 
 
 @pytest.mark.onlycluster
@@ -1102,35 +1754,13 @@ class TestClusterRedisCommands:
     Tests for RedisCluster unique commands
     """
 
-    def _wait_for_bgsave(self, r, timeout=10):
-        deadline = monotonic() + timeout
-        while True:
-            info = r.info("persistence", target_nodes=r.get_default_node())
-            if int(info.get("rdb_bgsave_in_progress", 0)) == 0:
-                return
-            if monotonic() > deadline:
-                pytest.fail("Timed out waiting for BGSAVE to finish")
-            sleep(0.05)
-
     def test_case_insensitive_command_names(self, r):
         assert (
             r.cluster_response_callbacks["cluster slots"]
             == r.cluster_response_callbacks["CLUSTER SLOTS"]
         )
 
-    def test_get_and_set(self, r):
-        # get and set can't be tested independently of each other
-        assert r.get("a") is None
-        byte_string = b"value"
-        integer = 5
-        unicode_string = chr(3456) + "abcd" + chr(3421)
-        assert r.set("byte_string", byte_string)
-        assert r.set("integer", 5)
-        assert r.set("unicode_string", unicode_string)
-        assert r.get("byte_string") == byte_string
-        assert r.get("integer") == str(integer).encode()
-        assert r.get("unicode_string").decode("utf-8") == unicode_string
-
+    @skip_if_redis_enterprise()
     @pytest.mark.parametrize(
         "load_balancing_strategy",
         [
@@ -1179,6 +1809,7 @@ class TestClusterRedisCommands:
     def test_config_set(self, r):
         assert r.config_set("slowlog-log-slower-than", 0)
 
+    @skip_if_redis_enterprise()
     def test_cluster_config_resetstat(self, r):
         r.ping(target_nodes="all")
         all_info = r.info(target_nodes="all")
@@ -1220,11 +1851,11 @@ class TestClusterRedisCommands:
         d = {"a": b"1", "b": b"2", "c": b"3", "d": b"4"}
         r.mset_nonatomic(d)
         assert r.unlink(*d.keys()) == len(d)
-        # Unlink is non-blocking so we sleep before
-        # verifying the deletion
-        sleep(0.1)
+        # UNLINK removes the keys from the keyspace right away; only the memory
+        # is reclaimed in the background
         assert r.unlink(*d.keys()) == 0
 
+    @skip_if_redis_enterprise()
     def test_pubsub_channels_merge_results(self, r):
         nodes = r.get_nodes()
         channels = []
@@ -1239,13 +1870,12 @@ class TestClusterRedisCommands:
             p.subscribe(channel)
             b_channel = channel.encode("utf-8")
             channels.append(b_channel)
+            # Read the subscribe ack, so the server has processed it before the
+            # node is queried; the wait ends as soon as the ack arrives
+            ack = wait_for_message(p, timeout=5.0)
+            assert ack is not None and ack["type"] == "subscribe", ack
             # Assert that each node returns only the channel it subscribed to
-            sub_channels = node.redis_connection.pubsub_channels()
-            if not sub_channels:
-                # Try again after a short sleep
-                sleep(0.3)
-                sub_channels = node.redis_connection.pubsub_channels()
-            assert sub_channels == [b_channel]
+            assert node.redis_connection.pubsub_channels() == [b_channel]
             i += 1
         # Assert that the cluster's pubsub_channels function returns ALL of
         # the cluster's channels
@@ -1253,6 +1883,7 @@ class TestClusterRedisCommands:
         result.sort()
         assert result == channels
 
+    @skip_if_redis_enterprise()
     def test_pubsub_numsub_merge_results(self, r):
         nodes = r.get_nodes()
         pubsub_nodes = []
@@ -1264,12 +1895,12 @@ class TestClusterRedisCommands:
             p = r.pubsub(node)
             pubsub_nodes.append(p)
             p.subscribe(channel)
+            # Read the subscribe ack, so the server has processed it before the
+            # node is queried; the wait ends as soon as the ack arrives
+            ack = wait_for_message(p, timeout=5.0)
+            assert ack is not None and ack["type"] == "subscribe", ack
             # Assert that each node returns that only one client is subscribed
-            sub_chann_num = node.redis_connection.pubsub_numsub(channel)
-            if sub_chann_num == [(b_channel, 0)]:
-                sleep(0.3)
-                sub_chann_num = node.redis_connection.pubsub_numsub(channel)
-            assert sub_chann_num == [(b_channel, 1)]
+            assert node.redis_connection.pubsub_numsub(channel) == [(b_channel, 1)]
         # Assert that the cluster's pubsub_numsub function returns ALL clients
         # subscribed to this channel in the entire cluster
         assert r.pubsub_numsub(channel, target_nodes="all") == [(b_channel, len(nodes))]
@@ -1284,12 +1915,12 @@ class TestClusterRedisCommands:
             p = r.pubsub(node)
             pubsub_nodes.append(p)
             p.psubscribe(pattern)
+            # Read the psubscribe ack, so the server has processed it before the
+            # node is queried; the wait ends as soon as the ack arrives
+            ack = wait_for_message(p, timeout=5.0)
+            assert ack is not None and ack["type"] == "psubscribe", ack
             # Assert that each node returns that only one client is subscribed
-            sub_num_pat = node.redis_connection.pubsub_numpat()
-            if sub_num_pat == 0:
-                sleep(0.3)
-                sub_num_pat = node.redis_connection.pubsub_numpat()
-            assert sub_num_pat == 1
+            assert node.redis_connection.pubsub_numpat() == 1
         # Assert that the cluster's pubsub_numsub function returns ALL clients
         # subscribed to this channel in the entire cluster
         assert r.pubsub_numpat(target_nodes="all") == len(nodes)
@@ -1305,6 +1936,7 @@ class TestClusterRedisCommands:
             [channel in r.pubsub_channels(target_nodes="all") for channel in expected]
         )
 
+    @skip_if_redis_enterprise()
     @skip_if_server_version_lt("2.8.0")
     def test_cluster_pubsub_numsub(self, r):
         p1 = r.pubsub()
@@ -1372,6 +2004,19 @@ class TestClusterRedisCommands:
             for node in x[key]:
                 for attribute in node.keys():
                     assert attribute in attributes
+            slots = x["slots"] if "slots" in x else x[b"slots"]
+            if expects_resp2_shape(r) or expects_unified_shape(r):
+                assert all(
+                    isinstance(slot, tuple)
+                    and len(slot) == 2
+                    and all(isinstance(bound, int) for bound in slot)
+                    for slot in slots
+                )
+            else:
+                # protocol=3 with legacy_responses=True keeps the previous RESP3
+                # shape: the server's flat [start, end, ...] integer array.
+                assert len(slots) % 2 == 0
+                assert all(isinstance(bound, int) for bound in slots)
 
     @skip_if_server_version_lt("7.2.0")
     @skip_if_redis_enterprise()
@@ -1379,6 +2024,13 @@ class TestClusterRedisCommands:
         myshardid = r.cluster_myshardid()
         assert isinstance(myshardid, str)
         assert len(myshardid) > 0
+
+    @skip_if_server_version_lt("7.2.0")
+    @skip_if_redis_enterprise()
+    def test_cluster_myshardid_decoded(self, decoded_r):
+        myshardid = decoded_r.cluster_myshardid()
+        assert isinstance(myshardid, str)
+        assert len(myshardid) == 40
 
     @skip_if_redis_enterprise()
     def test_cluster_addslots(self, r):
@@ -1402,45 +2054,6 @@ class TestClusterRedisCommands:
     def test_cluster_count_failure_report(self, r):
         mock_all_nodes_resp(r, 0)
         assert r.cluster_count_failure_report("node_0") == 0
-
-    @skip_if_redis_enterprise()
-    def test_cluster_delslots(self):
-        cluster_slots = [
-            [0, 8191, ["127.0.0.1", 7000, "node_0"]],
-            [8192, 16383, ["127.0.0.1", 7001, "node_1"]],
-        ]
-        r = get_mocked_redis_client(
-            host=default_host, port=default_port, cluster_slots=cluster_slots
-        )
-        mock_all_nodes_resp(r, "OK")
-        node0 = r.get_node(default_host, 7000)
-        node1 = r.get_node(default_host, 7001)
-        assert r.cluster_delslots(0, 8192) == [True, True]
-        assert node0.redis_connection.connection.read_response.called
-        assert node1.redis_connection.connection.read_response.called
-
-    @skip_if_server_version_lt("7.0.0")
-    @skip_if_redis_enterprise()
-    def test_cluster_delslotsrange(self):
-        cluster_slots = [
-            [
-                0,
-                8191,
-                ["127.0.0.1", 7000, "node_0"],
-            ],
-            [
-                8192,
-                16383,
-                ["127.0.0.1", 7001, "node_1"],
-            ],
-        ]
-        r = get_mocked_redis_client(
-            host=default_host, port=default_port, cluster_slots=cluster_slots
-        )
-        mock_all_nodes_resp(r, "OK")
-        node = r.get_random_node()
-        r.cluster_addslots(node, 1, 2, 3, 4, 5)
-        assert r.cluster_delslotsrange(1, 5)
 
     @skip_if_redis_enterprise()
     def test_cluster_failover(self, r):
@@ -1622,6 +2235,7 @@ class TestClusterRedisCommands:
             == "r4xfga22229cf3c652b6fca0d09ff69f3e0d4d"
         )
 
+    @skip_if_redis_enterprise()
     @skip_if_server_version_lt("7.0.0")
     def test_cluster_links(self, r):
         node = r.get_random_node()
@@ -1658,35 +2272,6 @@ class TestClusterRedisCommands:
             r.cluster_bumpepoch()
 
     @skip_if_redis_enterprise()
-    def test_readonly(self):
-        r = get_mocked_redis_client(host=default_host, port=default_port)
-        mock_all_nodes_resp(r, "OK")
-        assert r.readonly() is True
-        all_replicas_results = r.readonly(target_nodes="replicas")
-        for res in all_replicas_results.values():
-            assert res is True
-        for replica in r.get_replicas():
-            assert replica.redis_connection.connection.read_response.called
-
-    @skip_if_redis_enterprise()
-    def test_readwrite(self):
-        r = get_mocked_redis_client(host=default_host, port=default_port)
-        mock_all_nodes_resp(r, "OK")
-        assert r.readwrite() is True
-        all_replicas_results = r.readwrite(target_nodes="replicas")
-        for res in all_replicas_results.values():
-            assert res is True
-        for replica in r.get_replicas():
-            assert replica.redis_connection.connection.read_response.called
-
-    @skip_if_redis_enterprise()
-    def test_bgsave(self, r):
-        self._wait_for_bgsave(r)
-        assert r.bgsave()
-        self._wait_for_bgsave(r)
-        assert r.bgsave(True)
-        self._wait_for_bgsave(r)
-
     def test_info(self, r):
         # Map keys to same slot
         r.set("x{1}", 1)
@@ -1700,6 +2285,11 @@ class TestClusterRedisCommands:
         assert isinstance(info, dict)
         assert info["db0"]["keys"] == 3
 
+    def test_info_with_custom_callback(self, decoded_r):
+        decoded_r.set_response_callback("INFO", lambda response, **options: response)
+        info = decoded_r.info("server", target_nodes=decoded_r.get_random_node())
+        assert "redis_version" in info
+
     def _init_slowlog_test(self, r, node):
         slowlog_lim = r.config_get("slowlog-log-slower-than", target_nodes=node)
         assert r.config_set("slowlog-log-slower-than", 0, target_nodes=node) is True
@@ -1711,6 +2301,8 @@ class TestClusterRedisCommands:
             is True
         )
 
+    # Redis Enterprise's SLOWLOG GET does not include the SLOWLOG RESET entry.
+    @skip_if_redis_enterprise()
     def test_slowlog_get(self, r, slowlog):
         unicode_string = chr(3456) + "abcd" + chr(3421)
         node = r.get_node_from_key(unicode_string)
@@ -1761,16 +2353,6 @@ class TestClusterRedisCommands:
         assert isinstance(t[1], int)
 
     @skip_if_server_version_lt("4.0.0")
-    def test_memory_usage(self, r):
-        r.set("foo", "bar")
-        assert isinstance(r.memory_usage("foo"), int)
-
-    @skip_if_server_version_lt("4.0.0")
-    @skip_if_redis_enterprise()
-    def test_memory_malloc_stats(self, r):
-        assert r.memory_malloc_stats()
-
-    @skip_if_server_version_lt("4.0.0")
     @skip_if_redis_enterprise()
     def test_memory_stats(self, r):
         # put a key into the current db to make sure that "db.<current-db>"
@@ -1783,15 +2365,19 @@ class TestClusterRedisCommands:
             if key.startswith("db."):
                 assert not isinstance(value, list)
 
-    @skip_if_server_version_lt("4.0.0")
-    def test_memory_help(self, r):
-        with pytest.raises(NotImplementedError):
-            r.memory_help()
-
-    @skip_if_server_version_lt("4.0.0")
-    def test_memory_doctor(self, r):
-        with pytest.raises(NotImplementedError):
-            r.memory_doctor()
+    @skip_if_server_version_lt("8.10.0")
+    @skip_if_redis_enterprise()
+    def test_backup_status(self, r):
+        node = r.get_primaries()[0]
+        status = r.backup_status(target_nodes=node)
+        assert status[b"state"] in (
+            b"idle",
+            b"pending",
+            b"snapshotting",
+            b"incrementing",
+            b"sealed",
+            b"failed",
+        )
 
     @skip_if_redis_enterprise()
     def test_lastsave(self, r):
@@ -1807,6 +2393,7 @@ class TestClusterRedisCommands:
         with pytest.raises(NotImplementedError):
             r.debug_segfault()
 
+    @skip_if_redis_enterprise()
     def test_config_resetstat(self, r):
         node = r.get_primaries()[0]
         r.ping(target_nodes=node)
@@ -1851,6 +2438,7 @@ class TestClusterRedisCommands:
         with pytest.raises(DataError):
             assert r.client_tracking_on(prefix=["foo", "bar", "blee"])
 
+    @skip_if_redis_enterprise()
     @skip_if_server_version_lt("2.9.50")
     def test_client_pause(self, r):
         node = r.get_primaries()[0]
@@ -1985,6 +2573,85 @@ class TestClusterRedisCommands:
         assert r.blmove("{foo}a", "{foo}b", 5)
         assert r.blmove("{foo}a", "{foo}b", 1, "RIGHT", "LEFT")
 
+    @skip_if_server_version_lt("8.9.0")
+    def test_cluster_lmovem(self, r):
+        # source and destination collocated on the same slot via a hash tag
+        r.rpush("{foo}a", "1", "2", "3", "4", "5")
+        assert r.lmovem("{foo}a", "{foo}b") == [b"1"]
+        assert r.lmovem(
+            "{foo}a", "{foo}b", "LEFT", "LEFT", count=3, ordering="BULK"
+        ) == [
+            b"2",
+            b"3",
+            b"4",
+        ]
+
+    @skip_if_server_version_lt("8.9.0")
+    def test_cluster_lmovem_crossslot(self, r):
+        # source and destination on different slots -> cannot be dispatched
+        with pytest.raises(RedisClusterException) as ex:
+            r.lmovem("a", "b", "LEFT", "RIGHT", count=2, ordering="BULK")
+        assert "all keys must map to the same key slot" in str(ex.value)
+
+    @skip_if_server_version_lt("8.9.0")
+    def test_cluster_blmovem(self, r):
+        r.rpush("{foo}a", "1", "2", "3", "4", "5")
+        assert r.blmovem("{foo}a", "{foo}b", 1) == [b"1"]
+        assert r.blmovem(
+            "{foo}a", "{foo}b", 1, "LEFT", "LEFT", count=3, ordering="BULK"
+        ) == [b"2", b"3", b"4"]
+
+    @skip_if_server_version_lt("8.9.0")
+    def test_cluster_blmovem_crossslot(self, r):
+        with pytest.raises(RedisClusterException) as ex:
+            r.blmovem("a", "b", 1, "LEFT", "RIGHT", count=2, ordering="BULK")
+        assert "all keys must map to the same key slot" in str(ex.value)
+
+    @skip_if_server_version_lt("8.11.242")
+    def test_cluster_zmove(self, r):
+        # source and destination collocated on the same slot via a hash tag
+        r.zadd("{foo}a", {"a1": 1, "a2": 2, "a3": 3, "a4": 4})
+        assert r.zmove("{foo}a", "{foo}b", min=True) == [[b"a1", 1.0]]
+        assert r.zmove("{foo}a", "{foo}b", byscore=("(2", "+inf"), count=1) == [
+            [b"a3", 3.0]
+        ]
+        assert r.bzmove("{foo}a", "{foo}b", 1, max=True) == [[b"a4", 4.0]]
+        assert r.zmovemember("{foo}a", "{foo}b", ["a2"], nx=True) == [[b"a2", 2.0]]
+        assert r.zrange("{foo}b", 0, -1) == [b"a1", b"a2", b"a3", b"a4"]
+
+    @skip_if_server_version_lt("8.11.242")
+    @pytest.mark.parametrize("transaction", [False, True])
+    def test_cluster_zmove_pipeline(self, r, transaction):
+        if transaction and is_resp2_connection(r):
+            pytest.skip(
+                "sync cluster transactions skip the response callbacks on RESP2"
+            )
+        r.zadd("{foo}a", {"a1": 1, "a2": 2, "a3": 3})
+        with r.pipeline(transaction=transaction) as pipe:
+            pipe.zmove("{foo}a", "{foo}b", min=True)
+            pipe.bzmove("{foo}a", "{foo}b", 1, max=True)
+            pipe.zmovemember("{foo}a", "{foo}b", ["a2"])
+            pipe.zmove("{foo}a", "{foo}b", min=True)
+            assert pipe.execute() == [
+                [[b"a1", 1.0]],
+                [[b"a3", 3.0]],
+                [[b"a2", 2.0]],
+                None,
+            ]
+        assert r.zrange("{foo}b", 0, -1) == [b"a1", b"a2", b"a3"]
+
+    @skip_if_server_version_lt("8.11.242")
+    def test_cluster_zmove_crossslot(self, r):
+        # source and destination on different slots -> cannot be dispatched
+        for send in (
+            lambda: r.zmove("a", "b", min=True),
+            lambda: r.bzmove("a", "b", 1, min=True),
+            lambda: r.zmovemember("a", "b", ["a1"]),
+        ):
+            with pytest.raises(RedisClusterException) as ex:
+                send()
+            assert "all keys must map to the same key slot" in str(ex.value)
+
     def test_cluster_msetnx(self, r):
         d = {"{foo}a": b"1", "{foo}b": b"2", "{foo}c": b"3"}
         assert r.msetnx(d)
@@ -2035,7 +2702,7 @@ class TestClusterRedisCommands:
             (b"{foo}a", b"2"),
             [b"{foo}a", b"2"],
         )
-        assert r.blpop(["{foo}b", "{foo}a"], timeout=1) is None
+        assert r.blpop(["{foo}b", "{foo}a"], timeout=0.1) is None
         r.rpush("{foo}c", "1")
         assert_resp_response(
             r, r.blpop("{foo}c", timeout=1), (b"{foo}c", b"1"), [b"{foo}c", b"1"]
@@ -2068,7 +2735,7 @@ class TestClusterRedisCommands:
             (b"{foo}a", b"1"),
             [b"{foo}a", b"1"],
         )
-        assert r.brpop(["{foo}b", "{foo}a"], timeout=1) is None
+        assert r.brpop(["{foo}b", "{foo}a"], timeout=0.1) is None
         r.rpush("{foo}c", "1")
         assert_resp_response(
             r, r.brpop("{foo}c", timeout=1), (b"{foo}c", b"1"), [b"{foo}c", b"1"]
@@ -2079,7 +2746,7 @@ class TestClusterRedisCommands:
         r.rpush("{foo}b", "3", "4")
         assert r.brpoplpush("{foo}a", "{foo}b") == b"2"
         assert r.brpoplpush("{foo}a", "{foo}b") == b"1"
-        assert r.brpoplpush("{foo}a", "{foo}b", timeout=1) is None
+        assert r.brpoplpush("{foo}a", "{foo}b", timeout=0.1) is None
         assert r.lrange("{foo}a", 0, -1) == []
         assert r.lrange("{foo}b", 0, -1) == [b"1", b"2", b"3", b"4"]
 
@@ -2314,7 +2981,7 @@ class TestClusterRedisCommands:
             (b"{foo}a", b"a1", 1),
             [b"{foo}a", b"a1", 1],
         )
-        assert r.bzpopmax(["{foo}b", "{foo}a"], timeout=1) is None
+        assert r.bzpopmax(["{foo}b", "{foo}a"], timeout=0.1) is None
         r.zadd("{foo}c", {"c1": 100})
         assert_resp_response(
             r,
@@ -2351,7 +3018,7 @@ class TestClusterRedisCommands:
             (b"{foo}a", b"a2", 2),
             [b"{foo}a", b"a2", 2],
         )
-        assert r.bzpopmin(["{foo}b", "{foo}a"], timeout=1) is None
+        assert r.bzpopmin(["{foo}b", "{foo}a"], timeout=0.1) is None
         r.zadd("{foo}c", {"c1": 100})
         assert_resp_response(
             r,
@@ -2628,6 +3295,7 @@ class TestClusterRedisCommands:
         assert set(r.keys(pattern="test*", target_nodes="primaries")) == keys
 
     # SCAN COMMANDS
+    @skip_if_redis_enterprise()
     @skip_if_server_version_lt("2.8.0")
     def test_cluster_scan(self, r):
         r.set("a", 1)
@@ -2647,6 +3315,7 @@ class TestClusterRedisCommands:
             assert sorted(cursors.keys()) == sorted(node.name for node in nodes)
             assert all(cursor == 0 for cursor in cursors.values())
 
+    @skip_if_redis_enterprise()
     @skip_if_server_version_lt("6.0.0")
     def test_cluster_scan_type(self, r):
         r.sadd("a-set", 1)
@@ -2668,18 +3337,26 @@ class TestClusterRedisCommands:
             assert sorted(cursors.keys()) == sorted(node.name for node in nodes)
             assert all(cursor == 0 for cursor in cursors.values())
 
+    @skip_if_redis_enterprise()
     @skip_if_server_version_lt("2.8.0")
     def test_cluster_scan_iter(self, r):
         keys_all = []
         keys_1 = []
+        # one MSET per slot, pipelined per node, instead of 100 SETs
+        r.mset_nonatomic({str(i): 1 for i in range(100)})
         for i in range(100):
             s = str(i)
-            r.set(s, 1)
             keys_all.append(s.encode("utf-8"))
             if s.startswith("1"):
                 keys_1.append(s.encode("utf-8"))
         keys_all.sort()
         keys_1.sort()
+
+        # the replicas are scanned below; poll until they have every key
+        deadline = monotonic() + 5
+        while sorted(r.scan_iter(target_nodes="replicas")) != keys_all:
+            assert monotonic() < deadline, "replicas lag behind"
+            sleep(0.01)
 
         for target_nodes in ["primaries", "replicas"]:
             keys = r.scan_iter(target_nodes=target_nodes)
@@ -2687,6 +3364,47 @@ class TestClusterRedisCommands:
 
             keys = r.scan_iter(match="1*", target_nodes=target_nodes)
             assert sorted(keys) == keys_1
+
+    @skip_if_server_version_lt("8.11.0")
+    def test_cluster_bless_scan(self, r):
+        r.set("a", 1)
+        r.set("b", 2)
+        r.set("c", 3)
+        assert r.bless_set("a", "NO-EVICT") == 1
+        assert r.bless_set("b", "NO-EVICT") == 1
+        assert r.bless_get("a") == [b"NO-EVICT"]
+        assert r.bless_get("c") == []
+
+        primaries = sorted(node.name for node in r.get_primaries())
+        for kwargs in ({}, {"target_nodes": "primaries"}):
+            cursors, keys = r.bless_scan(0, "NO-EVICT", **kwargs)
+            assert sorted(keys) == [b"a", b"b"]
+            assert sorted(cursors.keys()) == primaries
+            assert all(cursor == 0 for cursor in cursors.values())
+
+        assert r.bless_clear("a", "NO-EVICT") == 1
+        cursors, keys = r.bless_scan(0, "NO-EVICT")
+        assert keys == [b"b"]
+        assert sorted(cursors.keys()) == primaries
+
+    @skip_if_server_version_lt("8.11.0")
+    def test_cluster_bless_scan_iter(self, r):
+        keys_blessed = []
+        r.mset_nonatomic({str(i): 1 for i in range(100)})
+        for i in range(100):
+            s = str(i)
+            if s.startswith("1"):
+                r.bless_set(s, "NO-EVICT")
+                keys_blessed.append(s.encode("utf-8"))
+        keys_blessed.sort()
+
+        assert sorted(r.bless_scan_iter("NO-EVICT")) == keys_blessed
+        # count=1 forces every primary through more than one cursor round
+        assert sorted(r.bless_scan_iter("NO-EVICT", count=1)) == keys_blessed
+        assert (
+            sorted(r.bless_scan_iter("NO-EVICT", target_nodes="primaries"))
+            == keys_blessed
+        )
 
     def test_cluster_randomkey(self, r):
         node = r.get_node_from_key("{foo}")
@@ -2762,6 +3480,4026 @@ class TestClusterRedisCommands:
             r.hotkeys_reset()
         with pytest.raises(NotImplementedError):
             r.hotkeys_stop()
+
+
+@pytest.mark.fixed_client
+class TestClusterRedisCommandsMocked:
+    """Cluster commands checked against mocked node replies; no server needed."""
+
+    @skip_if_redis_enterprise()
+    def test_cluster_delslots(self):
+        cluster_slots = [
+            [0, 8191, ["127.0.0.1", 7000, "node_0"]],
+            [8192, 16383, ["127.0.0.1", 7001, "node_1"]],
+        ]
+        r = get_mocked_redis_client(
+            host=default_host, port=default_port, cluster_slots=cluster_slots
+        )
+        mock_all_nodes_resp(r, "OK")
+        node0 = r.get_node(default_host, 7000)
+        node1 = r.get_node(default_host, 7001)
+        assert r.cluster_delslots(0, 8192) == [True, True]
+        assert node0.redis_connection.connection.read_response.called
+        assert node1.redis_connection.connection.read_response.called
+
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    def test_cluster_delslotsrange(self):
+        cluster_slots = [
+            [
+                0,
+                8191,
+                ["127.0.0.1", 7000, "node_0"],
+            ],
+            [
+                8192,
+                16383,
+                ["127.0.0.1", 7001, "node_1"],
+            ],
+        ]
+        r = get_mocked_redis_client(
+            host=default_host, port=default_port, cluster_slots=cluster_slots
+        )
+        mock_all_nodes_resp(r, "OK")
+        node = r.get_random_node()
+        r.cluster_addslots(node, 1, 2, 3, 4, 5)
+        assert r.cluster_delslotsrange(1, 5)
+
+    @skip_if_redis_enterprise()
+    def test_readonly(self):
+        r = get_mocked_redis_client(host=default_host, port=default_port)
+        mock_all_nodes_resp(r, "OK")
+        assert r.readonly() is True
+        all_replicas_results = r.readonly(target_nodes="replicas")
+        for res in all_replicas_results.values():
+            assert res is True
+        for replica in r.get_replicas():
+            assert replica.redis_connection.connection.read_response.called
+
+    @skip_if_redis_enterprise()
+    def test_readwrite(self):
+        r = get_mocked_redis_client(host=default_host, port=default_port)
+        mock_all_nodes_resp(r, "OK")
+        assert r.readwrite() is True
+        all_replicas_results = r.readwrite(target_nodes="replicas")
+        for res in all_replicas_results.values():
+            assert res is True
+        for replica in r.get_replicas():
+            assert replica.redis_connection.connection.read_response.called
+
+
+class TestStaticMetadataRouting:
+    """
+    Every command ``_STATIC_COMMAND_METADATA`` routes by its keys must reach the node holding
+    them.
+
+    The static table decides the routing of ~100 commands where the shipped 7.1.0 table decided
+    27, so every entry it gained is a command whose routing moved from the client's own slot
+    resolution into the table. A wrong entry is close to invisible in a functional test: MOVED
+    redirection still returns the right answer, at the cost of a round trip per call and a full
+    topology re-discovery every ``reinitialize_steps`` MOVEDs.
+
+    The ``movablekeys`` reads are the sharp case, and get their own test. Their keys live only in
+    the ``COMMAND`` key specifications, so ``first_key_pos`` is 0; their records carry the keyed
+    defaults, and the client reads the keys from those specs, asking the server with
+    ``COMMAND GETKEYS`` only where a spec is incomplete.
+
+    Key extraction itself is covered by ``tests/test_command_parser.py``, so it is stubbed here
+    and these tests assert only the node the command is dispatched to.
+    """
+
+    MOVABLE_KEYS_READS = (
+        "sintercard",
+        "xread",
+        "zdiff",
+        "zinter",
+        "zintercard",
+        "zunion",
+    )
+
+    @staticmethod
+    def _mocked_cluster():
+        # The policy resolver is built here rather than reusing the import-time default
+        # instance, which every client in the process shares along with its memo.
+        return get_mocked_redis_client(
+            host=default_host, port=7000, policy_resolver=StaticPolicyResolver()
+        )
+
+    @pytest.mark.fixed_client
+    def test_the_shipped_default_is_this_resolver(self):
+        """The routing below is the default behaviour, not one this test opted into."""
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+
+        assert isinstance(rc._policy_resolver, StaticPolicyResolver)
+
+    @pytest.mark.fixed_client
+    def test_the_default_resolver_is_built_per_client(self):
+        """
+        Each client owns its resolver, so the memos a resolver accumulates are released with
+        the client rather than retained for the life of the process. A default evaluated in
+        the signature would hand every client in the process the same object.
+        """
+        first = get_mocked_redis_client(host=default_host, port=7000)
+        second = get_mocked_redis_client(host=default_host, port=7000)
+
+        assert first._policy_resolver is not second._policy_resolver
+
+    @pytest.mark.fixed_client
+    def test_a_pipeline_routes_through_the_clients_resolver(self):
+        """
+        Routing must not change just because the commands go through a pipeline. The client's
+        resolver used not to reach ``ClusterPipeline``, which built its own static one, so a
+        caller-supplied resolver was silently ignored for every pipelined command.
+        """
+        resolver = StaticPolicyResolver()
+        rc = get_mocked_redis_client(
+            host=default_host, port=7000, policy_resolver=resolver
+        )
+
+        with rc.pipeline() as pipe:
+            assert pipe._policy_resolver is resolver
+            # The execution strategy resolves through the pipeline, so assert what it reads.
+            assert pipe._execution_strategy._pipe._policy_resolver is resolver
+
+    @pytest.mark.fixed_client
+    def test_a_directly_built_pipeline_still_gets_a_default(self):
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+
+        pipe = ClusterPipeline(
+            nodes_manager=rc.nodes_manager, commands_parser=rc.commands_parser
+        )
+
+        assert isinstance(pipe._policy_resolver, StaticPolicyResolver)
+
+    @pytest.mark.fixed_client
+    def test_routing_derives_from_a_given_metadata_resolver(self):
+        """
+        A policy resolver is the routing view of a metadata resolver, so a client given only a
+        metadata resolver must route by it - otherwise a user who supplies live metadata would
+        still route by the static table, and the two would disagree about the same command.
+        """
+        resolver = StaticMetadataResolver()
+        rc = get_mocked_redis_client(
+            host=default_host, port=7000, metadata_resolver=resolver
+        )
+
+        assert rc._metadata_resolver is resolver
+        assert rc._policy_resolver._metadata_resolver is resolver
+
+        with rc.pipeline() as pipe:
+            assert pipe._metadata_resolver is resolver
+            assert pipe._policy_resolver._metadata_resolver is resolver
+
+    @pytest.mark.fixed_client
+    def test_an_explicit_policy_resolver_still_wins_for_routing(self):
+        """
+        ``policy_resolver`` shipped in 7.1.0 as the routing extension point, so its behaviour
+        must not move. Passing both is accepted rather than rejected, because a user migrating
+        incrementally will legitimately do it.
+        """
+        policy_resolver = StaticPolicyResolver()
+        metadata_resolver = StaticMetadataResolver()
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=7000,
+            policy_resolver=policy_resolver,
+            metadata_resolver=metadata_resolver,
+        )
+
+        assert rc._policy_resolver is policy_resolver
+        assert rc._metadata_resolver is metadata_resolver
+        # Not derived from the metadata resolver, which is the point of the precedence rule.
+        assert rc._policy_resolver._metadata_resolver is not metadata_resolver
+
+    @pytest.mark.fixed_client
+    def test_metadata_resolver_decides_replica_routing_with_explicit_policy_resolver(
+        self,
+    ):
+        metadata_resolver = DynamicMetadataResolver({"core": {"set": CACHEABLE_KEYED}})
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=7000,
+            read_from_replicas=True,
+            policy_resolver=StaticPolicyResolver(),
+            metadata_resolver=metadata_resolver,
+        )
+
+        with (
+            patch.object(rc, "determine_slot", return_value=0),
+            patch.object(
+                type(rc.nodes_manager), "get_node_from_slot", autospec=True
+            ) as get_node,
+        ):
+            rc.get_nodes_from_slot("set", "set", "key", "value")
+
+        get_node.assert_called_once_with(rc.nodes_manager, 0, True, None)
+
+    @pytest.mark.fixed_client
+    def test_split_multi_key_routing_respects_metadata_resolver(self):
+        metadata_resolver = DynamicMetadataResolver({"core": {"mset": CACHEABLE_KEYED}})
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=7000,
+            read_from_replicas=True,
+            policy_resolver=StaticPolicyResolver(),
+            metadata_resolver=metadata_resolver,
+        )
+        pipe = Mock()
+        pipe.execute.return_value = [True]
+
+        with (
+            patch.object(rc, "pipeline", return_value=pipe),
+            patch.object(
+                type(rc.nodes_manager), "get_node_from_slot", autospec=True
+            ) as get_node,
+        ):
+            rc.mset_nonatomic({"key": "value"})
+
+        slot = key_slot(rc.encoder.encode("key"))
+        get_node.assert_called_once_with(rc.nodes_manager, slot, True, None)
+
+    @pytest.mark.fixed_client
+    def test_mixin_default_is_replica_safe_emits_deprecation_warning(self):
+        from redis.commands.cluster import RedisClusterCommands
+
+        class StandaloneClusterCommands(RedisClusterCommands):
+            pass
+
+        instance = StandaloneClusterCommands()
+        with pytest.deprecated_call():
+            assert instance._is_replica_safe("GET") is True
+        with pytest.deprecated_call():
+            assert instance._is_replica_safe("SET") is False
+
+    @pytest.mark.fixed_client
+    def test_cluster_scan_routes_to_all_primaries_by_default(self):
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        primaries = rc.get_primaries()
+        assert len(primaries) > 1
+
+        _, policies, _ = rc._resolve_command_policies("scan")
+        nodes = rc._determine_nodes("scan", request_policy=policies.request_policy)
+        assert set(nodes) == set(primaries)
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("command", ["dbsize", "keys"])
+    def test_default_node_commands_route_to_default_node_by_default(self, command):
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        default_node = rc.get_default_node()
+
+        _, policies, _ = rc._resolve_command_policies(command)
+        nodes = rc._determine_nodes(command, request_policy=policies.request_policy)
+        assert nodes == [default_node]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("empty_targets", [[], {}])
+    def test_empty_target_nodes_does_not_raise_and_falls_back(self, empty_targets):
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        default_node = rc.get_default_node()
+
+        _, policies, _ = rc._resolve_command_policies("dbsize")
+        nodes = rc._determine_nodes(
+            "dbsize",
+            request_policy=policies.request_policy,
+            nodes_flag=empty_targets,
+        )
+        assert nodes == [default_node]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("empty_targets", [[], {}, ""])
+    def test_execute_command_empty_target_nodes_falls_back(self, empty_targets):
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        default_node = rc.get_default_node()
+
+        with patch.object(
+            RedisCluster, "_execute_command", return_value=100
+        ) as execute:
+            result = rc.execute_command("DBSIZE", target_nodes=empty_targets)
+
+        assert result == 100
+        execute.assert_called_once_with(default_node, "DBSIZE")
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("invalid_targets", [False, 0, (), b""])
+    def test_execute_command_rejects_invalid_empty_target_nodes(self, invalid_targets):
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+
+        with pytest.raises(TypeError, match="target_nodes type"):
+            rc.execute_command("DBSIZE", target_nodes=invalid_targets)
+
+    @pytest.mark.fixed_client
+    def test_command_subcommands_route_to_default_node(self):
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        default_node = rc.get_default_node()
+
+        _, policies, _ = rc._resolve_command_policies("COMMAND", "COUNT")
+        nodes = rc._determine_nodes(
+            "COMMAND", "COUNT", request_policy=policies.request_policy
+        )
+        assert nodes == [default_node]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("targets", ["nodes", "flag"])
+    def test_explicit_target_nodes_do_not_apply_the_commands_aggregation(self, targets):
+        """
+        A response policy resolved for the whole cluster must not apply when the caller
+        picked its targets, as named nodes or as a nodes flag: ``ONE_SUCCEEDED`` would
+        stop the loop after the first node the caller picked, and an ``AGG_*`` would fold
+        the replies of the rest into it.
+        """
+        resolver = DynamicMetadataResolver(
+            {
+                "core": {
+                    "dbsize": CommandMetadata(
+                        request_policy=RequestPolicy.ALL_SHARDS,
+                        response_policy=ResponsePolicy.ONE_SUCCEEDED,
+                    )
+                }
+            }
+        )
+        rc = get_mocked_redis_client(
+            host=default_host, port=7000, metadata_resolver=resolver
+        )
+        nodes = rc.get_primaries()
+        assert len(nodes) > 1
+        target_nodes = nodes if targets == "nodes" else RedisCluster.PRIMARIES
+
+        with patch.object(RedisCluster, "_execute_command", return_value=7) as execute:
+            result = rc.execute_command("DBSIZE", target_nodes=target_nodes)
+
+        assert execute.call_count == len(nodes)
+        assert result == 7 * len(nodes)
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_retry_computes_the_slot_again(self):
+        """
+        Only the first attempt is routed by the slot that resolving the policies
+        computed. A retry computes it again, as a command without keys gets a new
+        random slot on each attempt.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        with (
+            patch.object(
+                RedisCluster,
+                "_execute_command",
+                side_effect=[ConnectionError("mocked error"), True],
+            ) as execute,
+            patch.object(
+                rc, "determine_slot", return_value=rc.keyslot("foo")
+            ) as determine,
+        ):
+            assert rc.set("foo", "bar") is True
+
+        assert execute.call_count == 2
+        # once to resolve the policies, which the first attempt reuses, once more
+        # for the retry
+        assert determine.call_count == 2
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_retry_after_an_uncovered_random_slot_picks_another(self):
+        """
+        A command without keys is sent to a random slot. When no node covers that
+        slot, the retry picks another random slot instead of the same one again.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        node = rc.get_default_node()
+        with (
+            patch.object(RedisCluster, "_execute_command", return_value=1),
+            patch.object(rc, "determine_slot", side_effect=[100, 200]),
+            patch.object(
+                rc.nodes_manager,
+                "get_node_from_slot",
+                side_effect=[SlotNotCoveredError("mocked error"), node],
+            ) as get_node,
+        ):
+            assert rc.eval("return 1", 0) == 1
+
+        assert [c.args[0] for c in get_node.call_args_list] == [100, 200]
+
+    @pytest.mark.fixed_client
+    def test_determine_nodes_raises_exception_when_no_policy_resolved(self):
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        with pytest.raises(RedisClusterException, match="No targets were found"):
+            rc._determine_nodes("UNRECOGNIZED_COMMAND", request_policy=None)
+
+        with rc.pipeline() as pipe:
+            with pytest.raises(RedisClusterException, match="No targets were found"):
+                pipe._determine_nodes("UNRECOGNIZED_COMMAND", request_policy=None)
+
+    @pytest.mark.fixed_client
+    def test_routing_errors_redact_credentials(self):
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        with pytest.raises(RedisClusterException) as ex:
+            rc._determine_nodes("AUTH", "user", "s3cret", request_policy=None)
+        assert "AUTH <REDACTED>" in str(ex.value)
+        assert "s3cret" not in str(ex.value)
+
+        with rc.pipeline() as pipe:
+            with pytest.raises(RedisClusterException) as ex:
+                pipe._determine_nodes("AUTH", "user", "s3cret", request_policy=None)
+        assert "AUTH <REDACTED>" in str(ex.value)
+        assert "s3cret" not in str(ex.value)
+
+        with patch.object(rc, "_get_command_keys", return_value=None):
+            with pytest.raises(RedisClusterException, match="No way to dispatch") as ex:
+                rc.determine_slot("CONFIG SET", "requirepass", "s3cret")
+        assert "Command: CONFIG SET <REDACTED>" in str(ex.value)
+        assert "s3cret" not in str(ex.value)
+
+        with patch.object(rc, "get_default_node", return_value=None):
+            with pytest.raises(RedisClusterException, match="no default node") as ex:
+                rc._get_command_keys(
+                    "MIGRATE", "host", 6379, "", 0, 5000, "AUTH", "s3cret"
+                )
+        assert "Command: MIGRATE <REDACTED>" in str(ex.value)
+        assert "s3cret" not in str(ex.value)
+
+    @pytest.mark.fixed_client
+    def test_pipeline_determine_nodes_honors_resolved_metadata_policy(self):
+        resolver = DynamicMetadataResolver(
+            {
+                "core": {
+                    "dbsize": CommandMetadata(
+                        request_policy=RequestPolicy.DEFAULT_KEYLESS
+                    )
+                }
+            }
+        )
+        rc = get_mocked_redis_client(
+            host=default_host, port=7000, metadata_resolver=resolver
+        )
+        selected_node = rc.get_primaries()[0]
+
+        with rc.pipeline() as pipe:
+            with patch.object(
+                pipe, "get_keyless_target_node", return_value=selected_node
+            ) as select_node:
+                nodes = pipe._determine_nodes(
+                    "dbsize", request_policy=RequestPolicy.DEFAULT_KEYLESS
+                )
+            assert nodes == [selected_node]
+            select_node.assert_called_once_with("dbsize")
+
+    @pytest.mark.fixed_client
+    def test_keyless_routing_honors_the_public_node_selector(self):
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        selected_node = rc.get_primaries()[0]
+
+        with patch.object(
+            type(rc), "get_keyless_target_node", return_value=selected_node
+        ) as select_node:
+            nodes = rc._determine_nodes(
+                "dbsize", request_policy=RequestPolicy.DEFAULT_KEYLESS
+            )
+
+        assert nodes == [selected_node]
+        select_node.assert_called_once_with("dbsize")
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("strategy", sorted(_REPLICAS_ONLY_STRATEGIES, key=str))
+    def test_keyless_reads_honor_a_replicas_only_strategy(self, strategy):
+        """
+        A strategy that asks for replicas must not land a keyless read on a primary. Only
+        that much of the strategy applies: the rest of it is an index into one shard's node
+        list, and a keyless command has no shard, so the pick is uniform over the replicas.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=7000, load_balancing_strategy=strategy
+        )
+        replicas = set(rc.get_replicas())
+        assert replicas
+
+        picked = {rc.get_keyless_target_node("get") for _ in range(50)}
+
+        assert picked
+        assert picked <= replicas
+        assert not picked & set(rc.get_primaries())
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("strategy", sorted(_REPLICAS_ONLY_STRATEGIES, key=str))
+    def test_keyless_reads_fall_back_when_the_cluster_has_no_replicas(self, strategy):
+        """
+        A replicas-only strategy against a cluster that has none must still answer with a
+        node instead of raising out of an empty choice.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=7000,
+            load_balancing_strategy=strategy,
+            cluster_slots=[
+                [0, 8191, ["127.0.0.1", 7000, "node_0"]],
+                [8192, 16383, ["127.0.0.1", 7001, "node_1"]],
+            ],
+        )
+        primaries = set(rc.get_primaries())
+        assert not rc.get_replicas()
+
+        picked = {rc.get_keyless_target_node("get") for _ in range(20)}
+
+        assert picked
+        assert picked <= primaries
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "strategy",
+        [LoadBalancingStrategy.ROUND_ROBIN, LoadBalancingStrategy.RANDOM, None],
+    )
+    def test_keyless_reads_keep_the_whole_node_set_otherwise(self, strategy):
+        """
+        The two strategies that include the primary, and ``read_from_replicas`` on its own,
+        keep the answer this method has given since 7.1.0: any node.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=7000,
+            read_from_replicas=True,
+            load_balancing_strategy=strategy,
+        )
+        node = rc.get_primaries()[0]
+
+        with patch.object(type(rc), "get_random_node", return_value=node) as any_node:
+            assert rc.get_keyless_target_node("get") is node
+
+        any_node.assert_called_once()
+
+    @pytest.mark.fixed_client
+    def test_every_load_balancing_strategy_is_classified(self):
+        """
+        The keyless path asks whether a strategy excludes the primary, and ``LoadBalancer``
+        derives the same thing separately as its ``replicas_only`` bit. A strategy added to
+        the enum and left out of the set here would silently be treated as including the
+        primary, so pin the classification of all of them.
+        """
+        assert _REPLICAS_ONLY_STRATEGIES == {
+            LoadBalancingStrategy.ROUND_ROBIN_REPLICAS,
+            LoadBalancingStrategy.RANDOM_REPLICA,
+        }
+        assert set(LoadBalancingStrategy) - _REPLICAS_ONLY_STRATEGIES == {
+            LoadBalancingStrategy.ROUND_ROBIN,
+            LoadBalancingStrategy.RANDOM,
+        }
+
+    @pytest.mark.fixed_client
+    def test_the_deprecated_selector_delegates_to_the_public_one(self):
+        """
+        The name that has been public since 7.1.0 keeps working and answers from the
+        metadata resolver, which is the only thing that can send GET - a member of
+        READ_COMMANDS - to a primary.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=7000,
+            read_from_replicas=True,
+            metadata_resolver=DynamicMetadataResolver({"core": {}}),
+        )
+
+        with (
+            patch.object(type(rc), "get_random_node") as any_node,
+            pytest.warns(DeprecationWarning, match="get_keyless_target_node"),
+        ):
+            node = rc.get_random_primary_or_all_nodes("get")
+
+        any_node.assert_not_called()
+        assert node in rc.get_primaries()
+
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=7000,
+            read_from_replicas=True,
+            metadata_resolver=DynamicMetadataResolver(
+                {"core": {"get": CACHEABLE_KEYED}}
+            ),
+        )
+        replica = rc.get_replicas()[0]
+
+        with (
+            patch.object(type(rc), "get_random_node", return_value=replica) as any_node,
+            pytest.warns(DeprecationWarning),
+        ):
+            assert rc.get_random_primary_or_all_nodes("get") is replica
+
+        any_node.assert_called_once()
+
+    @pytest.mark.fixed_client
+    def test_slot_id_commands_route_by_slot_for_any_spelling(self):
+        """
+        The SLOT_ID flag lookup is normalized, so a raw lowercase spelling names the same
+        command as the one the command method sends - and the slot comes back as the int
+        the slot map is keyed by, whichever way the caller spelled it.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+
+        assert rc.determine_slot("CLUSTER COUNTKEYSINSLOT", 42) == 42
+        assert rc.determine_slot("cluster countkeysinslot", "42") == 42
+
+    @pytest.mark.fixed_client
+    def test_container_command_is_dispatched_by_the_routed_name(self):
+        """
+        A container command passed as two words is dispatched by the name the policies were
+        decided by, so the result callback registered for it fires - and receives that name
+        rather than the caller's first word.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        seen = []
+        rc.result_callbacks["COMMAND COUNT"] = lambda cmd, res, **kwargs: seen.append(
+            cmd
+        )
+
+        with patch.object(RedisCluster, "_execute_command", return_value=100):
+            rc.execute_command("command", "count")
+
+        assert seen == ["COMMAND COUNT"]
+
+    @pytest.mark.fixed_client
+    def test_the_routed_name_is_the_same_with_and_without_explicit_targets(self):
+        """
+        The routed name is decided before the explicit-targets branch, so one command
+        answers with one name either way. Without it the name kept the caller's spelling
+        on that branch alone, and DBSIZE's result callback - keyed, like every other, in
+        upper case - summed the replies for one of these two calls and not the other.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        seen = []
+        rc.result_callbacks["DBSIZE"] = lambda cmd, res, **kwargs: seen.append(cmd)
+
+        with patch.object(RedisCluster, "_execute_command", return_value=7):
+            rc.execute_command("dbsize")
+            rc.execute_command("dbsize", target_nodes=rc.get_primaries())
+
+        assert seen == ["DBSIZE", "DBSIZE"]
+
+    @pytest.mark.fixed_client
+    def test_split_command_routing_applies_load_balancing_strategy(self):
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=7000,
+            load_balancing_strategy=LoadBalancingStrategy.ROUND_ROBIN_REPLICAS,
+        )
+        pipe = Mock()
+        pipe.execute.return_value = [True, True]
+        with (
+            patch.object(rc._metadata_resolver, "is_replica_safe", return_value=True),
+            patch.object(rc, "pipeline", return_value=pipe),
+            patch.object(
+                type(rc.nodes_manager), "get_node_from_slot", autospec=True
+            ) as get_node,
+        ):
+            slots_to_args = {100: ["a", "1"], 200: ["b", "2"]}
+            rc._execute_pipeline_by_slot("MSET", slots_to_args)
+
+            get_node.assert_any_call(
+                rc.nodes_manager, 100, True, LoadBalancingStrategy.ROUND_ROBIN_REPLICAS
+            )
+            get_node.assert_any_call(
+                rc.nodes_manager, 200, True, LoadBalancingStrategy.ROUND_ROBIN_REPLICAS
+            )
+
+    @pytest.mark.fixed_client
+    def test_custom_host_class_without_strategy_executes_split_slots(self):
+        class ThirdPartyCluster(ClusterMultiKeyCommands):
+            def __init__(self, rc):
+                self.encoder = rc.encoder
+                self.nodes_manager = rc.nodes_manager
+                self._rc = rc
+
+            def pipeline(self):
+                return self._rc.pipeline()
+
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        custom_client = ThirdPartyCluster(rc)
+        pipe = Mock()
+        pipe.execute.return_value = ["OK", "OK"]
+        with patch.object(custom_client, "pipeline", return_value=pipe):
+            result = custom_client.mset_nonatomic({"a": "1", "b": "2"})
+            assert result == ["OK", "OK"]
+
+    @pytest.mark.fixed_client
+    def test_every_node_client_gets_the_same_resolver(self):
+        """
+        The resolver has to reach every node's ``Redis``, because that is where the pools -
+        and therefore the CSC connections - live. Asserted by identity, since two static
+        resolvers give the same answers and only identity proves distribution.
+
+        This covers the host/port branch of ``create_redis_node``; the ``from_url`` branch is
+        covered by the live cluster test in ``tests/test_cache.py``.
+        """
+        resolver = StaticMetadataResolver()
+        rc = get_mocked_redis_client(
+            host=default_host, port=7000, metadata_resolver=resolver
+        )
+
+        assert rc.nodes_manager._metadata_resolver is resolver
+        nodes = list(rc.nodes_manager.nodes_cache.values())
+        assert len(nodes) > 1
+        for node in nodes:
+            pool = node.redis_connection.connection_pool
+            assert pool.metadata_resolver is resolver, node.name
+
+    @pytest.mark.fixed_client
+    def test_does_not_write_the_resolver_into_the_callers_cache_config(self):
+        """
+        Sync parity with the standalone client, which copies the caller's ``CacheConfig``
+        before injecting.
+
+        The cluster builds one cache from ``cache_config`` and hands it to every node, so each
+        node's pool sees a ``cache=`` and sets the resolver on the configuration inside it -
+        which is the caller's object, because ``CacheFactory`` holds it by reference. Without
+        the copy in ``NodesManager``, a ``CacheConfig`` reused across clients picks up
+        whichever resolver was injected last.
+        """
+        # A resolver that carries nothing, so anything deciding through it reports every
+        # command ineligible - which is how the injection is observable.
+        empty_resolver = DynamicMetadataResolver({})
+        cache_config = CacheConfig()
+
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=7000,
+            protocol=3,
+            cache_config=cache_config,
+            metadata_resolver=empty_resolver,
+        )
+
+        # The caller's object is untouched, so another client sharing it still caches GET.
+        assert cache_config.is_allowed_to_cache("GET") is True
+
+        # The cluster-wide cache decides through the resolver, on a copy of that config.
+        cluster_config = rc.nodes_manager._cache.config
+        assert cluster_config is not cache_config
+        assert cluster_config.is_allowed_to_cache("GET") is False
+        # Every other setting of the caller's config still applies to the copy.
+        assert cluster_config.get_max_size() == cache_config.get_max_size()
+
+        # And every node decides through that one copy, not through the caller's object.
+        nodes = list(rc.nodes_manager.nodes_cache.values())
+        assert len(nodes) > 1
+        for node in nodes:
+            pool = node.redis_connection.connection_pool
+            assert pool.cache.config is cluster_config, node.name
+
+    @pytest.mark.fixed_client
+    def test_the_default_metadata_resolver_is_built_per_client(self):
+        """Same reasoning as the policy-resolver default: the memos die with the client."""
+        first = get_mocked_redis_client(host=default_host, port=7000)
+        second = get_mocked_redis_client(host=default_host, port=7000)
+
+        assert isinstance(first._metadata_resolver, StaticMetadataResolver)
+        assert first._metadata_resolver is not second._metadata_resolver
+
+    @pytest.mark.fixed_client
+    def test_the_static_policy_resolver_preserves_its_metadata_resolver(self):
+        """``with_fallback`` must not drop the resolver the caller configured."""
+        resolver = StaticMetadataResolver()
+        policy_resolver = StaticPolicyResolver(metadata_resolver=resolver)
+
+        chained = policy_resolver.with_fallback(StaticPolicyResolver())
+
+        assert chained._metadata_resolver is resolver
+
+    @pytest.mark.fixed_client
+    def test_the_movablekeys_reads_resolve_keyed(self):
+        """
+        The deterministic half of this: a keyed record is what sends the client to
+        ``determine_slot``. The dispatch assertion below can only catch a wrong policy
+        probabilistically, because keyless routing picks a random node.
+        """
+        rc = self._mocked_cluster()
+
+        for command in self.MOVABLE_KEYS_READS:
+            assert (
+                rc._policy_resolver.resolve(command).request_policy
+                == RequestPolicy.DEFAULT_KEYED
+            ), command
+
+    @pytest.mark.fixed_client
+    def test_every_slot_routed_entry_is_dispatched_to_the_node_holding_its_key(self):
+        """
+        Every static-table entry that must route by its keys, not only the withheld ones.
+
+        The table answers ~100 commands where the shipped 7.1.0 table answered 27, so each one
+        is a command whose routing the table now decides. This walks the whole slot-routed set,
+        so an entry added or edited later is covered without touching this test.
+
+        Note what this alone cannot catch: the set is derived from the table, so an entry wrongly
+        recorded keyless drops out of it rather than failing here. That hole is closed by
+        ``TestWithheldRoutingPolicies.test_no_entry_that_takes_a_key_is_routed_keyless``, which
+        asserts the classification itself. The two are only airtight together.
+        """
+        rc = self._mocked_cluster()
+        expected_node = rc.nodes_manager.get_node_from_slot(key_slot(b"{foo}a"))
+        commands = list(slot_routed_static_commands())
+
+        assert len(commands) > 70, "the slot-routed set looks truncated"
+
+        for command in commands:
+            with (
+                patch.object(
+                    RedisCluster, "_get_command_keys", return_value=["{foo}a"]
+                ),
+                patch.object(
+                    RedisCluster, "_execute_command", return_value="OK"
+                ) as execute_command,
+            ):
+                rc.execute_command(command, *slot_routed_args(command))
+
+            assert execute_command.call_count == 1, command
+            assert execute_command.call_args[0][0] is expected_node, command
+
+
+def _route_by_live_tips(r, monkeypatch):
+    """Route ``r`` by the tips of the connected server instead of the shipped records."""
+    monkeypatch.setattr(r, "_policy_resolver", DynamicPolicyResolver(r.commands_parser))
+
+
+def _keys_on_every_shard(r, prefix):
+    """One key per primary, so a command over them reaches every shard."""
+    keys, shards = [], set()
+    for index in range(10000):
+        key = f"{{{prefix}{index}}}key"
+        shard = r.get_node_from_key(key).name
+        if shard not in shards:
+            shards.add(shard)
+            keys.append(key)
+        if len(keys) == len(r.get_primaries()):
+            return keys
+    raise AssertionError("no key found for every shard")
+
+
+@contextmanager
+def _sent_commands(fail=None):
+    """
+    Record each command the cluster client sends to a node, still sending it to the server.
+
+    ``fail(node, args)`` may return an error to raise instead of sending that command once.
+    """
+    sent = []
+    send = RedisCluster._execute_command
+
+    def execute_command(self, node, *args, **kwargs):
+        sent.append((node, args, kwargs))
+        error = fail(node, args) if fail is not None else None
+        if error is not None:
+            raise error
+        return send(self, node, *args, **kwargs)
+
+    with patch.object(RedisCluster, "_execute_command", execute_command):
+        yield sent
+
+
+@contextmanager
+def _pipelined_commands(fail=None):
+    """
+    Record the commands of each pipelined write the cluster client makes to a node - one
+    round trip - still sending them to the server.
+
+    ``fail(args)`` may return an error for a command to answer with instead of sending it,
+    which leaves that command for the pipeline to retry on its own.
+    """
+    batches = []
+    write = redis.cluster.NodeCommands.write
+
+    def record(self):
+        held = []
+        for c in self.commands:
+            error = fail(c.args) if fail is not None else None
+            if error is not None:
+                c.result = error
+                held.append(c)
+        self.commands = [c for c in self.commands if c not in held]
+        batches.append([(c.args, c.options) for c in self.commands])
+        if self.commands:
+            write(self)
+        self.commands.extend(held)
+
+    with patch.object(redis.cluster.NodeCommands, "write", record):
+        yield batches
+
+
+@contextmanager
+def _busy_node(node, *command):
+    """
+    Keep ``node`` busy running ``command`` - a looping script or function - until a KILL stops
+    it. The busy reply threshold is lowered so the node reports BUSY, and accepts the KILL,
+    right away.
+    """
+    client = Redis(host=node.host, port=node.port)
+    threshold = client.config_get("busy-reply-threshold")["busy-reply-threshold"]
+    client.config_set("busy-reply-threshold", 10)
+
+    def run():
+        try:
+            Redis(host=node.host, port=node.port).execute_command(*command)
+        except ResponseError:
+            pass
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            try:
+                client.ping()
+            except ResponseError as e:
+                if "BUSY" in str(e):
+                    break
+            sleep(0.01)
+        else:
+            raise AssertionError(f"{node.name} never became busy")
+        yield
+    finally:
+        thread.join(timeout=10)
+        client.config_set("busy-reply-threshold", threshold)
+        client.close()
+
+
+_SPIN_LIBRARY = (
+    "#!lua name=spinlib\n"
+    "redis.register_function{function_name='spin', "
+    "callback=function() while true do end end, flags={'no-writes'}}"
+)
+
+
+@pytest.mark.onlycluster
+@skip_if_server_version_lt("8.0.0")
+@skip_if_redis_enterprise()
+class TestResponsePolicies:
+    """
+    How the replies of a command sent to several nodes fold into the one reply the caller
+    gets, through real commands that carry each policy on the server.
+    """
+
+    def test_every_response_policy_has_a_callback(self):
+        assert set(_RESPONSE_POLICY_CALLBACKS) == set(ResponsePolicy)
+
+    def test_the_policies_no_command_is_tipped_with_fold_on_their_own(self):
+        """
+        No server command is tipped ``agg_max`` or ``agg_logical_or``, and SCRIPT EXISTS, the
+        one ``agg_logical_and`` command, is merged by its result callback, so these folds are
+        exercised directly.
+        """
+
+        def fold(policy, *replies):
+            return _RESPONSE_POLICY_CALLBACKS[policy](
+                {f"node{index}": reply for index, reply in enumerate(replies)}
+            )
+
+        assert fold(ResponsePolicy.AGG_MAX, 4, 2, 3) == 4
+        assert fold(ResponsePolicy.AGG_MAX, [1, 2], [0, 3]) == [1, 3]
+        assert fold(ResponsePolicy.AGG_LOGICAL_OR, False, True) is True
+        assert fold(ResponsePolicy.AGG_LOGICAL_OR, [1, 0, 0], [0, 0, 1]) == [1, 0, 1]
+        folded = fold(ResponsePolicy.AGG_LOGICAL_AND, 1, 1)
+        assert folded == 1 and type(folded) is int
+        assert fold(ResponsePolicy.AGG_LOGICAL_AND, [1, 0, 1], [1, 1, 0]) == [1, 0, 0]
+
+    def test_agg_sum_adds_up_every_node_s_count(self, r, monkeypatch):
+        """SLOWLOG LEN: all_nodes / agg_sum."""
+        _route_by_live_tips(r, monkeypatch)
+        expected = sum(
+            node.redis_connection.execute_command("SLOWLOG LEN")
+            for node in r.get_nodes()
+        )
+
+        with _sent_commands() as sent:
+            assert r.execute_command("SLOWLOG LEN") == expected
+
+        assert {node.name for node, _, _ in sent} == {n.name for n in r.get_nodes()}
+
+    def test_agg_min_folds_array_replies_element_wise(self, r, monkeypatch):
+        """WAITAOF: all_shards / agg_min, one [numlocal, numreplicas] pair per shard."""
+        _route_by_live_tips(r, monkeypatch)
+        replies = [
+            node.redis_connection.execute_command("WAITAOF", 0, 0, 0)
+            for node in r.get_primaries()
+        ]
+
+        assert r.execute_command("WAITAOF", 0, 0, 0) == [
+            min(column) for column in zip(*replies)
+        ]
+
+    def test_all_succeeded_answers_with_one_reply(self, r, monkeypatch):
+        """FUNCTION LOAD: all_shards / all_succeeded, so every shard gets the library."""
+        _route_by_live_tips(r, monkeypatch)
+        library = "#!lua name=policylib\nredis.register_function('one', function() return 1 end)"
+
+        try:
+            loaded = r.execute_command("FUNCTION LOAD", "REPLACE", library)
+
+            assert str_if_bytes(loaded) == "policylib"
+            for node in r.get_primaries():
+                assert node.redis_connection.fcall("one", 0) == 1
+        finally:
+            r.execute_command("FUNCTION DELETE", "policylib")
+
+    def test_all_succeeded_fails_on_an_error(self, r, monkeypatch):
+        _route_by_live_tips(r, monkeypatch)
+
+        with pytest.raises(ResponseError, match="Library not found"):
+            r.execute_command("FUNCTION DELETE", "no-such-library")
+
+    @pytest.mark.parametrize("method", ["script_kill", "function_kill"])
+    def test_one_succeeded_raises_when_no_shard_succeeds(self, r, method):
+        """No shard runs a script, so every one answers NOTBUSY."""
+        with _sent_commands() as sent:
+            with pytest.raises(ResponseError, match="NOTBUSY"):
+                getattr(r, method)()
+
+        assert len(sent) == len(r.get_primaries())
+
+    @pytest.mark.parametrize("method", ["script_kill", "function_kill"])
+    def test_one_succeeded_reports_the_error_of_the_shard_running_the_script(
+        self, r, method
+    ):
+        """
+        The shard running a script that already wrote answers UNKILLABLE, and that is the
+        error reported, not the NOTBUSY of every other shard. The UNKILLABLE is injected:
+        a real one leaves the shard busy until it is shut down.
+        """
+        busy = r.get_primaries()[-1]
+
+        def fail(node, args):
+            if node.name == busy.name:
+                return ResponseError("UNKILLABLE Sorry the script already executed")
+            return None
+
+        with _sent_commands(fail):
+            with pytest.raises(ResponseError, match="UNKILLABLE"):
+                getattr(r, method)()
+
+    def test_script_kill_stops_the_script_on_whichever_shard_runs_it(self, r):
+        """The shipped table tips SCRIPT KILL all_shards / one_succeeded."""
+        busy = r.get_primaries()[-1]
+
+        with _busy_node(busy, "EVAL", "while true do end", 0):
+            with _sent_commands() as sent:
+                assert r.script_kill() is True
+
+        assert len(sent) == len(r.get_primaries())
+
+    def test_function_kill_stops_the_function_on_whichever_shard_runs_it(self, r):
+        busy = r.get_primaries()[-1]
+        busy.redis_connection.function_load(_SPIN_LIBRARY, replace=True)
+
+        try:
+            with _busy_node(busy, "FCALL", "spin", 0):
+                assert str_if_bytes(r.function_kill()) == "OK"
+        finally:
+            busy.redis_connection.function_delete("spinlib")
+
+    # TRYAGAIN and ASK are retried inside ``_execute_command``, and once its TTL runs out
+    # they reach the fan-out loop as this ``ClusterError``
+    @pytest.mark.parametrize(
+        "error", [ClusterError("TTL exhausted."), ConnectionError("lost")]
+    )
+    def test_one_succeeded_answers_with_the_success_despite_an_error_in_doubt(
+        self, r, error
+    ):
+        """
+        As the ``one_succeeded`` tip asks, the busy shard's success is the reply even when
+        another shard leaves the command in doubt - and that shard is asked first, so every
+        shard after it is still asked.
+        """
+        busy, doubtful = r.get_primaries()[-1], r.get_primaries()[0]
+
+        def fail(node, args):
+            return error if node.name == doubtful.name else None
+
+        with _busy_node(busy, "EVAL", "while true do end", 0):
+            with _sent_commands(fail) as sent:
+                assert r.script_kill() is True
+
+        assert len(sent) == len(r.get_primaries())
+
+    # TRYAGAIN and ASK are retried inside ``_execute_command``, and once its TTL runs out
+    # they reach the fan-out loop as this ``ClusterError``
+    @pytest.mark.parametrize("error", [ClusterError("TTL exhausted.")])
+    def test_one_succeeded_reports_an_error_in_doubt_when_no_shard_succeeds(
+        self, r, error
+    ):
+        """
+        With no success, the error that leaves a shard in doubt is reported over the NOTBUSY
+        of the others: that shard may have been running the script.
+        """
+        doubtful = r.get_primaries()[-1]
+
+        def fail(node, args):
+            return error if node.name == doubtful.name else None
+
+        with _sent_commands(fail):
+            with pytest.raises(type(error)):
+                r.script_kill()
+
+    @pytest.mark.parametrize("targets", ["nodes", "flag"])
+    def test_the_caller_s_targets_disable_the_aggregation(
+        self, r, monkeypatch, targets
+    ):
+        """
+        WAITAOF is tipped agg_min, but the caller picked the targets - named nodes and a
+        nodes flag alike - so each node's reply is kept, on the main path and in a
+        pipeline.
+        """
+        _route_by_live_tips(r, monkeypatch)
+        primaries = r.get_primaries()
+        target_nodes = primaries if targets == "nodes" else r.PRIMARIES
+        expected = {
+            node.name: node.redis_connection.execute_command("WAITAOF", 0, 0, 0)
+            for node in primaries
+        }
+
+        assert (
+            r.execute_command("WAITAOF", 0, 0, 0, target_nodes=target_nodes) == expected
+        )
+        with r.pipeline() as pipe:
+            pipe.execute_command("WAITAOF", 0, 0, 0, target_nodes=target_nodes)
+            assert pipe.execute() == [expected]
+
+    def test_a_retry_asks_only_the_nodes_that_have_not_answered(
+        self, r, no_cluster_retry_delay
+    ):
+        """
+        A node that answered is not asked again when another node fails: asking it again
+        would run a write twice.
+        """
+        primaries = r.get_primaries()
+        failed = primaries[-1]
+        failures = []
+
+        def fail(node, args):
+            if node.name == failed.name and not failures:
+                failures.append(node.name)
+                return ConnectionError("lost")
+            return None
+
+        with _sent_commands(fail) as sent:
+            assert r.execute_command("PING", target_nodes=r.PRIMARIES) is True
+
+        assert failures
+        assert sorted(node.name for node, _, _ in sent) == sorted(
+            [*(node.name for node in primaries), failed.name]
+        )
+
+    def test_info_keeps_each_shard_s_reply(self, r, monkeypatch):
+        """INFO: all_shards / special with no handler, so nothing is merged."""
+        _route_by_live_tips(r, monkeypatch)
+
+        info = r.info()
+
+        assert set(info) == {node.name for node in r.get_primaries()}
+
+    @pytest.mark.parametrize(
+        "command,nodes",
+        [
+            (("MEMORY DOCTOR",), "get_primaries"),
+            (("LATENCY DOCTOR",), "get_nodes"),
+            (("LATENCY HISTOGRAM",), "get_nodes"),
+        ],
+    )
+    def test_the_shipped_table_keeps_each_node_s_diagnostics(self, r, command, nodes):
+        """The server tips them ``special``, with no merge: each node describes itself."""
+        result = r.execute_command(*command)
+
+        assert set(result) == {node.name for node in getattr(r, nodes)()}
+
+    def test_function_stats_reports_every_primary(self, r):
+        assert set(r.function_stats()) == {node.name for node in r.get_primaries()}
+
+    def test_a_result_callback_still_merges_a_fanned_out_command(self, r):
+        """DBSIZE's own callback sums the replies; the response policy does not run twice."""
+        r.mset_nonatomic({key: 1 for key in _keys_on_every_shard(r, "dbsize")})
+        expected = sum(node.redis_connection.dbsize() for node in r.get_primaries())
+
+        assert (
+            r.execute_command("DBSIZE", target_nodes=RedisCluster.PRIMARIES) == expected
+        )
+
+    def test_a_pipeline_folds_each_fanned_out_command_into_one_result(
+        self, r, monkeypatch
+    ):
+        _route_by_live_tips(r, monkeypatch)
+        r.mset_nonatomic({key: 1 for key in _keys_on_every_shard(r, "pipe")})
+        waitaof = [
+            node.redis_connection.execute_command("WAITAOF", 0, 0, 0)
+            for node in r.get_primaries()
+        ]
+        dbsize = sum(node.redis_connection.dbsize() for node in r.get_primaries())
+
+        with r.pipeline() as pipe:
+            pipe.execute_command("WAITAOF", 0, 0, 0)
+            pipe.execute_command("DBSIZE")
+            pipe.execute_command("FUNCTION DELETE", "no-such-library")
+            pipe.execute_command("SCRIPT KILL")
+            results = pipe.execute(raise_on_error=False)
+
+        assert results[0] == [min(column) for column in zip(*waitaof)]
+        assert results[1] == dbsize
+        assert isinstance(results[2], ResponseError)
+        assert isinstance(results[3], ResponseError) and "NOTBUSY" in str(results[3])
+
+    @pytest.mark.parametrize(
+        "error", [ConnectionError("lost"), TryAgainError("TRYAGAIN")]
+    )
+    @pytest.mark.parametrize("targets", ["flag", "nodes"])
+    def test_a_pipeline_retry_asks_only_the_node_that_failed(self, r, error, targets):
+        """
+        A fanned-out command that fails on one node is retried on that node alone, with
+        the replies of the others kept: asking them again would run a write twice. The
+        node is picked among the targets the caller passed, not by the command's own
+        policy - DBSIZE's is the default node alone.
+        """
+        r.mset_nonatomic({key: 1 for key in _keys_on_every_shard(r, "pipetargets")})
+        primaries = r.get_primaries()
+        dbsize = sum(node.redis_connection.dbsize() for node in primaries)
+        target_nodes = r.PRIMARIES if targets == "flag" else primaries
+        failed = primaries[-1]
+        write = redis.cluster.NodeCommands.write
+        sends = {node.name: 0 for node in primaries}
+
+        def fail_once(self):
+            # The failed node's DBSIZE is not sent once, and answers with ``error`` instead
+            node = r.nodes_manager.find_connection_owner(self.connection)
+            held = [c for c in self.commands if c.args == ("DBSIZE",)]
+            sends[node.name] += len(held)
+            held = held if node.name == failed.name and sends[node.name] == 1 else []
+            self.commands = [c for c in self.commands if c not in held]
+            if self.commands:
+                write(self)
+            for c in held:
+                c.result = error
+                self.commands.append(c)
+
+        with patch.object(redis.cluster.NodeCommands, "write", fail_once):
+            with _sent_commands() as sent:
+                with r.pipeline() as pipe:
+                    pipe.execute_command("DBSIZE", target_nodes=target_nodes)
+                    assert pipe.execute() == [dbsize]
+
+        for node, _, _ in sent:
+            sends[node.name] += 1
+        assert sends == {**{node.name: 1 for node in primaries}, failed.name: 2}
+
+
+@pytest.mark.onlycluster
+@skip_if_server_version_lt("8.0.0")
+class TestMultiShardRequests:
+    """
+    A ``MULTI_SHARD`` command is split into one command per hash slot of its keys, and the
+    per-slot replies are merged into the reply of the command the caller sent.
+    """
+
+    def test_the_counts_of_a_summed_command_are_added_up(self, r):
+        """The shipped table tips EXISTS and TOUCH multi_shard / agg_sum."""
+        keys = _keys_on_every_shard(r, "sum")
+        r.mset_nonatomic({key: 1 for key in keys})
+
+        with _pipelined_commands() as batches, _sent_commands() as sent:
+            assert r.execute_command("EXISTS", *keys, keys[0] + "missing") == len(keys)
+            assert r.execute_command("TOUCH", *keys) == len(keys)
+
+        assert sum(len(batch) for batch in batches) == 2 * len(keys)
+        assert not sent
+
+    def test_a_nodes_flag_keeps_each_primary_s_count(self, r):
+        """
+        EXISTS is tipped agg_sum, but ``target_nodes=PRIMARIES`` picks the targets, so
+        each primary's count is kept rather than summed - the answer a list of the same
+        nodes gets, and the one 8.1.0 gave. A primary that does not hold the key
+        redirects to the one that does, so every primary answers 1.
+        """
+        r.set("{flag}foo", 1)
+        expected = {node.name: 1 for node in r.get_primaries()}
+
+        assert r.execute_command("EXISTS", "{flag}foo", target_nodes=r.PRIMARIES) == (
+            expected
+        )
+        assert (
+            r.execute_command("EXISTS", "{flag}foo", target_nodes=r.get_primaries())
+            == expected
+        )
+
+    def test_the_shipped_records_keep_mget_unsplit(self, r):
+        """MGET documents that keys in different slots raise on a cluster."""
+        with pytest.raises(RedisClusterException, match="same key slot"):
+            r.mget(_keys_on_every_shard(r, "mget"))
+
+    def test_the_values_of_a_per_key_command_come_back_in_key_order(
+        self, r, monkeypatch
+    ):
+        """MGET with the live multi_shard tip, each slot's command carrying its own keys."""
+        _route_by_live_tips(r, monkeypatch)
+        first, second, third = _keys_on_every_shard(r, "order")[:3]
+        keys = [first, second, first + "x", third]
+        assert r.keyslot(first) == r.keyslot(first + "x")
+        r.mset_nonatomic({key: key for key in keys})
+
+        with _pipelined_commands() as batches:
+            values = r.execute_command("MGET", *keys, keys=keys)
+
+        assert [str_if_bytes(value) for value in values] == keys
+        assert [command for batch in batches for command in batch] == [
+            (("MGET", first, first + "x"), {"keys": [first, first + "x"]}),
+            (("MGET", second), {"keys": [second]}),
+            (("MGET", third), {"keys": [third]}),
+        ]
+
+    def test_a_key_travels_with_the_arguments_of_its_step(self, r, monkeypatch):
+        """MSET with the live multi_shard / all_succeeded tips: two arguments per key."""
+        _route_by_live_tips(r, monkeypatch)
+        keys = _keys_on_every_shard(r, "step")
+
+        assert r.execute_command("MSET", *(arg for key in keys for arg in (key, key)))
+
+        assert [str_if_bytes(r.get(key)) for key in keys] == keys
+
+    def test_keys_that_share_a_slot_are_sent_as_they_are(self, r):
+        keys = ["{same}1", "{same}2"]
+        r.mset({key: 1 for key in keys})
+
+        with _sent_commands() as sent:
+            assert r.execute_command("EXISTS", *keys) == 2
+
+        assert [args for _, args, _ in sent] == [("EXISTS", *keys)]
+
+    def test_keys_that_share_a_slot_are_hashed_once(self, r):
+        """The split routes the command by the slot it computed, not by its keys again."""
+        keys = ["{same}1", "{same}2", "{same}3"]
+
+        with patch.object(r, "keyslot", wraps=r.keyslot) as keyslot:
+            assert r.execute_command("EXISTS", *keys) == 0
+        assert keyslot.call_count == len(keys)
+
+        with r.pipeline() as pipe:
+            with patch.object(pipe, "keyslot", wraps=pipe.keyslot) as keyslot:
+                pipe.execute_command("EXISTS", *keys)
+                assert pipe.execute() == [0]
+        assert keyslot.call_count == len(keys)
+
+    def test_a_single_key_is_not_split(self, r):
+        """It has nothing to split, so its slot is left to the keyed routing to compute."""
+        with patch.object(r, "keyslot", wraps=r.keyslot) as keyslot:
+            assert r._split_multi_shard_command("EXISTS", "single") is None
+
+        keyslot.assert_not_called()
+
+    @skip_if_server_version_lt("8.4")
+    def test_keys_that_cannot_be_located_are_not_split(self, r, monkeypatch):
+        """MSETEX names its key count first, so its keys are not at fixed positions."""
+        _route_by_live_tips(r, monkeypatch)
+        first, second = _keys_on_every_shard(r, "movable")[:2]
+
+        with pytest.raises(RedisClusterException, match="same key slot"):
+            r.execute_command("MSETEX", 2, first, "a", second, "b")
+
+    def test_a_split_command_costs_one_round_trip_per_node(self, r):
+        """Each node is sent the commands of all its slots in one pipelined write."""
+        keys = [f"{{trip{index}}}key" for index in range(60)]
+        r.mset_nonatomic({key: 1 for key in keys})
+        nodes = {r.get_node_from_key(key).name for key in keys}
+        assert len({r.keyslot(key) for key in keys}) > len(nodes)
+
+        with _pipelined_commands() as batches, _sent_commands() as sent:
+            assert r.execute_command("EXISTS", *keys) == len(keys)
+
+        assert len(batches) == len(nodes)
+        assert sum(len(batch) for batch in batches) == len(
+            {r.keyslot(key) for key in keys}
+        )
+        assert not sent
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ConnectionError("lost"),
+            TryAgainError("TRYAGAIN"),
+            ClusterDownError("CLUSTERDOWN The cluster is down"),
+        ],
+    )
+    def test_a_retry_resends_only_the_slots_that_failed(self, r, monkeypatch, error):
+        """
+        A slot that already succeeded is not sent again: the resent DEL would find its keys
+        gone and the summed count would be wrong.
+        """
+        _route_by_live_tips(r, monkeypatch)
+        keys = _keys_on_every_shard(r, "retry")
+        r.mset_nonatomic({key: 1 for key in keys})
+        failed = []
+
+        def fail(args):
+            if args == ("DEL", keys[-1]) and not failed:
+                failed.append(args)
+                return error
+            return None
+
+        with _pipelined_commands(fail) as batches, _sent_commands() as sent:
+            assert r.execute_command("DEL", *keys) == len(keys)
+
+        assert failed
+        # The failed slot reached the server only on the retry, and no other slot twice
+        assert sorted(
+            [
+                *(args for batch in batches for args, _ in batch),
+                *(args for _, args, _ in sent),
+            ]
+        ) == sorted(("DEL", key) for key in keys)
+        assert r.exists(*keys) == 0
+
+    def test_a_slot_without_a_known_node_is_retried(self, r, monkeypatch):
+        """
+        A slot the client knows no node for is resent on its own, with the retries a
+        command sent on its own gets, while the other slots are sent once.
+        """
+        keys = _keys_on_every_shard(r, "uncovered")
+        r.mset_nonatomic({key: 1 for key in keys})
+        get_node_from_slot = r.nodes_manager.get_node_from_slot
+        uncovered = r.keyslot(keys[-1])
+        failed = []
+
+        def lose_the_slot_once(slot, *args, **kwargs):
+            if slot == uncovered and not failed:
+                failed.append(slot)
+                raise SlotNotCoveredError(f"Slot {slot} is not covered")
+            return get_node_from_slot(slot, *args, **kwargs)
+
+        monkeypatch.setattr(r.nodes_manager, "get_node_from_slot", lose_the_slot_once)
+
+        with _pipelined_commands() as batches, _sent_commands() as sent:
+            assert r.execute_command("EXISTS", *keys) == len(keys)
+
+        assert failed
+        assert sorted(args for batch in batches for args, _ in batch) == sorted(
+            ("EXISTS", key) for key in keys[:-1]
+        )
+        assert [args for _, args, _ in sent] == [("EXISTS", keys[-1])]
+
+    def test_an_error_read_from_the_pipeline_is_counted(self, r):
+        """
+        The pipeline counts no command's error, so the split counts the one it raises,
+        on the node its slot was sent to, as a command sent on its own would.
+        """
+        keys = _keys_on_every_shard(r, "counted")
+        error = ResponseError("OOM command not allowed")
+
+        def fail(args):
+            return error if args == ("EXISTS", keys[-1]) else None
+
+        with _pipelined_commands(fail):
+            with patch.object(r, "_record_error_metric") as record:
+                with pytest.raises(ResponseError, match="OOM"):
+                    r.execute_command("EXISTS", *keys)
+
+        record.assert_called_once_with(
+            error=error,
+            connection=r.get_node_from_key(keys[-1]),
+            is_internal=False,
+        )
+
+    def test_a_requested_refresh_runs_before_the_slots_are_routed(self, r):
+        """As a command sent on its own: the slots are routed by the refreshed topology."""
+        keys = _keys_on_every_shard(r, "refresh")
+        events = []
+        run = r.nodes_manager._run_requested_refresh
+        get_node_from_slot = r.nodes_manager.get_node_from_slot
+
+        def run_requested_refresh(*args, **kwargs):
+            events.append("refresh")
+            return run(*args, **kwargs)
+
+        def route(*args, **kwargs):
+            events.append("route")
+            return get_node_from_slot(*args, **kwargs)
+
+        r.nodes_manager._request_refresh()
+        with (
+            patch.object(
+                r.nodes_manager, "_run_requested_refresh", run_requested_refresh
+            ),
+            patch.object(r.nodes_manager, "get_node_from_slot", route),
+        ):
+            assert r.execute_command("EXISTS", *keys) == 0
+
+        assert events[0] == "refresh"
+        assert "route" in events
+
+    def test_a_pipeline_merges_a_split_command_per_slot(self, r, monkeypatch):
+        _route_by_live_tips(r, monkeypatch)
+        keys = _keys_on_every_shard(r, "pipesplit")
+        r.mset_nonatomic({key: key for key in keys})
+
+        with r.pipeline() as pipe:
+            pipe.execute_command("MGET", *reversed(keys))
+            pipe.execute_command("EXISTS", *keys)
+            results = pipe.execute()
+
+        assert [str_if_bytes(value) for value in results[0]] == keys[::-1]
+        assert results[1] == len(keys)
+
+    @pytest.mark.parametrize(
+        "error", [ConnectionError("lost"), TryAgainError("TRYAGAIN")]
+    )
+    def test_a_pipeline_retry_resends_only_the_slots_that_failed(
+        self, r, monkeypatch, error
+    ):
+        """
+        As on the main path: the resent DEL of a slot that already succeeded would find
+        its keys gone, and the summed count would be wrong.
+        """
+        _route_by_live_tips(r, monkeypatch)
+        keys = _keys_on_every_shard(r, "piperetry")
+        r.mset_nonatomic({key: 1 for key in keys})
+        write = redis.cluster.NodeCommands.write
+        written = []
+        failed = []
+
+        def fail_once(self):
+            # The last key's slot is not sent once, and answers with ``error`` instead
+            held = [c for c in self.commands if c.args == ("DEL", keys[-1])]
+            held = held if not failed else []
+            failed.extend(held)
+            self.commands = [c for c in self.commands if c not in held]
+            written.extend(c.args for c in self.commands)
+            if self.commands:
+                write(self)
+            for c in held:
+                c.result = error
+                self.commands.append(c)
+
+        with patch.object(redis.cluster.NodeCommands, "write", fail_once):
+            with _sent_commands() as sent:
+                with r.pipeline() as pipe:
+                    pipe.execute_command("DEL", *keys)
+                    assert pipe.execute() == [len(keys)]
+
+        assert failed
+        # The held slot reached the server only on the retry, and no other slot twice
+        assert sorted([*written, *(args for _, args, _ in sent)]) == sorted(
+            ("DEL", key) for key in keys
+        )
+        assert r.exists(*keys) == 0
+
+
+@pytest.mark.onlycluster
+@skip_if_server_version_lt("8.0.0")
+class TestSpecialResponses:
+    """
+    A ``response_policy:special`` command is merged by a handler of its own, which applies
+    only when the command was resolved for the whole cluster - never to targets the caller
+    picked, as named nodes or as a nodes flag.
+    """
+
+    def test_randomkey_answers_with_a_key_from_any_shard(self, r):
+        assert r.randomkey() is None
+        key = next(
+            f"{{only}}{index}"
+            for index in range(10000)
+            if r.get_node_from_key(f"{{only}}{index}") != r.get_default_node()
+        )
+        r.set(key, 1)
+
+        with _sent_commands() as sent:
+            assert str_if_bytes(r.randomkey()) == key
+
+        assert {node.name for node, _, _ in sent} == {
+            node.name for node in r.get_primaries()
+        }
+
+    @pytest.mark.parametrize("targets", ["nodes", "flag"])
+    def test_the_caller_s_targets_keep_each_node_s_reply(self, r, targets):
+        primaries = r.get_primaries()
+        target_nodes = primaries if targets == "nodes" else r.PRIMARIES
+
+        result = r.randomkey(target_nodes=target_nodes)
+
+        assert result == {node.name: None for node in primaries}
+
+
+@pytest.mark.onlycluster
+class TestReadOnlyEvalSlotResolution:
+    """
+    EVAL_RO and EVALSHA_RO take their keys after ``numkeys`` exactly like EVAL, so their slot
+    is read from the arguments rather than asked of the server - and a script with no keys runs
+    on any node instead of failing to dispatch.
+    """
+
+    @skip_if_server_version_lt("7.0.0")
+    def test_the_keys_are_read_from_the_arguments(self, r):
+        script = "return redis.call('GET', KEYS[1])"
+        r.set("{foo}a", "value")
+        sha = r.script_load(script)
+
+        with patch.object(r, "_get_command_keys", wraps=r._get_command_keys) as keys:
+            assert str_if_bytes(r.eval_ro(script, 1, "{foo}a")) == "value"
+            assert str_if_bytes(r.evalsha_ro(sha, 1, "{foo}a")) == "value"
+
+        keys.assert_not_called()
+
+    @skip_if_server_version_lt("7.0.0")
+    def test_a_script_without_keys_runs_on_any_node(self, r):
+        sha = r.script_load("return 1")
+
+        assert r.eval_ro("return 1", 0) == 1
+        assert r.evalsha_ro(sha, 0) == 1
+
+
+class TestSlotResolutionWithoutADefaultNode:
+    """
+    A keyed command on a client with no default node must name that as the reason.
+
+    ``_get_command_keys`` resolves keys through the default node, and the static metadata table
+    answers most keyed reads directly, so ``_internal_execute_command`` no longer passes through
+    the fallback that used to substitute keyless routing when the default node was missing.
+    ``NodesManager.close`` clears the default node, so this is reachable on a closed client.
+
+    The keys are unknown rather than absent, so the error has to say so: reporting a missing key
+    for ``GET foo`` sends the caller looking for a key they did supply.
+
+    The async stack needs no counterpart: ``AsyncCommandsParser`` holds the node it was
+    initialized with and never reads the default node.
+    """
+
+    @staticmethod
+    def _cluster_without_a_default_node():
+        rc = get_mocked_redis_client(host=default_host, port=7000)
+        # What ``NodesManager.close`` leaves behind, without closing the connections.
+        rc.nodes_manager.default_node = None
+        return rc
+
+    @pytest.mark.fixed_client
+    def test_get_command_keys_reports_the_missing_default_node(self):
+        rc = self._cluster_without_a_default_node()
+
+        with pytest.raises(RedisClusterException, match="no default node") as excinfo:
+            rc._get_command_keys("GET", "foo")
+
+        # The command is named, and the key is not reported as missing.
+        assert "GET" in str(excinfo.value)
+        assert "Missing key" not in str(excinfo.value)
+
+    @pytest.mark.fixed_client
+    def test_a_keyed_command_raises_the_cluster_error(self):
+        rc = self._cluster_without_a_default_node()
+
+        # GET is answered by the static table as DEFAULT_KEYED, so it goes straight to
+        # determine_slot rather than through the fallback that guards the default node.
+        with pytest.raises(RedisClusterException, match="no default node"):
+            rc.execute_command("GET", "foo")
+
+
+class RecordingBackoff(AbstractBackoff):
+    """A backoff that returns ``step * failures`` and records every call."""
+
+    def __init__(self, step: float = 0.5):
+        self.step = step
+        self.computed = []
+        self.resets = 0
+
+    def reset(self):
+        self.resets += 1
+
+    def compute(self, failures: int) -> float:
+        self.computed.append(failures)
+        return self.step * failures
+
+
+class TestTopologyRefreshPacing:
+    """
+    Error-triggered topology refreshes run at most once per
+    _TOPOLOGY_REFRESH_MIN_INTERVAL_SECONDS, back off after failures as the retry
+    backoff says, and retries wait as long as the retry backoff says.
+    """
+
+    @staticmethod
+    def _nodes_manager(**nodes_manager_kwargs):
+        slots = [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003]]]
+        patcher, nm = TestNodesManager._refresh_with_cluster_slots(
+            [slots] * 10, **nodes_manager_kwargs
+        )
+        return patcher, nm
+
+    @pytest.mark.fixed_client
+    def test_refresh_is_due_after_the_interval(self):
+        patcher, nm = self._nodes_manager()
+        try:
+            nm._last_refresh_at = 100.0
+            with patch_monotonic("redis.cluster", 100.9):
+                assert nm._refresh_due() is False
+            with patch_monotonic("redis.cluster", 101.0):
+                assert nm._refresh_due() is True
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_refresh_is_due_after_the_configured_interval(self):
+        patcher, nm = self._nodes_manager(topology_refresh_min_interval=5.0)
+        try:
+            nm._last_refresh_at = 100.0
+            with patch_monotonic("redis.cluster", 104.9):
+                assert nm._refresh_due() is False
+            with patch_monotonic("redis.cluster", 105.0):
+                assert nm._refresh_due() is True
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_zero_interval_makes_every_refresh_due_at_once(self):
+        patcher, nm = self._nodes_manager(topology_refresh_min_interval=0)
+        try:
+            nm._last_refresh_at = 100.0
+            with patch_monotonic("redis.cluster", 100.0):
+                assert nm._refresh_due() is True
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_unset_interval_follows_the_module_default(self):
+        patcher, nm = self._nodes_manager()
+        try:
+            assert nm._topology_refresh_min_interval is None
+            nm._last_refresh_at = 100.0
+            with patch("redis.cluster._TOPOLOGY_REFRESH_MIN_INTERVAL_SECONDS", 3.0):
+                with patch_monotonic("redis.cluster", 102.9):
+                    assert nm._refresh_due() is False
+                with patch_monotonic("redis.cluster", 103.0):
+                    assert nm._refresh_due() is True
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_configured_interval_is_the_floor_of_the_failure_backoff(self):
+        patcher, nm = self._nodes_manager(topology_refresh_min_interval=0.5)
+        try:
+            nm._last_refresh_at = 100.0
+            nm._failed_refreshes = 3
+            # A longer backoff still wins over the configured interval
+            retry = Retry(RecordingBackoff(step=1.0), 3)
+            with patch_monotonic("redis.cluster", 102.9):
+                assert nm._refresh_due(retry) is False
+            with patch_monotonic("redis.cluster", 103.0):
+                assert nm._refresh_due(retry) is True
+
+            # A shorter one waits the configured interval
+            nm._refresh_due_at = None
+            short_retry = Retry(RecordingBackoff(step=0.1), 3)
+            nm._failed_refreshes = 1
+            with patch_monotonic("redis.cluster", 100.4):
+                assert nm._refresh_due(short_retry) is False
+            with patch_monotonic("redis.cluster", 100.5):
+                assert nm._refresh_due(short_retry) is True
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_cluster_client_hands_the_interval_to_its_nodes_manager(self):
+        r = get_mocked_redis_client(
+            host=default_host, port=default_port, topology_refresh_min_interval=2.5
+        )
+        assert r.nodes_manager._topology_refresh_min_interval == 2.5
+        # A pipeline shares the client's nodes manager, and so its interval
+        assert r.pipeline().nodes_manager is r.nodes_manager
+        assert (
+            get_mocked_redis_client(
+                host=default_host, port=default_port
+            ).nodes_manager._topology_refresh_min_interval
+            is None
+        )
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("interval", [-1, float("nan"), float("inf")])
+    def test_invalid_interval_is_rejected(self, interval):
+        with pytest.raises(RedisClusterException, match="must be a finite"):
+            RedisCluster(
+                host=default_host,
+                port=default_port,
+                topology_refresh_min_interval=interval,
+            )
+
+    @pytest.mark.fixed_client
+    def test_failed_refreshes_wait_as_long_as_the_retry_backoff_says(self):
+        patcher, nm = self._nodes_manager()
+        try:
+            backoff = RecordingBackoff(step=1.0)
+            retry = Retry(backoff, 3)
+            nm._last_refresh_at = 100.0
+            nm._failed_refreshes = 3
+            nm._refresh_due_at = None
+            with patch_monotonic("redis.cluster", 102.9):
+                assert nm._refresh_due(retry) is False
+            with patch_monotonic("redis.cluster", 103.0):
+                assert nm._refresh_due(retry) is True
+            # Computed once per refresh: a jittered backoff would otherwise
+            # give a new delay on every check
+            assert backoff.computed == [3]
+
+            # The minimum interval is the floor for a shorter backoff
+            short_retry = Retry(RecordingBackoff(step=0.1), 3)
+            nm._failed_refreshes = 1
+            nm._refresh_due_at = None
+            with patch_monotonic("redis.cluster", 100.9):
+                assert nm._refresh_due(short_retry) is False
+            with patch_monotonic("redis.cluster", 101.0):
+                assert nm._refresh_due(short_retry) is True
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_due_time_of_failed_refreshes_is_not_kept_after_a_success(self):
+        """
+        The due time computed after 3 failed refreshes must not hold back the
+        refresh after a successful one for the backoff instead of the minimum
+        interval.
+        """
+        patcher, nm = self._nodes_manager()
+        try:
+            retry = Retry(RecordingBackoff(step=10.0), 3)
+            nm._last_refresh_at = 100.0
+            nm._failed_refreshes = 3
+            nm._refresh_due_at = None
+            with patch_monotonic("redis.cluster", 101.0):
+                assert nm._refresh_due(retry) is False
+            assert nm._refresh_due_at == 130.0
+
+            with patch_monotonic("redis.cluster", 110.0):
+                nm.initialize()
+            assert nm._failed_refreshes == 0
+            with patch_monotonic("redis.cluster", 110.9):
+                assert nm._refresh_due(retry) is False
+            with patch_monotonic("redis.cluster", 111.0):
+                assert nm._refresh_due(retry) is True
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_retry_policy_without_a_backoff_gives_no_delay(self):
+        """
+        A duck-typed retry policy, such as an async-shaped one the async client
+        keeps as is, may have no backoff: retries are not delayed, and failed
+        refreshes wait only the minimum interval.
+        """
+
+        class DuckTypedRetry:
+            async def call_with_retry(self, do, fail):
+                return await do()
+
+            def get_retries(self):
+                return 3
+
+        retry = DuckTypedRetry()
+        assert RedisCluster._retry_backoff_delay(retry, 1) == 0
+        assert RedisCluster._retry_backoff_delay(retry, 2) == 0
+
+        patcher, nm = self._nodes_manager()
+        try:
+            nm._last_refresh_at = 100.0
+            nm._failed_refreshes = 3
+            nm._refresh_due_at = None
+            with patch_monotonic("redis.cluster", 100.9):
+                assert nm._refresh_due(retry) is False
+            with patch_monotonic("redis.cluster", 101.0):
+                assert nm._refresh_due(retry) is True
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_refresh_outcome_is_recorded(self):
+        before = [[0, 16383, ["127.0.0.1", 7000]]]
+        patcher, nm = TestNodesManager._refresh_with_cluster_slots([before, before])
+        try:
+            assert nm._failed_refreshes == 0
+            with patch.object(
+                Redis, "execute_command", side_effect=ConnectionError("down")
+            ):
+                with pytest.raises(RedisClusterUnreachableError) as unreachable:
+                    nm.initialize()
+            assert nm._failed_refreshes == 1
+            # Only the message is kept, not the error and the frames it refers to
+            assert nm._last_refresh_unreachable_args == unreachable.value.args
+            failed_at = nm._last_refresh_at
+
+            nm.initialize()
+            assert nm._failed_refreshes == 0
+            assert nm._last_refresh_at >= failed_at
+            assert nm._last_refresh_unreachable_args is None
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_interrupted_refresh_is_not_counted_but_waits_the_interval(self):
+        """
+        A refresh interrupted before it ended (a BaseException, such as a gevent
+        timeout) is not a failed refresh, but the next one still waits the
+        interval, so callers that keep timing out do not refresh back to back.
+        Its outcome is unknown, so it leaves no record of a refresh that
+        reached no node either.
+        """
+
+        class Interrupted(BaseException):
+            pass
+
+        patcher, nm = self._nodes_manager()
+        try:
+            nm._last_refresh_unreachable_args = ("down",)
+            with (
+                patch.object(Redis, "execute_command", side_effect=Interrupted()),
+                patch_monotonic("redis.cluster", 200.0),
+            ):
+                with pytest.raises(Interrupted):
+                    nm.initialize()
+            assert nm._failed_refreshes == 0
+            assert nm._last_refresh_at == 200.0
+            assert nm._last_refresh_unreachable_args is None
+            with patch_monotonic("redis.cluster", 200.9):
+                assert nm._refresh_due() is False
+            with patch_monotonic("redis.cluster", 201.0):
+                assert nm._refresh_due() is True
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_requested_refresh_is_kept_when_it_raises_another_error(self):
+        """
+        A requested refresh that raises an error other than a failed refresh
+        (for example a reply it cannot parse) raises it, and is still asked
+        for, still trying the failed node last.
+        """
+        patcher, nm = self._nodes_manager()
+        try:
+            nm._request_refresh(last_failed_node_name="127.0.0.1:7000")
+            nm._last_refresh_at = nm._refresh_due_at = None
+            with patch.object(
+                NodesManager,
+                "initialize",
+                autospec=True,
+                side_effect=ValueError("bad reply"),
+            ):
+                with pytest.raises(ValueError):
+                    nm._run_requested_refresh()
+            assert nm._refresh_requested is True
+            assert nm._requested_last_failed_node_name == "127.0.0.1:7000"
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_refresh_registers_a_snapshot_of_the_published_nodes(self):
+        """
+        The refresh registers the nodes it published from a snapshot: another
+        thread that moves a failed node to the end of the published cache
+        meanwhile, which pops it and inserts it again, cannot break it.
+        """
+        patcher, nm = self._nodes_manager()
+        try:
+            dispatch = nm._dispatch_pools_instantiated
+            registered = []
+
+            def dispatch_while_a_node_moves(nodes):
+                for node in nodes:
+                    # As another thread halfway through moving the node
+                    moved = nm.nodes_cache.pop(node.name)
+                    registered.append(node.name)
+                    nm.nodes_cache[node.name] = moved
+                dispatch(nodes)
+
+            with patch.object(
+                nm,
+                "_dispatch_pools_instantiated",
+                side_effect=dispatch_while_a_node_moves,
+            ):
+                nm.initialize()
+            assert sorted(registered) == sorted(nm.nodes_cache)
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_refresh_does_not_release_a_node_another_thread_is_moving(self):
+        """
+        The nodes a refresh releases are the ones missing from the topology it
+        published, taken under the lock: a node of that topology that another
+        thread is halfway through moving to the end of the published cache
+        (popped, not inserted again yet) while the removed nodes are released
+        keeps its connections.
+        """
+        patcher, nm = self._nodes_manager()
+        try:
+            release = nm._release_removed_nodes
+            moved = []
+
+            def release_while_a_node_moves(old_nodes_cache, new_node_names):
+                # As another thread that popped a node of the new topology and
+                # has not inserted it again yet
+                name = next(iter(nm.nodes_cache))
+                node = nm.nodes_cache.pop(name)
+                moved.append(node)
+                try:
+                    release(old_nodes_cache, new_node_names)
+                finally:
+                    nm.nodes_cache[name] = node
+
+            with (
+                patch.object(
+                    nm,
+                    "_release_removed_nodes",
+                    side_effect=release_while_a_node_moves,
+                ),
+                patch.object(NodesManager, "_free_pool_connections") as free,
+            ):
+                nm.initialize()
+            freed = [c.args[0] for c in free.call_args_list]
+            (node,) = moved
+            assert node.redis_connection.connection_pool not in freed
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_moving_a_failed_node_to_the_end_takes_the_lock(self):
+        """
+        The error paths of many threads move a failed node to the end of the
+        caches at once; each move runs under the lock a refresh publishes the
+        caches under.
+        """
+
+        class RecordingLock:
+            def __init__(self):
+                self._lock = threading.RLock()
+                self.entered = 0
+
+            def __enter__(self):
+                self.entered += 1
+                return self._lock.__enter__()
+
+            def __exit__(self, *exc_info):
+                return self._lock.__exit__(*exc_info)
+
+        patcher, nm = self._nodes_manager()
+        try:
+            nm._lock = RecordingLock()
+            nm.move_node_to_end_of_cached_nodes("127.0.0.1:7000")
+            assert nm._lock.entered == 1
+            assert list(nm.nodes_cache)[-1] == "127.0.0.1:7000"
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_requests_are_merged_and_run_once_when_due(self):
+        patcher, nm = self._nodes_manager()
+        try:
+            nm._last_refresh_at = nm._refresh_due_at = None
+            nm._request_refresh(
+                additional_startup_nodes_info=[("127.0.0.1", 7001)],
+                last_failed_node_name="127.0.0.1:7000",
+            )
+            nm._request_refresh(
+                additional_startup_nodes_info=[("127.0.0.1", 7002)],
+                disconnect_startup_nodes_pools=False,
+            )
+            with patch.object(NodesManager, "initialize", autospec=True) as init:
+                nm._run_requested_refresh()
+                nm._run_requested_refresh()
+
+            init.assert_called_once_with(
+                nm,
+                additional_startup_nodes_info=[
+                    ("127.0.0.1", 7001),
+                    ("127.0.0.1", 7002),
+                ],
+                disconnect_startup_nodes_pools=False,
+                last_failed_node_name="127.0.0.1:7000",
+            )
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_request_waits_while_not_due_and_is_dropped_after_a_newer_refresh(self):
+        patcher, nm = self._nodes_manager()
+        try:
+            nm._request_refresh()
+            with patch.object(NodesManager, "initialize", autospec=True) as init:
+                # The client was just created, so the interval has not passed
+                nm._run_requested_refresh()
+                init.assert_not_called()
+                assert nm._refresh_requested is True
+
+                # A refresh that completes after the request answers it
+                nm._epoch += 1
+                nm._last_refresh_at = nm._refresh_due_at = None
+                nm._run_requested_refresh()
+                init.assert_not_called()
+                assert nm._refresh_requested is False
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "error",
+        [
+            RedisClusterException("All slots are not covered"),
+            RedisClusterUnreachableError("down"),
+        ],
+    )
+    def test_requested_refresh_with_an_unusable_topology_keeps_the_current_one(
+        self, error
+    ):
+        """
+        A requested refresh that reaches no node, or whose nodes answer with a
+        topology that cannot replace the current one, does not fail the command
+        that runs it, and is asked for again with the same arguments.
+        """
+        patcher, nm = self._nodes_manager()
+        try:
+            nm._last_refresh_at = nm._refresh_due_at = None
+            nm._request_refresh(
+                additional_startup_nodes_info=[("127.0.0.1", 7001)],
+                last_failed_node_name="127.0.0.1:7000",
+                disconnect_startup_nodes_pools=False,
+            )
+            with patch.object(
+                NodesManager,
+                "initialize",
+                autospec=True,
+                side_effect=error,
+            ) as init:
+                nm._run_requested_refresh()
+
+            init.assert_called_once()
+            assert nm._refresh_requested is True
+            assert nm._requested_additional_startup_nodes == [("127.0.0.1", 7001)]
+            assert nm._requested_last_failed_node_name == "127.0.0.1:7000"
+            assert nm._requested_disconnect_startup_nodes_pools is False
+        finally:
+            patcher.stop()
+
+    @staticmethod
+    def _failing_then_ok(failures):
+        calls = []
+
+        def execute_command(target_node, *args, **kwargs):
+            calls.append(target_node.name)
+            if len(calls) <= failures:
+                raise ConnectionError("down")
+            return b"value"
+
+        return execute_command, calls
+
+    @staticmethod
+    def _checkout_failing_then_ok(failures, error_class=ConnectionError):
+        """
+        Patch the connection checkout to fail ``failures`` times with
+        ``error_class`` (a connection error by default), then hand out a
+        connection whose reply is b"value".
+        """
+        calls = []
+
+        def get_connection(redis_node):
+            calls.append(redis_node)
+            if len(calls) <= failures:
+                raise error_class("down")
+            return Mock()
+
+        return (
+            patch("redis.cluster.get_connection", side_effect=get_connection),
+            patch.object(Redis, "parse_response", return_value=b"value"),
+            calls,
+        )
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_connection_error_refreshes_before_the_next_attempt_when_due(self):
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        rc.nodes_manager._last_refresh_at = rc.nodes_manager._refresh_due_at = None
+        checkout, parse, calls = self._checkout_failing_then_ok(1)
+        with (
+            checkout,
+            parse,
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+        ):
+            assert rc.get("foo") == b"value"
+
+        assert len(calls) == 2
+        init.assert_called_once()
+        assert init.call_args.kwargs["last_failed_node_name"] is not None
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_refresh_not_due_runs_on_the_next_command_once_due(self):
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        checkout, parse, calls = self._checkout_failing_then_ok(1)
+        with (
+            checkout,
+            parse,
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+        ):
+            # The client was just created: the retry goes out without a refresh
+            assert rc.get("foo") == b"value"
+            init.assert_not_called()
+            assert rc.nodes_manager._refresh_requested is True
+
+            # Once due, the next command runs the requested refresh first,
+            # even though it does not fail itself
+            rc.nodes_manager._last_refresh_at = rc.nodes_manager._refresh_due_at = None
+            assert rc.get("foo") == b"value"
+            init.assert_called_once()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("pipeline", [False, True])
+    @pytest.mark.parametrize("until_due", [0.4, 5.0])
+    def test_connection_error_retry_does_not_wait_for_a_refresh_not_due(
+        self, until_due, pipeline
+    ):
+        """
+        With no refresh running, a command or pipeline retried after a
+        connection error waits only as the retry backoff says, however long
+        the refresh the error asked for takes to be due.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            retry=Retry(RecordingBackoff(step=0.001), 3),
+        )
+        checkout, parse, calls = self._checkout_failing_then_ok(1)
+        with (
+            checkout,
+            parse,
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+            patch_monotonic("redis.cluster", 100.0),
+            patch("redis.cluster.time.sleep") as sleep,
+        ):
+            rc.nodes_manager._refresh_due_at = 100.0 + until_due
+            if pipeline:
+                assert rc.pipeline().get("foo").execute() == [b"value"]
+            else:
+                assert rc.get("foo") == b"value"
+
+        assert len(calls) == 2
+        assert [c.args[0] for c in sleep.call_args_list] == [0.001]
+        # The clock stands still, so the refresh is not due yet
+        init.assert_not_called()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "error_class, target_nodes, waits",
+        [
+            # A command for a key goes to the node of its slot again
+            (ConnectionError, None, True),
+            # A timeout does not show a topology change
+            (TimeoutError, None, False),
+            # A keyless command goes to a random primary
+            (ConnectionError, RedisCluster.RANDOM, False),
+            # The default node is replaced after the failure
+            (ConnectionError, RedisCluster.DEFAULT_NODE, False),
+        ],
+    )
+    def test_retry_waits_for_a_running_refresh_only_when_it_goes_to_the_same_node(
+        self, error_class, target_nodes, waits
+    ):
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            retry=Retry(RecordingBackoff(step=0.001), 3),
+        )
+        kwargs = {} if target_nodes is None else {"target_nodes": target_nodes}
+        checkout, parse, calls = self._checkout_failing_then_ok(1, error_class)
+        with (
+            checkout,
+            parse,
+            patch.object(NodesManager, "initialize", autospec=True),
+            patch.object(
+                NodesManager, "_wait_for_running_refresh", autospec=True
+            ) as wait,
+            patch_monotonic("redis.cluster", 100.0),
+            patch("redis.cluster.time.sleep") as sleep,
+        ):
+            rc.nodes_manager._refresh_due_at = 105.0
+            assert rc.execute_command("GET", "foo", **kwargs) == b"value"
+
+        assert len(calls) == 2
+        assert wait.call_count == (1 if waits else 0)
+        assert [c.args[0] for c in sleep.call_args_list] == [0.001]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "strategy, same_node",
+        [
+            # The primary and its replica in turn
+            (LoadBalancingStrategy.ROUND_ROBIN, False),
+            # The only replica of the shard, again
+            (LoadBalancingStrategy.ROUND_ROBIN_REPLICAS, True),
+            (LoadBalancingStrategy.RANDOM_REPLICA, True),
+        ],
+    )
+    def test_replica_read_retry_waits_when_it_goes_to_the_same_node(
+        self, strategy, same_node
+    ):
+        """
+        A read from replicas waits for a running refresh only when its
+        strategy sends the retry to the node that failed: one sent only to
+        replicas gets the only replica of the shard again.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            retry=Retry(RecordingBackoff(step=0.001), 3),
+            load_balancing_strategy=strategy,
+        )
+        checkout, parse, calls = self._checkout_failing_then_ok(1)
+        with (
+            checkout,
+            parse,
+            patch.object(NodesManager, "initialize", autospec=True),
+            patch.object(
+                NodesManager, "_wait_for_running_refresh", autospec=True
+            ) as wait,
+            patch_monotonic("redis.cluster", 100.0),
+            patch("redis.cluster.time.sleep") as sleep,
+        ):
+            rc.nodes_manager._refresh_due_at = 105.0
+            assert rc.get("foo") == b"value"
+
+        assert len(calls) == 2
+        assert (calls[0] is calls[1]) is same_node
+        assert wait.call_count == (1 if same_node else 0)
+        assert [c.args[0] for c in sleep.call_args_list] == [0.001]
+
+    @pytest.mark.fixed_client
+    def test_retry_after_an_error_before_routing_does_not_wait(self):
+        """
+        An attempt that fails before it reaches its node tells nothing about
+        the node, so its retry does not wait for a running refresh.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            retry=Retry(RecordingBackoff(step=0.001), 3),
+        )
+        determine_nodes = RedisCluster._determine_nodes
+        lookups = []
+
+        def failing_determine_nodes(self, *args, **kwargs):
+            lookups.append(args[0])
+            if len(lookups) == 1:
+                raise ConnectionError("down")
+            return determine_nodes(self, *args, **kwargs)
+
+        checkout, parse, calls = self._checkout_failing_then_ok(0)
+        with (
+            checkout,
+            parse,
+            patch.object(
+                RedisCluster,
+                "_determine_nodes",
+                autospec=True,
+                side_effect=failing_determine_nodes,
+            ),
+            patch.object(
+                NodesManager, "_wait_for_running_refresh", autospec=True
+            ) as wait,
+            patch_monotonic("redis.cluster", 100.0),
+            patch("redis.cluster.time.sleep") as sleep,
+        ):
+            rc.nodes_manager._refresh_due_at = 105.0
+            assert rc.get("foo") == b"value"
+
+        assert lookups == ["GET", "GET"]
+        wait.assert_not_called()
+        assert [c.args[0] for c in sleep.call_args_list] == [0.001]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("pipeline", [False, True])
+    def test_retry_of_an_error_sent_elsewhere_does_not_wait(self, pipeline):
+        """
+        A connection error that says its retry goes to another node, as a
+        failed key lookup does, does not wait for a running refresh, from a
+        command or a pipeline.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            retry=Retry(RecordingBackoff(step=0.001), 2),
+        )
+
+        def sent_elsewhere(message):
+            error = ConnectionError(message)
+            error.retry_goes_elsewhere = True
+            return error
+
+        checkout, parse, calls = self._checkout_failing_then_ok(1, sent_elsewhere)
+        with (
+            checkout,
+            parse,
+            patch.object(NodesManager, "initialize", autospec=True),
+            patch.object(
+                NodesManager, "_wait_for_running_refresh", autospec=True
+            ) as wait,
+            patch_monotonic("redis.cluster", 100.0),
+            patch("redis.cluster.time.sleep") as sleep,
+        ):
+            rc.nodes_manager._refresh_due_at = 105.0
+            if pipeline:
+                assert rc.pipeline().get("foo").execute() == [b"value"]
+            else:
+                assert rc.get("foo") == b"value"
+
+        assert len(calls) == 2
+        wait.assert_not_called()
+        assert [c.args[0] for c in sleep.call_args_list] == [0.001]
+
+    @pytest.mark.fixed_client
+    def test_key_lookup_failure_marks_the_retry_as_going_elsewhere(self):
+        """
+        A failed lookup of a command's keys replaces the node asked, so the
+        retry of the command does not wait for the refresh.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        failed_node = rc.get_default_node()
+        with (
+            patch.object(
+                rc.commands_parser, "get_keys", side_effect=ConnectionError("down")
+            ),
+            pytest.raises(ConnectionError) as e,
+        ):
+            rc._get_command_keys("XREAD", "STREAMS", "s", "0")
+
+        assert e.value.retry_goes_elsewhere is True
+        assert rc.get_default_node() != failed_node
+
+    @pytest.mark.parametrize(
+        "request_policy, nodes_flag, reads_from_replicas, strategy, same_node",
+        [
+            (RequestPolicy.DEFAULT_KEYED, None, False, None, True),
+            (RequestPolicy.MULTI_SHARD, None, False, None, True),
+            # A read that may go to the primary as well rotates through the
+            # nodes of the shard
+            (RequestPolicy.DEFAULT_KEYED, None, True, None, False),
+            (
+                RequestPolicy.DEFAULT_KEYED,
+                None,
+                True,
+                LoadBalancingStrategy.ROUND_ROBIN,
+                False,
+            ),
+            (
+                RequestPolicy.MULTI_SHARD,
+                None,
+                True,
+                LoadBalancingStrategy.RANDOM,
+                False,
+            ),
+            # One sent only to replicas gets the only replica again
+            (
+                RequestPolicy.DEFAULT_KEYED,
+                None,
+                True,
+                LoadBalancingStrategy.ROUND_ROBIN_REPLICAS,
+                True,
+            ),
+            (
+                RequestPolicy.DEFAULT_KEYED,
+                None,
+                True,
+                LoadBalancingStrategy.RANDOM_REPLICA,
+                True,
+            ),
+            # A command that is not replica safe goes to the primary
+            (
+                RequestPolicy.DEFAULT_KEYED,
+                None,
+                False,
+                LoadBalancingStrategy.ROUND_ROBIN,
+                True,
+            ),
+            (RequestPolicy.ALL_SHARDS, None, False, None, True),
+            (RequestPolicy.ALL_NODES, None, True, None, True),
+            (RequestPolicy.ALL_REPLICAS, None, True, None, True),
+            (RequestPolicy.DEFAULT_KEYLESS, None, False, None, False),
+            (RequestPolicy.DEFAULT_NODE, None, False, None, False),
+            # FT.CURSOR goes to the nodes of its FT.AGGREGATE whatever the
+            # slot map says
+            (RequestPolicy.SPECIAL, None, False, None, False),
+            # A nodes flag routes in place of the command's own policy
+            (RequestPolicy.DEFAULT_KEYED, RedisCluster.RANDOM, False, None, False),
+            (RequestPolicy.DEFAULT_KEYLESS, RedisCluster.PRIMARIES, False, None, True),
+        ],
+    )
+    def test_retry_goes_to_same_node(
+        self, request_policy, nodes_flag, reads_from_replicas, strategy, same_node
+    ):
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, load_balancing_strategy=strategy
+        )
+        assert (
+            rc._retry_goes_to_same_node(request_policy, nodes_flag, reads_from_replicas)
+            is same_node
+        )
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "error_class, waits", [(ConnectionError, True), (TimeoutError, False)]
+    )
+    def test_retry_waits_for_a_refresh_running_on_another_thread(
+        self, error_class, waits
+    ):
+        """
+        The retry after a connection error waits for the topology refresh
+        another thread is running, such as the one SMIGRATED runs through the
+        nodes manager, and routes by the slot map it brings. A timeout keeps
+        the backoff.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 3)
+        )
+        nm = rc.nodes_manager
+        refreshing = threading.Event()
+        refreshed = threading.Event()
+        events = []
+
+        def cluster_slots(*args, **kwargs):
+            assert args[0] == "CLUSTER SLOTS"
+            refreshing.set()
+            refreshed.wait(5)
+            events.append("refreshed")
+            return default_cluster_slots
+
+        def execute_command(target_node, *args, **kwargs):
+            events.append("attempt")
+            if len(events) == 1:
+                threading.Timer(0.1, refreshed.set).start()
+                raise error_class("down")
+            return b"value"
+
+        with patch.object(Redis, "execute_command", side_effect=cluster_slots):
+            refresher = threading.Thread(target=nm.initialize)
+            refresher.start()
+            try:
+                assert refreshing.wait(5)
+                with patch.object(
+                    RedisCluster, "_execute_command", side_effect=execute_command
+                ):
+                    assert rc.get("foo") == b"value"
+            finally:
+                refreshed.set()
+                refresher.join(5)
+
+        if waits:
+            assert events == ["attempt", "refreshed", "attempt"]
+        else:
+            assert events[:2] == ["attempt", "attempt"]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "running, min_interval, waits",
+        [
+            (False, None, False),
+            # An interval of 0 turns the wait off
+            (True, 0, False),
+            (True, None, True),
+            (True, 0.25, True),
+        ],
+    )
+    def test_wait_for_running_refresh_is_bounded_by_the_interval(
+        self, running, min_interval, waits
+    ):
+        patcher, nm = self._nodes_manager(topology_refresh_min_interval=min_interval)
+        try:
+            refreshes_done = Mock()
+            nm._refreshes_done = refreshes_done if running else None
+
+            nm._wait_for_running_refresh()
+
+            if waits:
+                refreshes_done.wait.assert_called_once_with(
+                    1.0 if min_interval is None else min_interval
+                )
+            else:
+                refreshes_done.wait.assert_not_called()
+        finally:
+            nm._refreshes_done = None
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_running_refreshes_end_when_the_last_one_ends(self):
+        """
+        Refreshes that overlap count as running until the last of them ends,
+        which wakes every retry waiting for them at once.
+        """
+        patcher, nm = self._nodes_manager()
+        try:
+            with nm._counting_running_refresh():
+                refreshes_done = nm._refreshes_done
+                with nm._counting_running_refresh():
+                    assert nm._refreshes_done is refreshes_done
+                    assert nm._running_refreshes == 2
+                assert not refreshes_done.is_set()
+            assert refreshes_done.is_set()
+            assert nm._refreshes_done is None
+            assert nm._running_refreshes == 0
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_wait_for_a_claimed_refresh_before_initialize_starts(self):
+        """
+        A requested refresh counts as running from the moment a thread takes
+        it, before initialize marks it as running: the retry waits for it.
+        """
+        patcher, nm = self._nodes_manager()
+        events = []
+        claimed = threading.Event()
+        release = threading.Event()
+
+        def initialize(self, **kwargs):
+            claimed.set()
+            release.wait(5)
+            events.append("refreshed")
+
+        try:
+            nm._last_refresh_at = nm._refresh_due_at = None
+            nm._request_refresh()
+            with patch.object(
+                NodesManager, "initialize", autospec=True, side_effect=initialize
+            ):
+                refresher = threading.Thread(target=nm._run_requested_refresh)
+                refresher.start()
+                try:
+                    assert claimed.wait(5)
+                    # initialize has not counted the refresh as running
+                    assert nm._running_refreshes == 1
+                    threading.Timer(0.1, release.set).start()
+                    nm._wait_for_running_refresh()
+                    events.append("retried")
+                finally:
+                    release.set()
+                    refresher.join(5)
+
+            assert events == ["refreshed", "retried"]
+            assert nm._refreshes_done is None
+            assert nm._running_refreshes == 0
+        finally:
+            patcher.stop()
+
+    @staticmethod
+    def _readonly():
+        return ReadOnlyError("You can't write against a read only replica.")
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize("due", [True, False])
+    def test_readonly_from_a_primary_asks_for_a_refresh_and_is_retried(self, due):
+        """
+        Only a replica answers READONLY, so a node cached as a primary that
+        does was demoted by a failover. A command without keys gets no MOVED to
+        learn that from: the error asks for a topology refresh, which the retry
+        of the command runs once due.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        nm = rc.nodes_manager
+        if due:
+            nm._last_refresh_at = nm._refresh_due_at = None
+        # The first primary answers READONLY, then every primary answers
+        replies = [self._readonly()] + [b"OK"] * len(rc.get_primaries())
+        with (
+            patch("redis.cluster.get_connection", return_value=Mock()),
+            patch.object(Redis, "parse_response", side_effect=replies) as parse,
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+        ):
+            rc.execute_command("FLUSHALL")
+
+        assert parse.call_count == len(replies)
+        if due:
+            init.assert_called_once()
+            assert nm._refresh_requested is False
+        else:
+            init.assert_not_called()
+            assert nm._refresh_requested is True
+
+    @pytest.mark.fixed_client
+    def test_readonly_from_a_primary_is_raised_once_out_of_retries(self):
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 2)
+        )
+        with (
+            patch("redis.cluster.get_connection", return_value=Mock()),
+            patch.object(
+                Redis, "parse_response", side_effect=self._readonly()
+            ) as parse,
+        ):
+            with pytest.raises(ReadOnlyError):
+                rc.execute_command("FLUSHALL")
+
+        assert parse.call_count == 3
+        assert rc.nodes_manager._refresh_requested is True
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("pipeline", [False, True], ids=["command", "pipeline"])
+    def test_readonly_from_a_replica_is_raised_at_once(self, pipeline):
+        """
+        A write sent to a replica, here by a nodes flag, is answered READONLY
+        whatever the topology is: no refresh is asked for, and it is not retried.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        replicas = len(rc.get_replicas())
+        with (
+            patch("redis.cluster.get_connection", return_value=Mock()),
+            patch.object(
+                Redis, "parse_response", side_effect=self._readonly()
+            ) as parse,
+        ):
+            with pytest.raises(ReadOnlyError):
+                if pipeline:
+                    pipe = rc.pipeline()
+                    pipe.execute_command("FLUSHALL", target_nodes=RedisCluster.REPLICAS)
+                    pipe.execute()
+                else:
+                    rc.execute_command("FLUSHALL", target_nodes=RedisCluster.REPLICAS)
+
+        # The pipeline reads every replica it wrote to; the command stops at
+        # the first error
+        assert parse.call_count == (replicas if pipeline else 1)
+        assert rc.nodes_manager._refresh_requested is False
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_pipeline_readonly_from_a_primary_asks_for_a_refresh_and_is_retried(self):
+        """
+        A pipeline retries a READONLY reply of a node cached as a primary as a
+        command does, after the refresh it asked for, and resends only the
+        command that got it.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        replies = [b"value", self._readonly(), b"OK"]
+        with (
+            patch("redis.cluster.get_connection", return_value=Mock()),
+            patch.object(Redis, "parse_response", side_effect=replies) as parse,
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+        ):
+            pipe = rc.pipeline()
+            pipe.get("foo")
+            pipe.execute_command("FT.CREATE", "idx", "SCHEMA", "t", "TEXT")
+            assert pipe.execute() == [b"value", b"OK"]
+
+        assert parse.call_count == len(replies)
+        init.assert_called_once()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize("commands", [1, 3])
+    def test_pipeline_readonly_from_primaries_asks_for_one_refresh(self, commands):
+        """
+        However many READONLY replies of nodes cached as primaries an attempt
+        reads, it asks for one topology refresh, and the retry for one more.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        replies = [self._readonly()] * commands + [b"OK"] * commands
+        with (
+            patch("redis.cluster.get_connection", return_value=Mock()),
+            patch.object(Redis, "parse_response", side_effect=replies),
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+            patch.object(
+                nm, "_request_refresh", wraps=nm._request_refresh
+            ) as request_refresh,
+        ):
+            pipe = rc.pipeline()
+            for i in range(commands):
+                pipe.execute_command("FT.CREATE", f"idx{i}", "SCHEMA", "t", "TEXT")
+            assert pipe.execute() == [b"OK"] * commands
+
+        assert request_refresh.call_count == 2
+        init.assert_called_once()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize("raise_on_error", [True, False])
+    def test_pipeline_readonly_from_the_default_node_replaces_it(self, raise_on_error):
+        """
+        A pipeline that reads a READONLY of the default node replaces the node at
+        once, as a command does, without waiting for the refresh: a retry goes to
+        another primary, and so do the default-node commands that follow.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        demoted = rc.get_default_node()
+        demoted_redis = rc.get_redis_connection(demoted)
+
+        def parse_response(redis, connection, command_name, **options):
+            if redis is demoted_redis:
+                raise self._readonly()
+            return b"OK"
+
+        with (
+            patch("redis.cluster.get_connection", return_value=Mock()),
+            patch.object(
+                Redis, "parse_response", autospec=True, side_effect=parse_response
+            ),
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+        ):
+            pipe = rc.pipeline()
+            pipe.execute_command(
+                "FT.CREATE",
+                "idx",
+                "SCHEMA",
+                "t",
+                "TEXT",
+                target_nodes=RedisCluster.DEFAULT_NODE,
+            )
+            result = pipe.execute(raise_on_error=raise_on_error)
+
+        # The refresh it asked for is not due yet
+        init.assert_not_called()
+        assert rc.get_default_node() != demoted
+        if raise_on_error:
+            assert result == [b"OK"]
+        else:
+            assert isinstance(result[0], ReadOnlyError)
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize("retried_with", [None, "GET"])
+    def test_pipeline_readonly_from_a_named_primary_is_not_rerouted(self, retried_with):
+        """
+        A command sent to a node the caller named is not retried on READONLY,
+        as a command with target nodes is not, and an attempt retried for
+        another command sends it to the same node again: routed by its own
+        policy, a FLUSHALL would run on every primary.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        target = rc.get_redis_connection(rc.get_primaries()[0])
+        sent = []
+
+        def parse_response(redis, connection, command_name, **options):
+            sent.append((command_name, redis))
+            if command_name == "FLUSHALL" or sent.count((command_name, redis)) == 1:
+                raise self._readonly()
+            return b"OK"
+
+        with (
+            patch("redis.cluster.get_connection", return_value=Mock()),
+            patch.object(
+                Redis, "parse_response", autospec=True, side_effect=parse_response
+            ),
+            patch.object(NodesManager, "initialize", autospec=True),
+        ):
+            pipe = rc.pipeline()
+            if retried_with:
+                pipe.execute_command(retried_with, "foo")
+            pipe.execute_command("FLUSHALL", target_nodes=rc.get_primaries()[0])
+            with pytest.raises(ReadOnlyError):
+                pipe.execute()
+
+        flushed = [redis for name, redis in sent if name == "FLUSHALL"]
+        assert flushed == [target] * (2 if retried_with else 1)
+        assert nm._refresh_requested is True
+
+    # What a primary that turns into a replica answers its blocked clients
+    UNBLOCKED_BY_FAILOVER = (
+        "UNBLOCKED force unblock from blocking operation, "
+        "instance state changed (master -> replica?)"
+    )
+
+    @staticmethod
+    def _new_connection_each_checkout():
+        """
+        Patch ``get_connection`` to hand out a new mocked connection on every
+        checkout, and return the patch and the connections it handed out.
+        """
+        connections = []
+
+        def get_connection(redis_node, *args, **options):
+            connections.append(Mock())
+            return connections[-1]
+
+        return (
+            patch("redis.cluster.get_connection", side_effect=get_connection),
+            connections,
+        )
+
+    @staticmethod
+    def _assert_closed_for_unblocked(connection):
+        """
+        :connection: was disconnected once, with the UNBLOCKED error as the
+        reason, so the close is recorded as one an error caused.
+        """
+        connection.disconnect.assert_called_once()
+        error = connection.disconnect.call_args.kwargs["error"]
+        assert isinstance(error, ResponseError)
+        assert "UNBLOCKED" in str(error)
+
+    @staticmethod
+    def _blpop_client(**kwargs):
+        """
+        A mocked client whose commands parser also knows the keys of BLPOP.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port, **kwargs)
+        rc.commands_parser.commands["blpop"] = {
+            "name": "blpop",
+            "arity": -3,
+            "flags": ["write", "blocking"],
+            "first_key_pos": 1,
+            "last_key_pos": -2,
+            "step_count": 1,
+        }
+        return rc
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_unblocked_from_a_primary_asks_for_a_refresh_and_is_retried(self):
+        """
+        A primary that turns into a replica answers UNBLOCKED to every client
+        blocked on it and closes their connections. Nothing was popped, so the
+        command asks for a topology refresh and is retried, and the connection
+        that got the error is disconnected instead of being reused.
+        """
+        rc = self._blpop_client()
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        checkout, connections = self._new_connection_each_checkout()
+        replies = [ResponseError(self.UNBLOCKED_BY_FAILOVER), [b"foo", b"bar"]]
+        with (
+            checkout,
+            patch.object(Redis, "parse_response", side_effect=replies) as parse,
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+        ):
+            assert rc.execute_command("BLPOP", "foo", 0) == [b"foo", b"bar"]
+
+        assert parse.call_count == len(replies)
+        init.assert_called_once()
+        assert [c.disconnect.call_count for c in connections] == [1, 0]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("pipeline", [False, True], ids=["command", "pipeline"])
+    @pytest.mark.parametrize(
+        "message, named_target",
+        [
+            (UNBLOCKED_BY_FAILOVER, True),
+            ("UNBLOCKED client unblocked via CLIENT UNBLOCK", False),
+            ("ERR some other error", False),
+        ],
+        ids=["unblocked-with-a-named-target", "client-unblock", "other-error"],
+    )
+    def test_unblocked_with_a_named_target_or_another_error_is_raised_at_once(
+        self, pipeline, message, named_target
+    ):
+        """
+        A command sent to a node the caller named is never retried, so its
+        UNBLOCKED is raised, but the connection the server closed is
+        disconnected and a refresh is asked for. CLIENT UNBLOCK ... ERROR, which
+        keeps the connection open, and any other error are raised as before.
+        """
+        rc = self._blpop_client()
+        targets = {"target_nodes": rc.get_replicas()[0]} if named_target else {}
+        checkout, connections = self._new_connection_each_checkout()
+        with (
+            checkout,
+            patch.object(
+                Redis, "parse_response", side_effect=ResponseError(message)
+            ) as parse,
+        ):
+            with pytest.raises(ResponseError, match=message.split(" ")[0]):
+                if pipeline:
+                    pipe = rc.pipeline()
+                    pipe.execute_command("BLPOP", "foo", 0, **targets)
+                    pipe.execute()
+                else:
+                    rc.execute_command("BLPOP", "foo", 0, **targets)
+
+        assert parse.call_count == 1
+        closed = message == self.UNBLOCKED_BY_FAILOVER
+        assert rc.nodes_manager._refresh_requested is closed
+        assert [c.disconnect.call_count for c in connections] == [int(closed)]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("pipeline", [False, True], ids=["command", "pipeline"])
+    @pytest.mark.parametrize(
+        "command", [("WAIT", 1, 0), ("WAITAOF", 1, 1, 0)], ids=["wait", "waitaof"]
+    )
+    def test_wait_unblocked_asks_for_a_refresh_and_is_not_retried(
+        self, pipeline, command
+    ):
+        """
+        WAIT and WAITAOF ask about the earlier writes of their own connection.
+        A retry would run on another connection and report them as replicated,
+        so their UNBLOCKED is raised. The refresh is still asked for and the
+        connection the server closed is still disconnected.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        checkout, connections = self._new_connection_each_checkout()
+        with (
+            checkout,
+            patch.object(
+                Redis,
+                "parse_response",
+                side_effect=ResponseError(self.UNBLOCKED_BY_FAILOVER),
+            ) as parse,
+        ):
+            with pytest.raises(ResponseError, match="UNBLOCKED"):
+                if pipeline:
+                    pipe = rc.pipeline()
+                    pipe.execute_command(*command)
+                    pipe.execute()
+                else:
+                    rc.execute_command(*command)
+
+        assert parse.call_count == 1
+        assert rc.nodes_manager._refresh_requested is True
+        assert [c.disconnect.call_count for c in connections] == [1]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_unblocked_from_a_replica_asks_for_a_refresh_and_is_retried(self):
+        """
+        A replica that is moved to a new primary answers UNBLOCKED to the
+        clients blocked on it as well. A read that was routed to it is retried
+        like a command a demoted primary unblocked.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            load_balancing_strategy=LoadBalancingStrategy.ROUND_ROBIN_REPLICAS,
+        )
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        asked = []
+
+        def get_connection(redis_node, *args, **options):
+            asked.append(redis_node)
+            return Mock()
+
+        replies = [ResponseError(self.UNBLOCKED_BY_FAILOVER), b"value"]
+        with (
+            patch("redis.cluster.get_connection", side_effect=get_connection),
+            patch.object(Redis, "parse_response", side_effect=replies) as parse,
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+        ):
+            assert rc.get("foo") == b"value"
+
+        assert parse.call_count == len(replies)
+        init.assert_called_once()
+        replicas = [rc.get_redis_connection(node) for node in rc.get_replicas()]
+        assert asked[0] in replicas
+
+    @pytest.mark.fixed_client
+    def test_unblocked_shows_a_failover_from_a_primary_and_from_a_replica(self):
+        """
+        A replica that is moved to a new primary answers UNBLOCKED to its
+        blocked clients too, so the reply counts whatever the node is cached
+        as. READONLY counts only from a node cached as a primary.
+        """
+        primary = ClusterNode(default_host, 7000, PRIMARY)
+        replica = ClusterNode(default_host, 7003, REPLICA)
+        unblocked = ResponseError(self.UNBLOCKED_BY_FAILOVER)
+        assert _shows_failover(unblocked, primary) is True
+        assert _shows_failover(unblocked, replica) is True
+        assert _shows_failover(ReadOnlyError("READONLY"), primary) is True
+        assert _shows_failover(ReadOnlyError("READONLY"), replica) is False
+        assert _shows_failover(ResponseError("ERR other"), primary) is False
+
+    @pytest.mark.fixed_client
+    def test_unblocked_is_not_retried_when_retries_are_disabled(self):
+        """
+        The UNBLOCKED reply is retried within the limits of ``retry``. With no
+        retries allowed the command is sent once and its error is raised.
+        """
+        rc = self._blpop_client(retry=Retry(NoBackoff(), 0))
+        checkout, connections = self._new_connection_each_checkout()
+        with (
+            checkout,
+            patch.object(
+                Redis,
+                "parse_response",
+                side_effect=ResponseError(self.UNBLOCKED_BY_FAILOVER),
+            ) as parse,
+        ):
+            with pytest.raises(ResponseError, match="UNBLOCKED"):
+                rc.execute_command("BLPOP", "foo", 0)
+
+        assert parse.call_count == 1
+        assert rc.nodes_manager._refresh_requested is True
+        assert [c.disconnect.call_count for c in connections] == [1]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "command_name, resent",
+        [
+            ("BLPOP", True),
+            ("WAIT", False),
+            ("waitaof", False),
+            (b"WAIT", False),
+            (b"waitaof", False),
+        ],
+    )
+    def test_wait_is_not_resent_whatever_the_form_of_its_name(
+        self, command_name, resent
+    ):
+        """
+        A command name can be passed as bytes and in any case. WAIT and WAITAOF
+        are not sent again after a failover in any of these forms.
+        """
+        assert _can_be_resent_after_failover(command_name) is resent
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("raise_on_error", [True, False])
+    def test_pipeline_unblocked_asks_for_a_refresh_and_is_not_retried(
+        self, raise_on_error
+    ):
+        """
+        A pipeline does not retry an UNBLOCKED reply. The command keeps the
+        error as its result, which ``raise_on_error`` raises. The pipeline asks
+        for a topology refresh and disconnects only the connection the server
+        closed.
+        """
+        rc = self._blpop_client()
+        checkout, connections = self._new_connection_each_checkout()
+        unblocked = []
+        sent = []
+
+        def parse_response(redis, connection, command_name, **options):
+            sent.append(command_name)
+            if command_name == "GET":
+                return b"value"
+            unblocked.append(connection)
+            raise ResponseError(self.UNBLOCKED_BY_FAILOVER)
+
+        with (
+            checkout,
+            patch.object(
+                Redis, "parse_response", autospec=True, side_effect=parse_response
+            ),
+        ):
+            pipe = rc.pipeline()
+            pipe.get("foo")
+            pipe.execute_command("BLPOP", "bar", 0)
+            if raise_on_error:
+                with pytest.raises(ResponseError, match="UNBLOCKED"):
+                    pipe.execute()
+            else:
+                result = pipe.execute(raise_on_error=False)
+                assert result[0] == b"value"
+                assert isinstance(result[1], ResponseError)
+                assert "UNBLOCKED" in str(result[1])
+
+        assert sent == ["GET", "BLPOP"]
+        assert rc.nodes_manager._refresh_requested is True
+        assert [c for c in connections if c.disconnect.called] == unblocked
+        self._assert_closed_for_unblocked(unblocked[0])
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize("raise_on_error", [True, False])
+    def test_pipeline_unblocked_followed_by_commands_resends_those_of_its_node(
+        self, raise_on_error
+    ):
+        """
+        The server closes the connection after an UNBLOCKED reply, so reading
+        the reply of a command the pipeline sent after it fails with a
+        connection error. That path is intentionally left as it was: the
+        pipeline sends all commands of that node again, one at a time, the
+        blocking command included.
+        """
+        rc = self._blpop_client()
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        node = rc.get_default_node()
+        key = next(
+            k for k in ("foo", "bar", "baz", "qux") if rc.get_node_from_key(k) == node
+        )
+        checkout, _ = self._new_connection_each_checkout()
+        closed = []
+        sent = []
+
+        def parse_response(redis, connection, command_name, **options):
+            if connection in closed:
+                raise ConnectionError("Connection closed by server.")
+            sent.append(command_name)
+            if command_name == "BLPOP":
+                if not closed:
+                    closed.append(connection)
+                    raise ResponseError(self.UNBLOCKED_BY_FAILOVER)
+                return [key.encode(), b"x"]
+            return b"value"
+
+        with (
+            checkout,
+            patch.object(
+                Redis, "parse_response", autospec=True, side_effect=parse_response
+            ),
+            patch.object(NodesManager, "initialize", autospec=True),
+        ):
+            pipe = rc.pipeline()
+            pipe.get(key)
+            pipe.execute_command("BLPOP", key, 0)
+            pipe.get(key)
+            assert pipe.execute(raise_on_error=raise_on_error) == [
+                b"value",
+                [key.encode(), b"x"],
+                b"value",
+            ]
+
+        assert sent == ["GET", "BLPOP", "GET", "BLPOP", "GET"]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("error", [ClusterDownError("down"), SlotNotCoveredError()])
+    def test_cluster_down_refreshes_at_once_and_raises_a_failed_refresh(self, error):
+        """
+        A CLUSTERDOWN or an uncovered slot refreshes the topology at once, also
+        when an error-triggered refresh is not due yet, and the command raises
+        a refresh that fails.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        nm = rc.nodes_manager
+        # The client was just created: an error-triggered refresh is not due
+        assert not nm._refresh_due(rc.retry)
+        with (
+            patch("redis.cluster.get_connection", return_value=Mock()),
+            patch.object(Redis, "parse_response", side_effect=error),
+            patch.object(
+                NodesManager,
+                "initialize",
+                autospec=True,
+                side_effect=RedisClusterUnreachableError("down"),
+            ) as init,
+            patch("redis.cluster.time.sleep"),
+        ):
+            with pytest.raises(RedisClusterUnreachableError):
+                rc.get("foo")
+
+        init.assert_called_once()
+        assert nm._refresh_requested is False
+
+    @pytest.mark.fixed_client
+    def test_command_runs_on_the_current_topology_when_no_node_answers_a_refresh(
+        self,
+    ):
+        """
+        A due refresh that reaches no node is logged and asked for again, and
+        the command that ran it still goes to its node of the current topology.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        nm = rc.nodes_manager
+        nm._request_refresh()
+        nm._last_refresh_at = nm._refresh_due_at = None
+        checkout, parse, calls = self._checkout_failing_then_ok(0)
+        with (
+            checkout,
+            parse,
+            patch.object(
+                NodesManager,
+                "initialize",
+                autospec=True,
+                side_effect=RedisClusterUnreachableError("down"),
+            ) as init,
+        ):
+            assert rc.get("foo") == b"value"
+
+        init.assert_called_once()
+        assert len(calls) == 1
+        assert nm._refresh_requested is True
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize("unreachable", [True, False], ids=["unreachable", "up"])
+    @pytest.mark.parametrize("call", ["command", "pipeline", "transaction", "watch"])
+    def test_out_of_retries_raises_unreachable_error_while_no_node_answers(
+        self, call, unreachable
+    ):
+        """
+        A command, pipeline, transaction or WATCH that runs out of retries on
+        connection errors raises RedisClusterUnreachableError, with its own
+        error as the cause, while the last refresh reached no node; and its own
+        error otherwise.
+        """
+        # Transactions and WATCH retry with the backoff of their own copy of
+        # the retry
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 3)
+        )
+        if unreachable:
+            rc.nodes_manager._last_refresh_unreachable_args = (
+                "Redis Cluster cannot be connected",
+            )
+        checkout, parse, calls = self._checkout_failing_then_ok(100)
+        with (
+            checkout,
+            parse,
+            patch.object(NodesManager, "initialize", autospec=True),
+            # The slot of WATCH comes from COMMAND GETKEYS otherwise, which
+            # this client has no server for
+            patch.object(
+                ClusterPipeline, "determine_slot", return_value=rc.keyslot("foo")
+            ),
+        ):
+            with pytest.raises(
+                RedisClusterUnreachableError if unreachable else ConnectionError
+            ) as raised:
+                if call == "command":
+                    rc.get("foo")
+                elif call == "watch":
+                    with rc.pipeline(transaction=True) as pipe:
+                        pipe.watch("foo")
+                else:
+                    rc.pipeline(transaction=call == "transaction").get("foo").execute()
+
+        assert len(calls) > 1
+        if unreachable:
+            assert str(raised.value) == "Redis Cluster cannot be connected"
+            assert type(raised.value.__cause__) is ConnectionError
+        else:
+            assert type(raised.value) is ConnectionError
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay", "no_topology_refresh_interval")
+    @pytest.mark.parametrize("call", ["command", "pipeline", "transaction", "watch"])
+    def test_retry_gives_up_once_a_refresh_since_its_error_reached_no_node(self, call):
+        """
+        The refresh a connection error asks for runs on the next attempt and
+        reaches no node: the slot map that attempt would retry on is the one
+        the error came from, so the command, pipeline, transaction or WATCH
+        gives up at once with RedisClusterUnreachableError, with its own error
+        as the cause, instead of using up its retries.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            retry=Retry(NoBackoff(), 3),
+            # A transaction asks for the refresh at this threshold
+            reinitialize_steps=1,
+        )
+        nm = rc.nodes_manager
+        checkout, parse, calls = self._checkout_failing_then_ok(100)
+        with (
+            checkout,
+            parse,
+            # Every node fails the CLUSTER SLOTS of the refresh too
+            patch.object(Redis, "execute_command", side_effect=ConnectionError("down")),
+            # The slot of WATCH comes from COMMAND GETKEYS otherwise, which
+            # this client has no server for
+            patch.object(
+                ClusterPipeline, "determine_slot", return_value=rc.keyslot("foo")
+            ),
+        ):
+            with pytest.raises(RedisClusterUnreachableError) as raised:
+                if call == "command":
+                    rc.get("foo")
+                elif call == "watch":
+                    with rc.pipeline(transaction=True) as pipe:
+                        pipe.watch("foo")
+                else:
+                    rc.pipeline(transaction=call == "transaction").get("foo").execute()
+
+        # One attempt failed, the refresh it asked for reached no node, and no
+        # further attempt was made
+        assert len(calls) == 1
+        assert nm._failed_refreshes == 1
+        assert "Redis Cluster cannot be connected" in str(raised.value)
+        assert type(raised.value.__cause__) is ConnectionError
+
+    @pytest.mark.fixed_client
+    def test_retries_wait_as_long_as_the_retry_backoff_says(self):
+        backoff = RecordingBackoff(step=0.001)
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(backoff, 3)
+        )
+        execute_command, calls = self._failing_then_ok(3)
+        with (
+            patch.object(RedisCluster, "_execute_command", side_effect=execute_command),
+            patch("redis.cluster.time.sleep") as sleep,
+        ):
+            assert rc.get("foo") == b"value"
+
+        assert len(calls) == 4
+        assert [c.args[0] for c in sleep.call_args_list] == [0.001, 0.002, 0.003]
+        # A new run of failures starts from a reset backoff
+        assert backoff.resets == 1
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("due", [True, False])
+    def test_moved_threshold_asks_for_refresh_run_once_due(self, due):
+        """
+        At the reinitialize_steps MOVED threshold the MOVED slot is patched and
+        the refresh is only asked for, also when one is due: the next command
+        runs it, once due.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, reinitialize_steps=1
+        )
+        if due:
+            rc.nodes_manager._last_refresh_at = rc.nodes_manager._refresh_due_at = None
+        slot = rc.keyslot("foo")
+        owner = rc.get_node_from_key("foo")
+        responses = [
+            MovedError(f"{slot} {owner.host}:{owner.port}"),
+            b"value",
+            b"value",
+        ]
+
+        def parse_response(connection, command, **kwargs):
+            response = responses.pop(0)
+            if isinstance(response, Exception):
+                raise response
+            return response
+
+        with (
+            patch("redis.cluster.get_connection"),
+            patch.object(Redis, "parse_response", side_effect=parse_response),
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+            patch.object(NodesManager, "move_slot", autospec=True) as move_slot,
+        ):
+            assert rc.get("foo") == b"value"
+
+            init.assert_not_called()
+            move_slot.assert_called_once()
+            assert rc.nodes_manager._refresh_requested
+            assert rc.nodes_manager._requested_additional_startup_nodes == [
+                (owner.host, owner.port)
+            ]
+
+            assert rc.get("foo") == b"value"
+
+        if due:
+            init.assert_called_once()
+            assert init.call_args.kwargs["additional_startup_nodes_info"] == [
+                (owner.host, owner.port)
+            ]
+            assert not rc.nodes_manager._refresh_requested
+        else:
+            init.assert_not_called()
+            # Still asked for, so a later command runs it once due
+            assert rc.nodes_manager._refresh_requested
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("due", [True, False])
+    @pytest.mark.parametrize("redirect", [True, False])
+    def test_transaction_threshold_asks_for_a_refresh(self, due, redirect):
+        """
+        At the reinitialize_steps threshold an error in a transaction only asks
+        for a refresh, also when one is due: the next attempt runs it through
+        _run_requested_refresh, which keeps the current topology if the refresh
+        fails. A MOVED patches the slot; a connection error asks for the failed
+        node to be tried last.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, reinitialize_steps=1
+        )
+        nm = rc.nodes_manager
+        if due:
+            nm._last_refresh_at = nm._refresh_due_at = None
+        strategy = rc.pipeline(transaction=True)._execution_strategy
+        owner = rc.get_node_from_key("foo")
+        error = (
+            MovedError(f"{rc.keyslot('foo')} {owner.host}:{owner.port}")
+            if redirect
+            else ConnectionError("down")
+        )
+        with (
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+            patch.object(NodesManager, "move_slot", autospec=True) as move_slot,
+        ):
+            strategy._pipeline_slots.add(rc.keyslot("foo"))
+            strategy._reinitialize_on_error(error, 1)
+
+        assert move_slot.called is redirect
+        init.assert_not_called()
+        assert nm._refresh_requested is True
+        assert rc.reinitialize_counter == 0
+        assert nm._requested_last_failed_node_name == (None if redirect else owner.name)
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("watch", [False, True])
+    def test_transaction_attempt_runs_a_requested_refresh(self, watch):
+        """
+        A refresh an earlier error asked for runs when a transaction attempt
+        starts, once due, so the retries do not keep hitting the stale owner.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        nm = rc.nodes_manager
+        nm._request_refresh()
+        nm._last_refresh_at = nm._refresh_due_at = None
+        strategy = rc.pipeline(transaction=True)._execution_strategy
+        with (
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+            # Stop the attempt right after its refresh check
+            patch.object(
+                type(strategy),
+                "_get_client_and_connection_for_transaction",
+                side_effect=RuntimeError("stop"),
+            ),
+        ):
+            with pytest.raises(RuntimeError, match="stop"):
+                if watch:
+                    strategy._get_connection_and_send_command("WATCH", "foo")
+                else:
+                    strategy._execute_transaction([], raise_on_error=True)
+
+        init.assert_called_once()
+        assert nm._refresh_requested is False
+
+    @pytest.mark.fixed_client
+    def test_pipeline_retries_wait_as_long_as_the_retry_backoff_says(self):
+        backoff = RecordingBackoff(step=0.001)
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(backoff, 2)
+        )
+        pipe = rc.pipeline()
+        strategy = pipe._execution_strategy
+        attempts = []
+
+        def send(stack, raise_on_error=True, allow_redirections=True):
+            attempts.append(1)
+            if len(attempts) <= 2:
+                raise ConnectionError("down")
+            return [b"value"]
+
+        with (
+            patch.object(strategy, "_send_cluster_commands", side_effect=send),
+            patch("redis.cluster.time.sleep") as sleep,
+        ):
+            assert pipe.get("foo").execute() == [b"value"]
+
+        assert len(attempts) == 3
+        assert [c.args[0] for c in sleep.call_args_list] == [0.001, 0.002]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "strategy",
+        [
+            None,
+            LoadBalancingStrategy.ROUND_ROBIN,
+            LoadBalancingStrategy.ROUND_ROBIN_REPLICAS,
+            LoadBalancingStrategy.RANDOM_REPLICA,
+        ],
+    )
+    def test_pipeline_retry_waits_whatever_the_read_strategy(self, strategy):
+        """
+        A pipeline whose node refused the connection waits for a running
+        refresh whatever its read strategy: it resends its commands by the same slot
+        map, and reads that rotate through the nodes of a shard are sent one
+        after another, so some go to the node that failed again.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            retry=Retry(RecordingBackoff(step=0.001), 2),
+            load_balancing_strategy=strategy,
+        )
+        checkout, parse, calls = self._checkout_failing_then_ok(1)
+        with (
+            checkout,
+            parse,
+            patch.object(NodesManager, "initialize", autospec=True),
+            patch.object(
+                NodesManager, "_wait_for_running_refresh", autospec=True
+            ) as wait,
+            patch_monotonic("redis.cluster", 100.0),
+            patch("redis.cluster.time.sleep") as sleep,
+        ):
+            rc.nodes_manager._refresh_due_at = 105.0
+            assert rc.pipeline().get("foo").execute() == [b"value"]
+
+        assert len(calls) == 2
+        wait.assert_called_once()
+        assert [c.args[0] for c in sleep.call_args_list] == [0.001]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("error", [ClusterDownError("down"), SlotNotCoveredError()])
+    def test_pipeline_waits_for_the_cluster_before_retrying_a_cluster_down_error(
+        self, error
+    ):
+        """
+        A pipeline that failed with CLUSTERDOWN or an uncovered slot waits the
+        fixed 0.25 seconds a command does before its retry, and the backoff
+        delay after it.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            retry=Retry(RecordingBackoff(step=0.001), 2),
+        )
+        pipe = rc.pipeline()
+        strategy = pipe._execution_strategy
+        attempts = []
+
+        def send(stack, raise_on_error=True, allow_redirections=True):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise error
+            return [b"value"]
+
+        with (
+            patch.object(strategy, "_send_cluster_commands", side_effect=send),
+            patch("redis.cluster.time.sleep") as sleep,
+        ):
+            assert pipe.get("foo").execute() == [b"value"]
+
+        assert len(attempts) == 2
+        assert [c.args[0] for c in sleep.call_args_list] == [0.25, 0.001]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize("error", [ClusterDownError("down"), SlotNotCoveredError()])
+    def test_pipeline_retry_asks_for_a_refresh_run_once_due(self, error):
+        """
+        A pipeline that failed with CLUSTERDOWN or an uncovered slot asks for a
+        topology refresh, which its next attempt runs once due, instead of
+        retrying on a slot map only another error could have replaced.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        pipe = rc.pipeline()
+        strategy = pipe._execution_strategy
+        attempts = []
+
+        def send(stack, raise_on_error=True, allow_redirections=True):
+            attempts.append(1)
+            if len(attempts) == 1:
+                raise error
+            return [b"value"]
+
+        with (
+            patch.object(strategy, "_send_cluster_commands", side_effect=send),
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+            patch("redis.cluster.time.sleep"),
+        ):
+            assert pipe.get("foo").execute() == [b"value"]
+
+        assert len(attempts) == 2
+        init.assert_called_once()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("due", [True, False])
+    def test_pipeline_fallback_threshold_runs_or_asks_for_refresh(self, due):
+        """
+        At the reinitialize_steps threshold the pipeline asks for a refresh and
+        runs it before resending the failed commands, once due; when it is not
+        due it stays asked for instead of being dropped.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, reinitialize_steps=1
+        )
+        nm = rc.nodes_manager
+        if due:
+            nm._last_refresh_at = nm._refresh_due_at = None
+        owner = rc.get_node_from_key("foo")
+        moved = MovedError(f"{rc.keyslot('foo')} {owner.host}:{owner.port}")
+        pipe = rc.pipeline()
+        with (
+            patch("redis.cluster.get_connection"),
+            patch.object(Redis, "parse_response", side_effect=moved),
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+            patch.object(
+                pipe, "parent_execute_command", return_value=b"value"
+            ) as resend,
+        ):
+            assert pipe.get("foo").execute() == [b"value"]
+
+        resend.assert_called_once()
+        if due:
+            init.assert_called_once()
+            assert nm._refresh_requested is False
+        else:
+            init.assert_not_called()
+            assert nm._refresh_requested is True
+
+    @pytest.mark.fixed_client
+    def test_pipeline_moved_patches_the_slot_and_counts_on_the_client(self):
+        """
+        A MOVED in a pipeline patches the slot before the command is resent, so
+        the resend goes to the new owner.
+        Each moved slot counts once on the client's counter, which creating a
+        pipeline does not reset. Reaching the threshold asks for a refresh and
+        resets the counter.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, reinitialize_steps=5
+        )
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        owner = rc.get_node_from_key("foo")
+        other = next(
+            key
+            for key in (f"key{i}" for i in range(1000))
+            if rc.keyslot(key) != rc.keyslot("foo")
+            and rc.get_node_from_key(key).name == owner.name
+        )
+        slots = [rc.keyslot("foo"), rc.keyslot(other)]
+        new_owner = next(n for n in rc.get_primaries() if n.name != owner.name)
+        moved = [
+            MovedError(f"{slot} {new_owner.host}:{new_owner.port}") for slot in slots
+        ]
+        rc.reinitialize_counter = 3
+        pipe = rc.pipeline()
+        assert pipe.reinitialize_counter == 3
+        with (
+            patch("redis.cluster.get_connection"),
+            patch.object(Redis, "parse_response", side_effect=moved),
+            patch.object(NodesManager, "initialize", autospec=True) as init,
+            patch.object(
+                pipe, "parent_execute_command", return_value=b"value"
+            ) as resend,
+        ):
+            assert pipe.get("foo").get(other).execute() == [b"value", b"value"]
+
+        assert resend.call_count == 2
+        for slot in slots:
+            assert nm.slots_cache[slot][0].name == new_owner.name
+        init.assert_called_once()
+        assert rc.reinitialize_counter == 0
+
+    @pytest.mark.fixed_client
+    def test_pipeline_built_directly_counts_on_the_shared_counter(self):
+        """
+        A pipeline built without RedisCluster.pipeline, as the JSON and
+        TimeSeries pipelines are, counts on the counter of the NodesManager it
+        shares with the client.
+        """
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        rc.reinitialize_counter = 3
+        pipe = ClusterPipeline(
+            nodes_manager=rc.nodes_manager, commands_parser=rc.commands_parser
+        )
+        assert pipe.reinitialize_counter == 3
+        pipe.reinitialize_counter += 1
+        assert rc.reinitialize_counter == 4
+
+    @pytest.mark.parametrize(
+        "steps, counter, expected",
+        [
+            (5, 4, False),
+            (5, 5, True),
+            # Another thread added to the counter before this one checked it
+            (5, 6, True),
+            (-5, 6, True),
+            (1, 1, True),
+            (0, 7, False),
+        ],
+    )
+    def test_should_request_refresh(self, steps, counter, expected):
+        """
+        The threshold is reached at reinitialize_steps errors and stays reached
+        past it, so a crossing another thread raced past is not skipped.
+        """
+        assert _should_request_refresh(steps, counter) is expected
+
+    @pytest.mark.fixed_client
+    def test_pipeline_connection_error_tries_the_failed_node_last(self):
+        """
+        A node the pipeline cannot connect to moves to the end of the cached
+        nodes, and the refresh asked for tries it last.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 0)
+        )
+        nm = rc.nodes_manager
+        failed = rc.get_node_from_key("foo")
+        assert list(nm.nodes_cache)[-1] != failed.name
+        with (
+            patch("redis.cluster.get_connection", side_effect=ConnectionError("down")),
+            patch.object(NodesManager, "initialize", autospec=True),
+        ):
+            with pytest.raises(ConnectionError):
+                rc.pipeline().get("foo").execute()
+
+        assert list(nm.nodes_cache)[-1] == failed.name
+        assert nm._requested_last_failed_node_name == failed.name
+
+    @staticmethod
+    def _one_succeeded_pipeline(
+        failing, keyed_command=False, cluster_slots=default_cluster_slots
+    ):
+        """
+        Send RANDOMKEY, routed to every primary and answered by the first success, in a
+        pipeline whose write fails with a connection error on the ``failing`` nodes, and
+        return the client and the results.
+        """
+        resolver = DynamicMetadataResolver(
+            {
+                "core": {
+                    "randomkey": CommandMetadata(
+                        request_policy=RequestPolicy.ALL_SHARDS,
+                        response_policy=ResponsePolicy.ONE_SUCCEEDED,
+                    )
+                }
+            }
+        )
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            retry=Retry(NoBackoff(), 0),
+            metadata_resolver=resolver,
+            cluster_slots=cluster_slots,
+        )
+
+        def get_connection(redis_node):
+            kwargs = redis_node.get_connection_kwargs()
+            return Mock(host=kwargs["host"], port=kwargs["port"], db=0)
+
+        def write(node_commands):
+            connection = node_commands.connection
+            if f"{connection.host}:{connection.port}" in failing(rc):
+                for c in node_commands.commands:
+                    c.result = ConnectionError("down")
+
+        def read(node_commands):
+            for c in node_commands.commands:
+                if c.result is redis.cluster._UNANSWERED:
+                    c.result = b"key"
+
+        with (
+            patch("redis.cluster.get_connection", side_effect=get_connection),
+            patch.object(ConnectionPool, "release", autospec=True),
+            patch.object(redis.cluster.NodeCommands, "write", write),
+            patch.object(redis.cluster.NodeCommands, "read", read),
+            patch.object(NodesManager, "initialize", autospec=True),
+        ):
+            pipe = rc.pipeline()
+            # A command resent on its own fails the same way
+            pipe.parent_execute_command = Mock(side_effect=ConnectionError("down"))
+            pipe.execute_command("RANDOMKEY")
+            if keyed_command:
+                pipe.get("foo")
+            try:
+                return rc, pipe.execute()
+            except ConnectionError as e:
+                return rc, e
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("default", [False, True], ids=["other", "default"])
+    def test_pipeline_keeps_a_one_succeeded_success_over_a_node_error(self, default):
+        """
+        A node whose write fails holds only a copy of a ONE_SUCCEEDED command that
+        another node answered: the pipeline answers with the success, and the failed
+        node is tried last on the next refresh, as for any other connection error. A
+        failed default node is replaced.
+        """
+        failed = []
+        default_node = []
+
+        def failing(rc):
+            if not failed:
+                default_node.append(rc.get_default_node())
+                primaries = rc.get_primaries()
+                assert len(primaries) > 1
+                node = (
+                    default_node[0]
+                    if default
+                    else next(p for p in primaries if p.name != default_node[0].name)
+                )
+                assert list(rc.nodes_manager.nodes_cache)[-1] != node.name
+                failed.append(node.name)
+            return failed
+
+        rc, result = self._one_succeeded_pipeline(failing)
+
+        assert result == [b"key"]
+        nm = rc.nodes_manager
+        assert list(nm.nodes_cache)[-1] == failed[0]
+        assert nm._requested_last_failed_node_name == failed[0]
+        if default:
+            assert rc.get_default_node().name != failed[0]
+        else:
+            assert rc.get_default_node() is default_node[0]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "case", ["keyed_command_on_failed_node", "every_node_fails"]
+    )
+    def test_pipeline_raises_a_node_error_that_fails_a_command(self, case):
+        """
+        The error of a node whose write fails is raised when it fails a command: one
+        the node held on its own, or a ONE_SUCCEEDED command no node answered.
+        """
+        if case == "keyed_command_on_failed_node":
+
+            def failing(rc):
+                return {rc.get_node_from_key("foo").name}
+
+        else:
+
+            def failing(rc):
+                return {node.name for node in rc.get_primaries()}
+
+        _, result = self._one_succeeded_pipeline(
+            failing, keyed_command=case == "keyed_command_on_failed_node"
+        )
+
+        assert isinstance(result, ConnectionError)
+
+    @pytest.mark.fixed_client
+    def test_pipeline_raised_node_error_tries_a_copy_only_node_last(self):
+        """
+        Two writes fail: one on a node that holds only a copy of a ONE_SUCCEEDED command
+        another node answered, and one on a node that holds a keyed command of its own.
+        The keyed command's error is raised, and the copy-only node is still tried last
+        on the next refresh.
+        """
+        # The copy-only node, then the keyed node
+        failed = []
+
+        def failing(rc):
+            if not failed:
+                keyed = rc.get_node_from_key("foo").name
+                copy_only = next(p for p in rc.get_primaries() if p.name != keyed).name
+                assert list(rc.nodes_manager.nodes_cache)[-1] != copy_only
+                failed.extend((copy_only, keyed))
+            return failed
+
+        rc, result = self._one_succeeded_pipeline(
+            failing, keyed_command=True, cluster_slots=three_primary_cluster_slots
+        )
+
+        assert isinstance(result, ConnectionError)
+        # The keyed command is resent through a mocked main client, which does not
+        # try its node last as the real one does
+        assert list(rc.nodes_manager.nodes_cache)[-1] == failed[0]
+
+    @pytest.mark.fixed_client
+    def test_pubsub_topology_repair_is_a_paced_request(self):
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        pubsub = rc.pubsub()
+        pubsub.shard_channels = {b"channel": None}
+        with patch.object(pubsub, "_submit_reconcile_work") as submit:
+            pubsub._schedule_topology_repair()
+
+        nm = rc.nodes_manager
+        assert nm._refresh_requested is True
+        assert nm._requested_disconnect_startup_nodes_pools is False
+        (work,), _ = submit.call_args
+        assert work.func == nm._run_requested_refresh
+        assert work.args == (rc.retry,)
+
+
+class TestPipelineNonNodeFailureErrors:
+    """
+    A full client pool, a server at its maxclients limit, rejected credentials
+    or a failed external auth provider are not node failures: commands,
+    pipelines and transactions re-raise them without refreshing the topology.
+    Pipelines and transactions retry only the provider error.
+    """
+
+    ERRORS = [
+        MaxConnectionsError("pool exhausted"),
+        MaxClientsReachedError("max number of clients reached"),
+        AuthenticationError("invalid password"),
+        ExternalAuthProviderError("problem with ENTRAID service"),
+    ]
+    IDS = [
+        "max_connections",
+        "max_clients_reached",
+        "authentication",
+        "external_auth_provider",
+    ]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("transaction", [False, True], ids=["pipeline", "tx"])
+    @pytest.mark.parametrize("error", ERRORS[:-1], ids=IDS[:-1])
+    def test_pipeline_does_not_refresh_or_retry(self, error, transaction):
+        r = get_mocked_redis_client(host=default_host, port=default_port)
+        with (
+            patch("redis.cluster.get_connection", side_effect=error) as checkout,
+            patch.object(NodesManager, "initialize", autospec=True) as initialize,
+        ):
+            with pytest.raises(type(error)):
+                r.pipeline(transaction=transaction).get("foo").execute()
+
+        assert checkout.call_count == 1
+        initialize.assert_not_called()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("transaction", [False, True], ids=["pipeline", "tx"])
+    def test_pipeline_retries_external_auth_provider_error_without_refresh(
+        self, transaction
+    ):
+        """
+        An external auth provider that failed can recover, so pipelines and
+        transactions retry the error, but a topology refresh cannot repair it.
+        """
+        r = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 2)
+        )
+        error = ExternalAuthProviderError("problem with ENTRAID service")
+        with (
+            patch("redis.cluster.get_connection", side_effect=error) as checkout,
+            patch.object(NodesManager, "initialize", autospec=True) as initialize,
+        ):
+            with pytest.raises(ExternalAuthProviderError):
+                r.pipeline(transaction=transaction).get("foo").execute()
+
+        assert checkout.call_count == 3
+        initialize.assert_not_called()
+        assert r.nodes_manager._refresh_requested is False
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("error", ERRORS, ids=IDS)
+    def test_command_does_not_refresh_or_retry(self, error):
+        r = get_mocked_redis_client(host=default_host, port=default_port)
+        with (
+            patch("redis.cluster.get_connection", side_effect=error) as checkout,
+            patch.object(NodesManager, "initialize", autospec=True) as initialize,
+        ):
+            with pytest.raises(type(error)):
+                r.get("foo")
+
+        assert checkout.call_count == 1
+        initialize.assert_not_called()
+        assert r.nodes_manager._refresh_requested is False
 
 
 class TestNodesManager:
@@ -2923,6 +7661,368 @@ class TestNodesManager:
         shuffle.assert_called_once()
         execute_command.assert_any_call("CLUSTER SLOTS")
 
+    @staticmethod
+    def _seed_only_nodes_manager(require_full_coverage=False):
+        """
+        A NodesManager with dynamic_startup_nodes=False that knows the topology
+        of default_cluster_slots through a seed that is not part of it.
+        """
+        seed_connection = MagicMock()
+        seed_connection.execute_command.return_value = default_cluster_slots
+        nodes_manager = NodesManager(
+            startup_nodes=[
+                ClusterNode("10.0.0.1", 10000, redis_connection=seed_connection)
+            ],
+            from_url=False,
+            require_full_coverage=require_full_coverage,
+            dynamic_startup_nodes=False,
+        )
+        return nodes_manager, seed_connection
+
+    @staticmethod
+    @contextmanager
+    def _topology_cluster_slots(answers):
+        """
+        Answer CLUSTER SLOTS on the clients of the topology nodes whose port is
+        a key of :answers:, with its value, and fail on the others. Yields the
+        ports queried, in order.
+        """
+        queried = []
+
+        def execute_command(r, *args, **kwargs):
+            port = r.connection_pool.connection_kwargs["port"]
+            queried.append(port)
+            if port in answers:
+                return answers[port]
+            raise ConnectionError("down")
+
+        with patch.object(
+            Redis, "execute_command", autospec=True, side_effect=execute_command
+        ):
+            yield queried
+
+    @pytest.mark.fixed_client
+    def test_refresh_asks_the_current_topology_when_the_seeds_fail(self):
+        """
+        With dynamic_startup_nodes=False, a refresh whose seeds fail asks the
+        nodes of the current topology, a node with connections open first. It
+        is asked through its own client, which keeps its connections.
+        """
+        nodes_manager, seed_connection = self._seed_only_nodes_manager()
+        seed_connection.execute_command.side_effect = ConnectionError("down")
+        client = nodes_manager.nodes_cache["127.0.0.1:7002"].redis_connection
+        free_connection = MagicMock(is_connected=True)
+        client.connection_pool._available_connections.append(free_connection)
+        epoch = nodes_manager._epoch
+
+        with self._topology_cluster_slots(
+            answers={7002: default_cluster_slots}
+        ) as queried:
+            nodes_manager.initialize()
+
+        assert queried == [7002]
+        assert nodes_manager._epoch == epoch + 1
+        assert nodes_manager._last_refresh_unreachable_args is None
+        assert nodes_manager.nodes_cache["127.0.0.1:7002"].redis_connection is client
+        free_connection.disconnect.assert_not_called()
+
+    @pytest.mark.fixed_client
+    def test_refresh_skips_a_topology_node_with_no_client(self):
+        """
+        A node of the current topology with no client yet (one that move_slot
+        added before its command built one) is not asked, and the refresh
+        does not give it a client: a command thread installs that one.
+        """
+        nodes_manager, seed_connection = self._seed_only_nodes_manager()
+        seed_connection.execute_command.side_effect = ConnectionError("down")
+        node = nodes_manager.nodes_cache["127.0.0.1:7002"]
+        node.redis_connection = None
+
+        with self._topology_cluster_slots(
+            answers={7003: default_cluster_slots}
+        ) as queried:
+            nodes_manager.initialize()
+
+        assert 7002 not in queried
+        assert queried[-1] == 7003
+        assert nodes_manager._last_refresh_unreachable_args is None
+        assert node.redis_connection is None
+
+    @pytest.mark.fixed_client
+    def test_refresh_asks_a_moved_target_of_the_topology_through_its_client(self):
+        """
+        An additional startup node (the target of a MOVED) that is a node of
+        the current topology is asked once, through the client that node
+        keeps: no client is built for it, and its connections stay open.
+        """
+        nodes_manager, seed_connection = self._seed_only_nodes_manager()
+        seed_connection.execute_command.side_effect = ConnectionError("down")
+        client = nodes_manager.nodes_cache["127.0.0.1:7002"].redis_connection
+        free_connection = MagicMock(is_connected=True)
+        client.connection_pool._available_connections.append(free_connection)
+
+        with (
+            patch.object(nodes_manager, "create_redis_node") as create_redis_node,
+            self._topology_cluster_slots(
+                answers={7002: default_cluster_slots}
+            ) as queried,
+        ):
+            nodes_manager.initialize(
+                additional_startup_nodes_info=[("127.0.0.1", 7002)]
+            )
+
+        assert queried == [7002]
+        create_redis_node.assert_not_called()
+        assert nodes_manager._last_refresh_unreachable_args is None
+        assert nodes_manager.nodes_cache["127.0.0.1:7002"].redis_connection is client
+        free_connection.disconnect.assert_not_called()
+
+    @pytest.mark.fixed_client
+    def test_refresh_is_unreachable_only_once_the_current_topology_fails_too(self):
+        """
+        A refresh whose seeds fail raises RedisClusterUnreachableError only
+        after every node of the current topology failed too: the nodes with a
+        connection open first, and the last failed node last. A node whose
+        connections were closed is not counted as connected.
+        """
+        nodes_manager, seed_connection = self._seed_only_nodes_manager()
+        seed_connection.execute_command.side_effect = ConnectionError("down")
+        nodes_cache = nodes_manager.nodes_cache
+        nodes_cache[
+            "127.0.0.1:7000"
+        ].redis_connection.connection_pool._available_connections.append(
+            MagicMock(is_connected=False)
+        )
+        nodes_cache[
+            "127.0.0.1:7003"
+        ].redis_connection.connection_pool._available_connections.append(
+            MagicMock(is_connected=True)
+        )
+
+        # Keep the cache order (7000, 7003, 7001, 7002) before the ranking
+        with (
+            patch("redis.cluster.random.shuffle"),
+            self._topology_cluster_slots(answers={}) as queried,
+            pytest.raises(RedisClusterUnreachableError),
+        ):
+            nodes_manager.initialize(last_failed_node_name="127.0.0.1:7001")
+
+        assert queried == [7003, 7000, 7002, 7001]
+        assert nodes_manager._last_refresh_unreachable_args is not None
+
+    @pytest.mark.fixed_client
+    def test_refresh_answered_by_a_seed_asks_no_topology_node(self):
+        nodes_manager, _ = self._seed_only_nodes_manager()
+
+        with self._topology_cluster_slots(answers={}) as queried:
+            nodes_manager.initialize()
+
+        assert queried == []
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("require_full_coverage", [True, False])
+    def test_refresh_completes_a_partial_seed_answer_from_the_current_topology(
+        self, require_full_coverage
+    ):
+        """
+        A refresh whose seeds answer for only part of the slots asks the nodes
+        of the current topology for the others, until all slots are covered.
+        """
+        nodes_manager, seed_connection = self._seed_only_nodes_manager(
+            require_full_coverage=require_full_coverage
+        )
+        seed_connection.execute_command.return_value = default_cluster_slots[:1]
+        client = nodes_manager.nodes_cache["127.0.0.1:7001"].redis_connection
+        client.connection_pool._available_connections.append(
+            MagicMock(is_connected=True)
+        )
+
+        with self._topology_cluster_slots(
+            answers={7001: default_cluster_slots[1:]}
+        ) as queried:
+            nodes_manager.initialize()
+
+        assert queried == [7001]
+        assert len(nodes_manager.slots_cache) == REDIS_CLUSTER_HASH_SLOTS
+
+    @pytest.mark.fixed_client
+    @pytest.mark.skipif(
+        platform.python_implementation() == "PyPy",
+        reason="Immediate reclamation is a refcounting property",
+    )
+    def test_initialize_breaks_reference_cycle_when_a_later_startup_node_answers(
+        self,
+    ):
+        """
+        When a startup node fails but a later one answers, initialize() must
+        not return while still holding the caught exception: its traceback
+        refers to the initialize() frame, so the pair would stay alive, with
+        the slots built by that call, until the cyclic GC runs.
+        """
+        failing_connection, working_connection = MagicMock(), MagicMock()
+        # The constructor calls initialize(), so the failing node answers here;
+        # the failure is set up below, once the manager exists.
+        failing_connection.execute_command.return_value = default_cluster_slots
+        working_connection.execute_command.return_value = default_cluster_slots
+        nodes_manager = NodesManager(
+            startup_nodes=[
+                ClusterNode("127.0.0.1", 7000, redis_connection=failing_connection),
+                ClusterNode("127.0.0.1", 7001, redis_connection=working_connection),
+            ],
+            from_url=False,
+            dynamic_startup_nodes=False,
+        )
+
+        # Raise from a factory so the test itself never holds a strong
+        # reference; the weakref is the only handle on the failure.
+        raised_ref = []
+
+        def fail_cluster_slots(*args, **kwargs):
+            err = ConnectionError("Connection refused")
+            raised_ref.append(weakref.ref(err))
+            try:
+                raise err
+            finally:
+                # Clear this frame's local too, or the traceback keeps the
+                # exception alive here and the assertion measures the test
+                # rather than initialize().
+                err = None
+
+        failing_connection.execute_command.side_effect = fail_cluster_slots
+
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            # Keep the startup order: the failing node is tried first.
+            with patch("redis.cluster.random.shuffle"):
+                nodes_manager.initialize()
+            (ref,) = raised_ref
+            assert ref() is None
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.skipif(
+        platform.python_implementation() == "PyPy",
+        reason="Immediate reclamation is a refcounting property",
+    )
+    def test_initialize_breaks_reference_cycle_when_a_later_startup_node_fails_after_a_partial_answer(
+        self,
+    ):
+        """
+        When a startup node answers with a partial slot map and a later one
+        fails, initialize() must not store the later error: nothing raises it
+        once a node has answered, and its traceback refers to the
+        initialize() frame, so the pair would stay alive, with the slots
+        built by that call, until the cyclic GC runs.
+        """
+        partial_connection, failing_connection = MagicMock(), MagicMock()
+        partial_slots = default_cluster_slots[:1]
+        # The constructor calls initialize(), so both nodes are given an answer
+        # here; the failure is set up below, once the manager exists.
+        partial_connection.execute_command.return_value = partial_slots
+        failing_connection.execute_command.return_value = default_cluster_slots
+        nodes_manager = NodesManager(
+            startup_nodes=[
+                ClusterNode("127.0.0.1", 7000, redis_connection=partial_connection),
+                ClusterNode("127.0.0.1", 7001, redis_connection=failing_connection),
+            ],
+            from_url=False,
+            require_full_coverage=False,
+            dynamic_startup_nodes=False,
+        )
+
+        # Raise from a factory so the test itself never holds a strong
+        # reference; the weakref is the only handle on the failure.
+        raised_ref = []
+
+        def fail_cluster_slots(*args, **kwargs):
+            err = ConnectionError("Connection refused")
+            raised_ref.append(weakref.ref(err))
+            try:
+                raise err
+            finally:
+                # Clear this frame's local too, or the traceback keeps the
+                # exception alive here and the assertion measures the test
+                # rather than initialize().
+                err = None
+
+        failing_connection.execute_command.side_effect = fail_cluster_slots
+
+        gc_was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            # Keep the startup order: the partial node is tried first, so the
+            # slots are not fully covered and the failing node is tried next.
+            with patch("redis.cluster.random.shuffle"):
+                nodes_manager.initialize()
+            (ref,) = raised_ref
+            assert ref() is None
+        finally:
+            if gc_was_enabled:
+                gc.enable()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "error_type, raised_type",
+        [
+            (ConnectionError, RedisClusterUnreachableError),
+            (ExternalAuthProviderError, RedisClusterUnreachableError),
+            (AuthenticationError, RedisClusterException),
+        ],
+    )
+    def test_initialize_clears_exception_local_when_no_startup_node_answers(
+        self, error_type, raised_type
+    ):
+        """
+        When no startup node answers, initialize() raises the last error from
+        the local that holds it. The raised error's traceback refers to the
+        initialize() frame, so the frame must not keep that local after the
+        raise: the pair would stay alive until the cyclic GC runs, on every
+        failed refresh.
+        """
+        connections = [MagicMock(), MagicMock()]
+        # The constructor calls initialize(), so the nodes answer here; the
+        # failure is set up below, once the manager exists.
+        for connection in connections:
+            connection.execute_command.return_value = default_cluster_slots
+        nodes_manager = NodesManager(
+            startup_nodes=[
+                ClusterNode("127.0.0.1", 7000, redis_connection=connections[0]),
+                ClusterNode("127.0.0.1", 7001, redis_connection=connections[1]),
+            ],
+            from_url=False,
+            dynamic_startup_nodes=False,
+        )
+        for connection in connections:
+            connection.execute_command.side_effect = error_type("mock failure")
+
+        # The other nodes of the topology are asked next, and fail the same way
+        with (
+            patch.object(
+                Redis, "execute_command", side_effect=error_type("mock failure")
+            ),
+            pytest.raises(RedisClusterException) as exc_info,
+        ):
+            nodes_manager.initialize()
+        assert type(exc_info.value) is raised_type
+
+        # Locate the initialize frame in the propagated traceback and confirm
+        # its exception local was cleared, proving no exception<->frame cycle
+        # survives.
+        initialize_frame = None
+        tb = exc_info.value.__traceback__
+        while tb is not None:
+            if tb.tb_frame.f_code.co_name == "initialize":
+                initialize_frame = tb.tb_frame
+            tb = tb.tb_next
+        assert initialize_frame is not None
+        # `is None` alone also holds when no such local exists, so assert the
+        # name is present before asserting its value.
+        assert "exception" in initialize_frame.f_locals
+        assert initialize_frame.f_locals["exception"] is None
+
     @pytest.mark.fixed_client
     def test_init_promote_server_type_for_node_in_cache(self):
         """
@@ -2975,6 +8075,560 @@ class TestNodesManager:
             assert nm.default_node.port == 7003
             assert nm.default_node.server_type == PRIMARY
 
+    @staticmethod
+    def _refresh_with_cluster_slots(cluster_slots_results, **nodes_manager_kwargs):
+        """
+        Patch CLUSTER SLOTS to return the given responses in order and build a
+        NodesManager from the first one. Returns (patcher, nodes_manager); the
+        caller stops the patcher.
+        """
+        patcher = patch.object(Redis, "execute_command", autospec=True)
+        execute_command_mock = patcher.start()
+
+        def execute_command(self, *args, **kwargs):
+            if args[0] == "CLUSTER SLOTS":
+                return cluster_slots_results.pop(0)
+            return None
+
+        execute_command_mock.side_effect = execute_command
+        nodes_manager_kwargs.setdefault(
+            "startup_nodes", [ClusterNode(host=default_host, port=default_port)]
+        )
+        nodes_manager_kwargs.setdefault("require_full_coverage", False)
+        nm = NodesManager(from_url=False, **nodes_manager_kwargs)
+        return patcher, nm
+
+    @staticmethod
+    def _freed_pools(update_mock, disconnect_mock):
+        """
+        The pools whose connections were released, asserting both halves of
+        the release ran on the same pools.
+        """
+        updated = {id(c.args[0]) for c in update_mock.call_args_list}
+        disconnected = {id(c.args[0]) for c in disconnect_mock.call_args_list}
+        assert updated == disconnected
+        return updated
+
+    @pytest.mark.fixed_client
+    def test_refresh_keeps_connections_of_nodes_that_switch_roles(self):
+        """
+        A primary/replica swap is not a reason to recycle connections: both
+        nodes keep their clients and pools, only their roles change.
+        """
+        before = [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003]]]
+        after = [[0, 16383, ["127.0.0.1", 7003], ["127.0.0.1", 7000]]]
+        patcher, nm = self._refresh_with_cluster_slots([before, after])
+        try:
+            old_clients = {
+                name: node.redis_connection for name, node in nm.nodes_cache.items()
+            }
+            with (
+                patch.object(
+                    ConnectionPool,
+                    "update_active_connections_for_reconnect",
+                    autospec=True,
+                ) as update_mock,
+                patch.object(
+                    ConnectionPool, "disconnect_free_connections", autospec=True
+                ) as disconnect_mock,
+            ):
+                nm.initialize()
+
+            assert self._freed_pools(update_mock, disconnect_mock) == set()
+            for name, client in old_clients.items():
+                assert nm.nodes_cache[name].redis_connection is client
+            assert nm.nodes_cache["127.0.0.1:7003"].server_type == PRIMARY
+            assert nm.nodes_cache["127.0.0.1:7000"].server_type == REPLICA
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_refresh_releases_only_removed_nodes(self):
+        """
+        Only the node that left the topology has its connections released; the
+        node that stays and the node that joins are not touched.
+        """
+        before = [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003]]]
+        after = [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7004]]]
+        patcher, nm = self._refresh_with_cluster_slots([before, after])
+        try:
+            removed_pool = nm.nodes_cache[
+                "127.0.0.1:7003"
+            ].redis_connection.connection_pool
+            kept_client = nm.nodes_cache["127.0.0.1:7000"].redis_connection
+            with (
+                # Query the node that stays first, so CLUSTER SLOTS is answered
+                # by a node whose connections must be kept
+                patch("redis.cluster.random.shuffle"),
+                patch.object(
+                    ConnectionPool,
+                    "update_active_connections_for_reconnect",
+                    autospec=True,
+                ) as update_mock,
+                patch.object(
+                    ConnectionPool, "disconnect_free_connections", autospec=True
+                ) as disconnect_mock,
+            ):
+                nm.initialize()
+
+            assert self._freed_pools(update_mock, disconnect_mock) == {id(removed_pool)}
+            assert "127.0.0.1:7003" not in nm.nodes_cache
+            assert nm.nodes_cache["127.0.0.1:7000"].redis_connection is kept_client
+            assert nm.nodes_cache["127.0.0.1:7004"].redis_connection is not None
+            # Only the removed node's pool is retired, so it closes the
+            # connections a command checks out from it after the refresh
+            assert removed_pool._retired is True
+            assert kept_client.connection_pool._retired is False
+            joined_client = nm.nodes_cache["127.0.0.1:7004"].redis_connection
+            assert joined_client.connection_pool._retired is False
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("disconnect_startup_nodes_pools", [True, False])
+    def test_refresh_frees_startup_node_pool_outside_topology(
+        self, disconnect_startup_nodes_pools
+    ):
+        """
+        A startup node that is not part of the topology (e.g. a load balancer
+        address) has its pool freed after CLUSTER SLOTS unless the caller opts
+        out; the topology nodes are never freed by it.
+        """
+        slots = [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003]]]
+        patcher, nm = self._refresh_with_cluster_slots(
+            [slots, slots], dynamic_startup_nodes=False
+        )
+        try:
+            seed_pool = nm.startup_nodes[
+                get_node_name(default_host, default_port)
+            ].redis_connection.connection_pool
+            with (
+                patch.object(
+                    ConnectionPool,
+                    "update_active_connections_for_reconnect",
+                    autospec=True,
+                ) as update_mock,
+                patch.object(
+                    ConnectionPool, "disconnect_free_connections", autospec=True
+                ) as disconnect_mock,
+            ):
+                nm.initialize(
+                    disconnect_startup_nodes_pools=disconnect_startup_nodes_pools
+                )
+
+            expected = {id(seed_pool)} if disconnect_startup_nodes_pools else set()
+            assert self._freed_pools(update_mock, disconnect_mock) == expected
+            # The seed is queried again by every refresh, so freeing its pool
+            # must not retire it
+            assert seed_pool._retired is False
+        finally:
+            patcher.stop()
+
+    @staticmethod
+    def _patch_pool_release():
+        """Patch both halves of a pool release, to see which pools were freed."""
+        return (
+            patch.object(
+                ConnectionPool, "update_active_connections_for_reconnect", autospec=True
+            ),
+            patch.object(ConnectionPool, "disconnect_free_connections", autospec=True),
+        )
+
+    @pytest.mark.fixed_client
+    def test_mixed_refresh_releases_only_the_removed_node(self):
+        """
+        In one refresh a shard swaps roles, a replica leaves, another joins and
+        a shard stays the same: only the node that left is released.
+        """
+        before = [
+            [0, 8191, ["127.0.0.1", 7000], ["127.0.0.1", 7003]],
+            [8192, 16383, ["127.0.0.1", 7001], ["127.0.0.1", 7004]],
+        ]
+        after = [
+            [0, 8191, ["127.0.0.1", 7003], ["127.0.0.1", 7000]],
+            [8192, 16383, ["127.0.0.1", 7001], ["127.0.0.1", 7005]],
+        ]
+        patcher, nm = self._refresh_with_cluster_slots([before, after])
+        try:
+            old_clients = {
+                name: node.redis_connection for name, node in nm.nodes_cache.items()
+            }
+            update_patch, disconnect_patch = self._patch_pool_release()
+            with (
+                # Query a node that stays first, so CLUSTER SLOTS is answered by
+                # a node whose connections must be kept
+                patch("redis.cluster.random.shuffle"),
+                update_patch as update_mock,
+                disconnect_patch as disconnect_mock,
+            ):
+                nm.initialize()
+
+            assert self._freed_pools(update_mock, disconnect_mock) == {
+                id(old_clients["127.0.0.1:7004"].connection_pool)
+            }
+            for name in ("127.0.0.1:7000", "127.0.0.1:7001", "127.0.0.1:7003"):
+                assert nm.nodes_cache[name].redis_connection is old_clients[name]
+            assert nm.nodes_cache["127.0.0.1:7003"].server_type == PRIMARY
+            assert nm.nodes_cache["127.0.0.1:7000"].server_type == REPLICA
+            assert "127.0.0.1:7004" not in nm.nodes_cache
+            assert nm.nodes_cache["127.0.0.1:7005"].redis_connection is not None
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("disconnect_startup_nodes_pools", [True, False])
+    def test_refresh_keeps_pools_of_startup_nodes_in_the_topology(
+        self, disconnect_startup_nodes_pools
+    ):
+        """
+        With dynamic startup nodes the startup node that answers CLUSTER SLOTS
+        is a node of the topology, so its pool is kept whatever the flag says.
+        """
+        slots = [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003]]]
+        patcher, nm = self._refresh_with_cluster_slots([slots, slots])
+        try:
+            update_patch, disconnect_patch = self._patch_pool_release()
+            with update_patch as update_mock, disconnect_patch as disconnect_mock:
+                nm.initialize(
+                    disconnect_startup_nodes_pools=disconnect_startup_nodes_pools
+                )
+
+            assert self._freed_pools(update_mock, disconnect_mock) == set()
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("disconnect_startup_nodes_pools", [True, False])
+    def test_refresh_frees_clients_of_additional_startup_nodes(
+        self, disconnect_startup_nodes_pools
+    ):
+        """
+        An additional startup node gets a client only for this refresh, so its
+        pool is freed afterwards even when the startup node pools are kept.
+        """
+        full = [[0, 16383, ["127.0.0.1", 7000]]]
+        partial = [[0, 8191, ["127.0.0.1", 7000]]]
+        split = [
+            [0, 8191, ["127.0.0.1", 7000]],
+            [8192, 16383, ["127.0.0.1", 7001]],
+        ]
+        # The startup node covers only half of the slots, so the additional
+        # startup node is queried too
+        patcher, nm = self._refresh_with_cluster_slots([full, partial, split])
+        try:
+            update_patch, disconnect_patch = self._patch_pool_release()
+            with update_patch as update_mock, disconnect_patch as disconnect_mock:
+                nm.initialize(
+                    additional_startup_nodes_info=[("127.0.0.1", 7009)],
+                    disconnect_startup_nodes_pools=disconnect_startup_nodes_pools,
+                )
+
+            freed = self._freed_pools(update_mock, disconnect_mock)
+            assert len(freed) == 1
+            assert not freed & self._current_pools(nm)
+            assert "127.0.0.1:7009" not in nm.nodes_cache
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("disconnect_startup_nodes_pools", [True, False])
+    def test_failed_refresh_frees_clients_of_additional_startup_nodes(
+        self, disconnect_startup_nodes_pools
+    ):
+        """
+        A refresh that fails after querying an additional startup node still
+        frees the pool of the client built for it, and keeps the topology.
+        """
+        full = [[0, 16383, ["127.0.0.1", 7000]]]
+        partial = [[0, 8191, ["127.0.0.1", 7000]]]
+        # Neither node covers every slot, so both are queried and the refresh
+        # fails on the coverage check
+        patcher, nm = self._refresh_with_cluster_slots(
+            [full, partial, partial], require_full_coverage=True
+        )
+        try:
+            current_pools = self._current_pools(nm)
+            update_patch, disconnect_patch = self._patch_pool_release()
+            with update_patch as update_mock, disconnect_patch as disconnect_mock:
+                with pytest.raises(RedisClusterException):
+                    nm.initialize(
+                        additional_startup_nodes_info=[("127.0.0.1", 7009)],
+                        disconnect_startup_nodes_pools=disconnect_startup_nodes_pools,
+                    )
+
+            freed = self._freed_pools(update_mock, disconnect_mock)
+            assert len(freed) == 1
+            assert not freed & current_pools
+            assert self._current_pools(nm) == current_pools
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_refresh_frees_client_of_additional_node_whose_query_raised(self):
+        """
+        The client built for an additional startup node is freed also when its
+        CLUSTER SLOTS raises, not only when it answers.
+        """
+        partial = [[0, 8191, ["127.0.0.1", 7000]]]
+        patcher, nm = self._refresh_with_cluster_slots([partial])
+        try:
+            current_pools = self._current_pools(nm)
+
+            def execute_command(self, *args, **kwargs):
+                if self.connection_pool.connection_kwargs["port"] == 7009:
+                    raise ConnectionError("down")
+                return partial
+
+            # The patcher's mock of Redis.execute_command
+            Redis.execute_command.side_effect = execute_command
+            update_patch, disconnect_patch = self._patch_pool_release()
+            with update_patch as update_mock, disconnect_patch as disconnect_mock:
+                nm.initialize(additional_startup_nodes_info=[("127.0.0.1", 7009)])
+
+            freed = self._freed_pools(update_mock, disconnect_mock)
+            assert len(freed) == 1
+            assert not freed & current_pools
+            assert self._current_pools(nm) == current_pools
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_additional_startup_node_that_is_a_startup_node_keeps_its_client(self):
+        """
+        An additional startup node that is already a startup node is queried
+        through that node's client, and not again through a new client that
+        would replace the live node's one.
+        """
+        partial = [[0, 8191, ["127.0.0.1", 7000]]]
+        patcher, nm = self._refresh_with_cluster_slots([partial, partial])
+        try:
+            old_client = nm.nodes_cache["127.0.0.1:7000"].redis_connection
+            update_patch, disconnect_patch = self._patch_pool_release()
+            with (
+                patch.object(
+                    nm, "create_redis_node", wraps=nm.create_redis_node
+                ) as create_mock,
+                update_patch as update_mock,
+                disconnect_patch as disconnect_mock,
+            ):
+                nm.initialize(additional_startup_nodes_info=[("127.0.0.1", 7000)])
+
+            create_mock.assert_not_called()
+            assert self._freed_pools(update_mock, disconnect_mock) == set()
+            assert nm.nodes_cache["127.0.0.1:7000"].redis_connection is old_client
+            assert nm.startup_nodes["127.0.0.1:7000"].redis_connection is old_client
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_localhost_remapped_startup_node_keeps_its_client(self):
+        """
+        With a remap to localhost, the refresh hint of a MOVED redirect is
+        localhost:port, while the startup node is named after the resolved
+        address. It is the same node, so it keeps its client.
+        """
+
+        def address_remap(address):
+            host, port = address
+            return "localhost", port + 1000
+
+        partial = [[0, 8191, ["127.0.0.1", 7000]]]
+        patcher, nm = self._refresh_with_cluster_slots(
+            [partial, partial], address_remap=address_remap
+        )
+        try:
+            startup_node = nm.startup_nodes[get_node_name(_resolve_localhost(), 8000)]
+            old_client = startup_node.redis_connection
+            # The patcher's mock of Redis.execute_command
+            Redis.execute_command.reset_mock()
+            # The hint _execute_command passes on for a MOVED to 7000
+            nm.initialize(
+                additional_startup_nodes_info=[nm.remap_host_port("127.0.0.1", 7000)]
+            )
+
+            assert [c.args[0] for c in Redis.execute_command.call_args_list] == [
+                old_client
+            ]
+            assert startup_node.redis_connection is old_client
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_refresh_without_full_coverage_builds_no_node_clients(self):
+        """
+        A refresh that fails the full-coverage check raises before it builds
+        clients for the nodes it discovered.
+        """
+        full = [[0, 16383, ["127.0.0.1", 7000]]]
+        partial = [[0, 8191, ["127.0.0.1", 7001]]]
+        patcher, nm = self._refresh_with_cluster_slots(
+            [full, partial], require_full_coverage=True
+        )
+        try:
+            current_pools = self._current_pools(nm)
+            with patch.object(
+                nm, "create_redis_node", wraps=nm.create_redis_node
+            ) as create_mock:
+                with pytest.raises(RedisClusterException):
+                    nm.initialize()
+
+            create_mock.assert_not_called()
+            assert "127.0.0.1:7001" not in nm.nodes_cache
+            assert self._current_pools(nm) == current_pools
+        finally:
+            patcher.stop()
+
+    @staticmethod
+    def _streaming_credential_provider():
+        class FakeStreamingCredentialProvider(StreamingCredentialProvider):
+            def __init__(self):
+                self.on_next_callback = None
+
+            def get_credentials(self):
+                return "default", "token"
+
+            def on_next(self, callback):
+                self.on_next_callback = callback
+
+            def on_error(self, callback):
+                pass
+
+            def is_streaming(self) -> bool:
+                return False
+
+        return FakeStreamingCredentialProvider()
+
+    @staticmethod
+    def _re_authed_pools(credential_provider):
+        with patch.object(
+            ConnectionPool, "re_auth_callback", autospec=True
+        ) as re_auth_mock:
+            credential_provider.on_next_callback(Mock())
+        pools = [c.args[0] for c in re_auth_mock.call_args_list]
+        assert len(pools) == len({id(p) for p in pools})
+        return {id(p) for p in pools}
+
+    @staticmethod
+    def _current_pools(nm):
+        return {
+            id(node.redis_connection.connection_pool)
+            for node in nm.nodes_cache.values()
+        }
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "after",
+        [
+            # no topology change
+            [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003]]],
+            # a node joins
+            [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003], ["127.0.0.1", 7004]]],
+            # a node leaves
+            [[0, 16383, ["127.0.0.1", 7000]]],
+        ],
+        ids=["unchanged", "node_added", "node_removed"],
+    )
+    def test_refresh_keeps_re_auth_on_every_current_pool(self, after):
+        """
+        A streaming credential provider keeps only the last callback, so after
+        every refresh the callback must cover the pool of every current node -
+        not only the pools created by that refresh - and no removed one.
+        """
+        before = [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003]]]
+        credential_provider = self._streaming_credential_provider()
+        patcher, nm = self._refresh_with_cluster_slots(
+            [before, after], credential_provider=credential_provider
+        )
+        try:
+            assert self._re_authed_pools(credential_provider) == self._current_pools(nm)
+
+            nm.initialize()
+
+            assert self._re_authed_pools(credential_provider) == self._current_pools(nm)
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_failed_refresh_keeps_re_auth_on_every_current_pool(self):
+        """
+        Every client a refresh builds - for an additional startup node or a new
+        node - registers its own pool with the credential provider. A refresh
+        that then fails must register the current pools again, or re-auth
+        would cover only those clients until the next successful refresh.
+        """
+        full = [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003]]]
+        partial = [[0, 8000, ["127.0.0.1", 7005]]]
+        credential_provider = self._streaming_credential_provider()
+        patcher, nm = self._refresh_with_cluster_slots(
+            [full, partial, partial, partial],
+            credential_provider=credential_provider,
+            require_full_coverage=True,
+        )
+        try:
+            with pytest.raises(RedisClusterException, match="not covered"):
+                nm.initialize(additional_startup_nodes_info=[("127.0.0.1", 7009)])
+
+            assert set(nm.nodes_cache) == {"127.0.0.1:7000", "127.0.0.1:7003"}
+            assert self._re_authed_pools(credential_provider) == self._current_pools(nm)
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_failed_re_auth_does_not_stop_the_other_pools(self):
+        """
+        A pool whose re-authentication raises does not stop the remaining pools
+        from being re-authenticated. The first error is raised afterwards.
+        """
+        slots = [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003]]]
+        credential_provider = self._streaming_credential_provider()
+        patcher, nm = self._refresh_with_cluster_slots(
+            [slots], credential_provider=credential_provider
+        )
+        re_authed = []
+
+        def re_auth_callback(pool, token):
+            re_authed.append(id(pool))
+            if len(re_authed) == 1:
+                raise AuthenticationError("first")
+            raise AuthenticationError("second")
+
+        try:
+            with patch.object(
+                ConnectionPool,
+                "re_auth_callback",
+                autospec=True,
+                side_effect=re_auth_callback,
+            ):
+                with pytest.raises(AuthenticationError, match="first"):
+                    credential_provider.on_next_callback(Mock())
+
+            assert set(re_authed) == self._current_pools(nm)
+        finally:
+            patcher.stop()
+
+    @pytest.mark.fixed_client
+    def test_lazy_node_connection_keeps_re_auth_on_every_pool(self):
+        """
+        Creating the client of a node added by a MOVED redirect must not narrow
+        re-authentication down to that node.
+        """
+        slots = [[0, 16383, ["127.0.0.1", 7000], ["127.0.0.1", 7003]]]
+        credential_provider = self._streaming_credential_provider()
+        patcher, nm = self._refresh_with_cluster_slots(
+            [slots], credential_provider=credential_provider
+        )
+        try:
+            nm.move_slot(MovedError("0 127.0.0.1:7005"))
+            new_node = nm.nodes_cache["127.0.0.1:7005"]
+            assert new_node.redis_connection is None
+
+            nm.create_redis_connections([new_node])
+
+            assert self._re_authed_pools(credential_provider) == self._current_pools(nm)
+            assert len(self._current_pools(nm)) == 3
+        finally:
+            patcher.stop()
+
     @pytest.mark.fixed_client
     def test_init_slots_cache_cluster_mode_disabled(self):
         """
@@ -2988,7 +8642,42 @@ class TestNodesManager:
                 port=default_port,
                 cluster_enabled=False,
             )
-            assert "Cluster mode is not enabled on this node" in str(e.value)
+        assert "Cluster mode is not enabled on this node" in str(e.value)
+
+    @pytest.mark.fixed_client
+    def test_unreachable_error_is_reserved_for_connectivity_failures(self):
+        """
+        RedisClusterUnreachableError is raised when no startup node could be
+        contacted, but not when a node responded and rejected CLUSTER SLOTS:
+        MultiDB registers the unreachable subtype as retryable, so a
+        deterministic configuration error must keep surfacing as a plain
+        RedisClusterException. Authentication failures subclass ConnectionError
+        but cannot be repaired by a failover, so they stay plain as well.
+        """
+        with patch.object(NodesManager, "create_redis_node") as create_redis_node:
+            create_redis_node.side_effect = ConnectionError("mock connection error")
+
+            with pytest.raises(RedisClusterUnreachableError) as e:
+                RedisCluster(startup_nodes=[ClusterNode("127.0.0.1", 7000)])
+            assert "Redis Cluster cannot be connected" in str(e.value)
+
+        with patch.object(NodesManager, "create_redis_node") as create_redis_node:
+            create_redis_node.side_effect = AuthenticationError("invalid password")
+
+            with pytest.raises(RedisClusterException) as e:
+                RedisCluster(startup_nodes=[ClusterNode("127.0.0.1", 7000)])
+            assert not isinstance(e.value, RedisClusterUnreachableError)
+            assert "invalid password" in str(e.value)
+
+        with pytest.raises(RedisClusterException) as e:
+            get_mocked_redis_client(
+                cluster_slots_raise_error=True,
+                host=default_host,
+                port=default_port,
+                cluster_enabled=False,
+            )
+        assert not isinstance(e.value, RedisClusterUnreachableError)
+        assert "Cluster mode is not enabled on this node" in str(e.value)
 
     @pytest.mark.fixed_client
     def test_empty_startup_nodes(self):
@@ -3064,13 +8753,14 @@ class TestNodesManager:
             ), str(ex.value)
 
     @pytest.mark.fixed_client
-    def test_cluster_one_instance(self):
+    @pytest.mark.parametrize("host", ["", None])
+    def test_cluster_one_instance(self, host):
         """
         If the cluster exists of only 1 node then there is some hacks that must
         be validated they work.
         """
         node = ClusterNode(default_host, default_port)
-        cluster_slots = [[0, 16383, ["", default_port]]]
+        cluster_slots = [[0, 16383, [host, default_port]]]
         rc = get_mocked_redis_client(startup_nodes=[node], cluster_slots=cluster_slots)
 
         n = rc.nodes_manager
@@ -3082,6 +8772,32 @@ class TestNodesManager:
         assert len(n.slots_cache) == REDIS_CLUSTER_HASH_SLOTS
         for i in range(0, REDIS_CLUSTER_HASH_SLOTS):
             assert n.slots_cache[i] == [n_node]
+
+    @pytest.mark.fixed_client
+    def test_init_slots_cache_without_hosts(self):
+        """
+        A cluster whose endpoint is unknown (cluster-preferred-endpoint-type
+        unknown-endpoint) sends null hosts in CLUSTER SLOTS, and its nodes are
+        reached on the host of the startup node that answered.
+        """
+        cluster_slots = [
+            [0, 8191, [None, 7000, "node_0"], [None, 7003, "node_3"]],
+            [8192, 16383, [None, 7001, "node_1"], [None, 7002, "node_2"]],
+        ]
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, cluster_slots=cluster_slots
+        )
+
+        n = rc.nodes_manager
+        assert [node.name for node in n.slots_cache[0]] == [
+            f"{default_host}:7000",
+            f"{default_host}:7003",
+        ]
+        assert [node.name for node in n.slots_cache[16383]] == [
+            f"{default_host}:7001",
+            f"{default_host}:7002",
+        ]
+        assert len(n.nodes_cache) == 4
 
     @pytest.mark.fixed_client
     def test_init_with_down_node(self):
@@ -3185,6 +8901,113 @@ class TestNodesManager:
             )
 
     @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "connection_pool_class", [ConnectionPool, BlockingConnectionPool]
+    )
+    def test_connection_pool_class_with_host_and_port(self, connection_pool_class):
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            cluster_slots=default_cluster_slots,
+            connection_pool_class=connection_pool_class,
+        )
+
+        for node in rc.nodes_manager.nodes_cache.values():
+            assert isinstance(
+                node.redis_connection.connection_pool, connection_pool_class
+            )
+
+    @pytest.mark.fixed_client
+    def test_connection_class_with_host_and_port(self):
+        class MyConnection(Connection):
+            pass
+
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            cluster_slots=default_cluster_slots,
+            connection_class=MyConnection,
+        )
+
+        for node in rc.nodes_manager.nodes_cache.values():
+            pool = node.redis_connection.connection_pool
+            assert pool.connection_class is MyConnection
+            assert isinstance(pool.make_connection(), MyConnection)
+
+    @pytest.mark.fixed_client
+    def test_ssl_options_without_ssl_with_host_and_port(self):
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            cluster_slots=default_cluster_slots,
+            ssl=False,
+            ssl_cert_reqs="none",
+        )
+
+        for node in rc.nodes_manager.nodes_cache.values():
+            pool = node.redis_connection.connection_pool
+            assert pool.connection_class is Connection
+            assert isinstance(pool.make_connection(), Connection)
+
+    @pytest.mark.fixed_client
+    def test_ssl_connection_class_keeps_ssl_options_with_host_and_port(self):
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            cluster_slots=default_cluster_slots,
+            connection_class=SSLConnection,
+            ssl_cert_reqs="none",
+        )
+
+        for node in rc.nodes_manager.nodes_cache.values():
+            connection = node.redis_connection.connection_pool.make_connection()
+            assert isinstance(connection, SSLConnection)
+            assert connection.cert_reqs == ssl.CERT_NONE
+
+    @pytest.mark.fixed_client
+    def test_ssl_pool_default_keeps_ssl_options_with_host_and_port(self):
+        class SSLConnectionPool(ConnectionPool):
+            def __init__(self, connection_class=SSLConnection, **kwargs):
+                super().__init__(connection_class=connection_class, **kwargs)
+
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            cluster_slots=default_cluster_slots,
+            connection_pool_class=SSLConnectionPool,
+            ssl_cert_reqs="none",
+        )
+
+        for node in rc.nodes_manager.nodes_cache.values():
+            connection = node.redis_connection.connection_pool.make_connection()
+            assert isinstance(connection, SSLConnection)
+            assert connection.cert_reqs == ssl.CERT_NONE
+
+    @pytest.mark.fixed_client
+    def test_connection_pool_with_host_and_port(self):
+        pool = ConnectionPool(host=default_host, port=default_port)
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            cluster_slots=default_cluster_slots,
+            connection_pool=pool,
+        )
+
+        for node in rc.nodes_manager.nodes_cache.values():
+            assert node.redis_connection.connection_pool is pool
+            assert node.redis_connection.auto_close_connection_pool is False
+
+    @pytest.mark.fixed_client
+    def test_url_node_clients_close_their_pool(self):
+        rc = get_mocked_redis_client(
+            url="redis://my@DNS.com:7000",
+            cluster_slots=default_cluster_slots,
+        )
+
+        for node in rc.nodes_manager.nodes_cache.values():
+            assert node.redis_connection.auto_close_connection_pool is True
+
+    @pytest.mark.fixed_client
     @pytest.mark.parametrize("queue_class", [Queue, LifoQueue])
     def test_allow_custom_queue_class(self, queue_class):
         rc = get_mocked_redis_client(
@@ -3281,6 +9104,63 @@ class TestNodesManager:
             # Verify that the nodes_cache is still consistent
             assert len(nm.nodes_cache) > 0
             assert len(nm.slots_cache) > 0
+
+    @pytest.mark.fixed_client
+    def test_reentrant_initialize_is_skipped(self):
+        """
+        A re-entrant initialize call on the thread that is already refreshing
+        the topology must be skipped instead of running a nested refresh.
+
+        This is the shape produced by an SMIGRATED push notification that
+        arrives on the CLUSTER SLOTS response and is handled inline on the
+        refreshing thread: the maintenance handler calls initialize() again on
+        that same thread. A nested refresh would reset() and swap the caches
+        underneath the outer call, which then overwrites them with its own
+        older snapshot.
+        """
+        initialization_count = {"count": 0}
+        reentrant_calls = {"count": 0}
+        # The NodesManager constructor runs its own initialize; only re-enter
+        # once the instance exists and the counters have been reset.
+        armed = {"on": False}
+
+        with patch.object(Redis, "execute_command") as execute_command_mock:
+
+            def execute_command(*_args, **_kwargs):
+                if _args[0] == "CLUSTER SLOTS":
+                    initialization_count["count"] += 1
+                    # Re-enter initialize on this same thread, exactly once, the
+                    # way an inline push notification handler would.
+                    if armed["on"] and reentrant_calls["count"] == 0:
+                        reentrant_calls["count"] += 1
+                        nm.initialize()
+                    return default_cluster_slots
+                else:
+                    return execute_command_mock(*_args, **_kwargs)
+
+            execute_command_mock.side_effect = execute_command
+
+            nm = NodesManager(
+                startup_nodes=[ClusterNode(host=default_host, port=default_port)],
+                from_url=False,
+                require_full_coverage=False,
+                dynamic_startup_nodes=True,
+            )
+
+            initialization_count["count"] = 0
+            armed["on"] = True
+
+            nm.initialize()
+
+            # The re-entrant call must not have issued a second CLUSTER SLOTS.
+            assert reentrant_calls["count"] == 1
+            assert initialization_count["count"] == 1
+
+            # The outer refresh published a consistent topology and released
+            # ownership, so a later call is not affected by the guard.
+            assert len(nm.nodes_cache) > 0
+            assert len(nm.slots_cache) > 0
+            assert nm._initializing_thread_id is None
 
     @pytest.mark.fixed_client
     def test_concurrent_slot_moves(self):
@@ -3514,6 +9394,60 @@ class TestNodesManager:
         listener.listen.assert_not_called()
 
     @pytest.mark.fixed_client
+    def test_move_slot_remaps_redirect_address(self):
+        """
+        move_slot() must apply address_remap to the redirect address, which is
+        the one the node advertises, and never cache the unmapped address.
+        """
+
+        def address_remap(address):
+            host, port = address
+            return host, port + 1000
+
+        r = get_mocked_redis_client(
+            host=default_host, port=default_port, address_remap=address_remap
+        )
+        nm = r.nodes_manager
+        # Default layout: slot 0 -> 127.0.0.1:7000, cached as 127.0.0.1:8000.
+        # Redirect to the primary of a different shard, by its advertised address.
+        nm.move_slot(MovedError("0 127.0.0.1:7001"))
+
+        assert [node.name for node in nm.slots_cache[0]] == ["127.0.0.1:8001"]
+        assert "127.0.0.1:7001" not in nm.nodes_cache
+
+        # A node not in the cache yet is added under its remapped address.
+        nm.move_slot(MovedError("0 127.0.0.1:7006"))
+
+        assert [node.name for node in nm.slots_cache[0]] == ["127.0.0.1:8006"]
+        assert "127.0.0.1:7006" not in nm.nodes_cache
+
+    @pytest.mark.fixed_client
+    def test_move_slot_resolves_localhost_once(self):
+        """
+        A remap to localhost must be resolved once and reused, not on every
+        node created or redirect looked up.
+        """
+
+        def address_remap(address):
+            host, port = address
+            return "localhost", port + 1000
+
+        _resolve_localhost.cache_clear()
+        try:
+            with patch("socket.gethostbyname", return_value="127.0.0.1") as resolve:
+                r = get_mocked_redis_client(
+                    host=default_host, port=default_port, address_remap=address_remap
+                )
+                nm = r.nodes_manager
+                nm.move_slot(MovedError("0 127.0.0.1:7001"))
+                nm.move_slot(MovedError("0 127.0.0.1:7002"))
+
+            assert [node.name for node in nm.slots_cache[0]] == ["127.0.0.1:8002"]
+            resolve.assert_called_once_with("localhost")
+        finally:
+            _resolve_localhost.cache_clear()
+
+    @pytest.mark.fixed_client
     def test_move_node_to_end_of_cached_nodes(self):
         """
         Test that move_node_to_end_of_cached_nodes moves a node to the end of
@@ -3684,6 +9618,55 @@ class TestClusterPubSubWithMocks:
 
         active_pubsub.connection.disconnect.assert_called_once()
 
+    def test_reset_takes_the_pubsub_lock_before_the_shard_state_lock(self):
+        """
+        reset() must take _lock first. The re-auth listener takes the two in
+        that order: it holds _lock, and a reconnect while sending AUTH replays
+        the shard channels through on_connect -> ssubscribe, which waits for
+        _shard_state_lock. Taking them the other way round in reset() deadlocks
+        a close() against a token rotation.
+        """
+        cluster = Mock()
+        pubsub = self._make_pubsub(cluster)
+        real_lock = pubsub._lock
+        blocked = threading.Event()
+
+        class _ReportingLock:
+            """Delegates to the real RLock, reporting a blocking acquire."""
+
+            def acquire(self, *args, **kwargs):
+                if real_lock.acquire(False):
+                    return True
+                blocked.set()
+                return real_lock.acquire(*args, **kwargs)
+
+            def release(self):
+                real_lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return True
+
+            def __exit__(self, *exc_info):
+                self.release()
+
+        pubsub._lock = _ReportingLock()
+
+        # Stand in for the re-auth, which holds _lock first
+        with pubsub._lock:
+            resetter = threading.Thread(target=pubsub.reset)
+            resetter.start()
+            # reset() cannot get past _lock while it is held here
+            assert blocked.wait(timeout=5.0)
+            # The re-auth's second lock: free, unless reset() took it first
+            acquired = pubsub._shard_state_lock.acquire(timeout=5.0)
+            if acquired:
+                pubsub._shard_state_lock.release()
+
+        resetter.join(timeout=5.0)
+        assert acquired, "reset() waits for _lock while holding _shard_state_lock"
+        assert not resetter.is_alive()
+
 
 @pytest.mark.onlycluster
 class TestClusterPubSubObject:
@@ -3801,6 +9784,189 @@ class TestClusterPubSubObject:
         mock_node_conn.disconnect.assert_called_once()
 
 
+@pytest.mark.fixed_client
+def test_client_list_iter_blocked_on_cluster_pipeline():
+    """
+    client_list_iter sends the same CLIENT LIST command as client_list, which
+    PIPELINE_BLOCKED_COMMANDS blocks on ClusterPipeline. client_list_iter has
+    no wire-command entry of its own to add there, so it must be blocked
+    explicitly too, or it would fall through to the inherited implementation
+    and queue CLIENT LIST like a real pipelined command instead of raising.
+    """
+    r = get_mocked_redis_client(host=default_host, port=default_port)
+    try:
+        pipe = r.pipeline()
+        with pytest.raises(RedisClusterException):
+            pipe.client_list_iter()
+    finally:
+        r.close()
+
+
+@pytest.mark.fixed_client
+def test_evalsha_not_in_pipeline_blocked_commands():
+    """EVALSHA must be usable in ClusterPipeline (see #2914)."""
+    assert "EVALSHA" not in PIPELINE_BLOCKED_COMMANDS
+
+
+@pytest.mark.fixed_client
+def test_evalsha_can_be_queued_on_cluster_pipeline():
+    """
+    Queuing EVALSHA on a ClusterPipeline must not raise the historical
+    'blocked when running redis in cluster mode' error. Slot selection for
+    EVALSHA is already handled by RedisCluster.determine_slot().
+    """
+    r = get_mocked_redis_client(host=default_host, port=default_port)
+    try:
+        pipe = r.pipeline()
+        sha = "a" * 40
+        returned = pipe.evalsha(sha, 1, "foo", "bar")
+        assert returned is pipe
+
+        queue = pipe._execution_strategy.command_queue
+        assert len(queue) == 1
+        assert queue[0].args == ("EVALSHA", sha, 1, "foo", "bar")
+
+        assert r.determine_slot("EVALSHA", sha, 1, "foo", "bar") == key_slot(b"foo")
+    finally:
+        r.close()
+
+
+@pytest.mark.fixed_client
+def test_script_queues_evalsha_on_cluster_pipeline():
+    """Script must queue EVALSHA on ClusterPipeline without calling script_load."""
+    r = get_mocked_redis_client(host=default_host, port=default_port)
+    try:
+        script = r.register_script("return 1")
+        with r.pipeline() as pipe:
+            script(client=pipe)
+            queue = pipe._execution_strategy.command_queue
+            assert len(queue) == 1
+            assert queue[0].args[0] == "EVALSHA"
+            assert queue[0].args[1] == script.sha
+    finally:
+        r.close()
+
+
+@pytest.mark.fixed_client
+def test_evalsha_zero_keys_pipeline_execute_skips_get_command_keys():
+    """
+    Sync ClusterPipeline must route EVALSHA via determine_slot, not
+    COMMAND GETKEYS. Redis <7 fails on GETKEYS for EVALSHA with numkeys=0.
+    """
+    r = get_mocked_redis_client(host=default_host, port=default_port)
+    try:
+        mock_all_nodes_resp(r, 42)
+        sha = "a" * 40
+        with r.pipeline() as pipe:
+            pipe.evalsha(sha, 0)
+            with patch.object(
+                pipe,
+                "_get_command_keys",
+                side_effect=AssertionError(
+                    "COMMAND GETKEYS must not be used for EVALSHA"
+                ),
+            ):
+                assert pipe.execute() == [42]
+    finally:
+        r.close()
+
+
+@pytest.mark.fixed_client
+def test_evalsha_zero_keys_reuses_slot_in_transaction():
+    """
+    Zero-key EVALSHA in a transactional pipeline must reuse one slot so
+    execute() does not raise CrossSlotTransactionError.
+    """
+    r = get_mocked_redis_client(host=default_host, port=default_port)
+    try:
+        sha = "a" * 40
+        with r.pipeline(transaction=True) as pipe:
+            pipe.evalsha(sha, 0)
+            pipe.evalsha(sha, 0)
+            slots = pipe._execution_strategy._pipeline_slots
+            assert len(slots) == 1
+
+            # Keyed follow-up must retarget without needing a live COMMAND map.
+            keyed_slot = key_slot(b"foo")
+            with patch.object(pipe, "determine_slot", return_value=keyed_slot):
+                pipe.set("foo", "bar")
+            assert pipe._execution_strategy._pipeline_slots == {keyed_slot}
+            assert pipe._execution_strategy._transaction_has_keyed_slot is True
+    finally:
+        r.close()
+
+
+@pytest.mark.fixed_client
+def test_evalsha_zero_keys_follows_keyed_slot_in_transaction():
+    """Zero-key EVALSHA after a keyed slot is fixed reuses that slot."""
+    r = get_mocked_redis_client(host=default_host, port=default_port)
+    try:
+        sha = "a" * 40
+        with r.pipeline(transaction=True) as pipe:
+            strategy = pipe._execution_strategy
+            strategy._pipeline_slots = {key_slot(b"foo")}
+            strategy._transaction_has_keyed_slot = True
+            pipe.evalsha(sha, 0)
+            assert strategy._pipeline_slots == {key_slot(b"foo")}
+    finally:
+        r.close()
+
+
+@pytest.mark.fixed_client
+def test_slotless_command_does_not_lock_keyed_slot_flag():
+    """Slotless commands must not block later keyed retargeting."""
+    r = get_mocked_redis_client(host=default_host, port=default_port)
+    try:
+        sha = "a" * 40
+        with r.pipeline(transaction=True) as pipe:
+            pipe.evalsha(sha, 0)
+            assert pipe._execution_strategy._transaction_has_keyed_slot is False
+
+            with patch.object(pipe, "determine_slot", return_value=None):
+                pipe.execute_command("CLIENT TRACKING", "ON")
+            assert pipe._execution_strategy._transaction_has_keyed_slot is False
+
+            keyed_slot = key_slot(b"foo")
+            with patch.object(pipe, "determine_slot", return_value=keyed_slot):
+                pipe.set("foo", "bar")
+            assert pipe._execution_strategy._pipeline_slots == {keyed_slot}
+            assert pipe._execution_strategy._transaction_has_keyed_slot is True
+    finally:
+        r.close()
+
+
+@pytest.mark.fixed_client
+def test_evalsha_zero_keys_then_cross_slot_raises_at_execute():
+    """
+    Zero-key EVALSHA retarget must not swallow a later true cross-slot
+    conflict: two keyed commands on different slots still raise at execute().
+    """
+    r = get_mocked_redis_client(host=default_host, port=default_port)
+    try:
+        sha = "a" * 40
+        slot_a = key_slot(b"{foo}a")
+        slot_b = key_slot(b"{bar}b")
+        assert slot_a != slot_b
+        with r.pipeline(transaction=True) as pipe:
+            with patch.object(
+                pipe, "determine_slot", side_effect=[111, slot_a, slot_b]
+            ):
+                pipe.evalsha(sha, 0)
+                pipe.set("{foo}a", "1")
+                pipe.set("{bar}b", "2")
+            assert pipe._execution_strategy._pipeline_slots == {slot_a, slot_b}
+            with pytest.raises(
+                CrossSlotTransactionError,
+                match=(
+                    "All keys involved in a cluster transaction "
+                    "must map to the same slot"
+                ),
+            ):
+                pipe.execute()
+    finally:
+        r.close()
+
+
 @pytest.mark.onlycluster
 class TestClusterPipeline:
     """
@@ -3835,6 +10001,73 @@ class TestClusterPipeline:
         assert (
             str(ex.value).startswith("shard_hint is deprecated in cluster mode") is True
         )
+
+    @skip_if_server_version_lt("7.0.0")
+    def test_a_retry_of_the_pipeline_resends_only_the_unanswered_commands(
+        self, r, no_cluster_retry_delay
+    ):
+        """
+        An error the pipeline does not retry per command, such as CLUSTERDOWN, retries the
+        whole pipeline. That retry resends only the commands no node answered: a write
+        that already succeeded would otherwise run twice. The reply of an answered command
+        is kept as it was parsed, so its response callback is not applied a second time.
+        """
+        first, second = _keys_on_every_shard(r, "stack")[:2]
+        slots = r.execute_command("CLUSTER SLOTS")
+        failed = []
+
+        def fail(args):
+            if args == ("INCR", second) and not failed:
+                failed.append(args)
+                return ClusterDownError("CLUSTERDOWN The cluster is down")
+            return None
+
+        with _pipelined_commands(fail) as batches:
+            with r.pipeline() as pipe:
+                pipe.execute_command("INCR", first)
+                pipe.execute_command("CLUSTER SLOTS")
+                pipe.execute_command("INCR", second)
+                assert pipe.execute() == [1, slots, 1]
+
+        assert failed
+        # Each command reached the server once: the failed one only on the retry
+        assert sorted(args for batch in batches for args, _ in batch) == sorted(
+            [("INCR", first), ("CLUSTER SLOTS",), ("INCR", second)]
+        )
+
+    def test_evalsha_in_pipeline(self, r):
+        """
+        EVALSHA is allowed in ClusterPipeline when keys map to one slot
+        and the script is already loaded on cluster primaries (#2914).
+        """
+        multiply = "return redis.call('GET', KEYS[1]) * ARGV[1]"
+        sha = r.script_load(multiply)
+        # hash tag keeps the key on a known slot for the pipeline
+        r.set("{user}a", 2)
+        with r.pipeline() as pipe:
+            pipe.evalsha(sha, 1, "{user}a", 3)
+            assert pipe.execute() == [6]
+
+    def test_evalsha_zero_keys_in_pipeline(self, r):
+        """
+        EVALSHA with numkeys=0 must execute in ClusterPipeline without
+        calling COMMAND GETKEYS (broken on Redis <7 for this case).
+        """
+        sha = r.script_load("return 42")
+        with r.pipeline() as pipe:
+            pipe.evalsha(sha, 0)
+            assert pipe.execute() == [42]
+
+    def test_evalsha_zero_keys_in_transaction_pipeline(self, r):
+        """
+        Multiple zero-key EVALSHA calls in a transactional pipeline share
+        one slot and execute successfully.
+        """
+        sha = r.script_load("return 42")
+        with r.pipeline(transaction=True) as pipe:
+            pipe.evalsha(sha, 0)
+            pipe.evalsha(sha, 0)
+            assert pipe.execute() == [42, 42]
 
     def test_redis_cluster_pipeline(self, r):
         """
@@ -3905,6 +10138,41 @@ class TestClusterPipeline:
             r["{key}:b"] = 2
             pipe.delete("{key}:a", "{key}:b")
             assert pipe.execute()
+
+    def test_touch_single(self, r):
+        """
+        Test that touch is queued and executed with the pipeline
+        """
+        r["a"] = 1
+        with r.pipeline(transaction=False) as pipe:
+            assert pipe.touch("a") is pipe
+            assert len(pipe) == 1
+            assert pipe.execute() == [1]
+
+    def test_touch_cross_slot(self, r):
+        """
+        Test that touch over keys in different slots is queued as one command
+        and returns the summed count
+        """
+        r["a"] = 1
+        r["b"] = 2
+        assert r.keyslot("a") != r.keyslot("b")
+        with r.pipeline(transaction=False) as pipe:
+            pipe.touch("a", "b")
+            assert len(pipe) == 1
+            assert pipe.execute() == [2]
+
+    def test_touch_not_required_from_execution_strategy_subclasses(self):
+        """
+        Test that a strategy that does not define touch can still be
+        instantiated, and that its touch falls back to execute_command
+        """
+        stubs = {
+            name: lambda self, *args, **kwargs: args
+            for name in ExecutionStrategy.__abstractmethods__
+        }
+        strategy = type("StrategyWithoutTouch", (ExecutionStrategy,), stubs)()
+        assert strategy.touch("a", "b") == ("TOUCH", "a", "b")
 
     def test_unlink_single(self, r):
         """
@@ -4064,6 +10332,7 @@ class TestClusterPipeline:
             assert node.redis_connection.connection.read_response.called
             assert isinstance(res[0], ConnectionError)
 
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
     def test_connection_error_raised(self, r):
         """
         Test that the pipeline raises an error on connection error when
@@ -4339,6 +10608,7 @@ class TestClusterPipeline:
             )
 
 
+@skip_if_redis_enterprise()
 @pytest.mark.onlycluster
 class TestReadOnlyPipeline:
     """
@@ -4403,9 +10673,6 @@ class TestReadOnlyPipeline:
         ro = _get_client(RedisCluster, request, read_from_replicas=True)
         key = "bar"
         ro.set(key, "foo")
-        import time
-
-        time.sleep(0.2)
         with ro.pipeline() as readonly_pipe:
             mock_all_nodes_resp(ro, "MOCK_OK")
             assert readonly_pipe.read_from_replicas is True
@@ -4442,9 +10709,6 @@ class TestReadOnlyPipeline:
         )
         key = "bar"
         ro.set(key, "foo")
-        import time
-
-        time.sleep(0.2)
 
         with ro.pipeline() as readonly_pipe:
             mock_all_nodes_resp(ro, "MOCK_OK")
@@ -4566,10 +10830,7 @@ class TestClusterMetricsRecording:
             collector = RedisMetricsCollector(mock_meter, config)
 
         # Patch the recorder to use our collector
-        with patch.object(recorder, "_get_or_create_collector", return_value=collector):
-            # Also set the collector directly to ensure it's used
-            recorder._metrics_collector = collector
-
+        with patch.object(recorder, "_metrics_collector", collector):
             # Create a new event dispatcher and attach it to the cluster
             event_dispatcher = EventDispatcher()
             r._event_dispatcher = event_dispatcher
@@ -4779,10 +11040,7 @@ class TestClusterPipelineMetricsRecording:
             collector = RedisMetricsCollector(mock_meter, config)
 
         # Patch the recorder to use our collector
-        with patch.object(recorder, "_get_or_create_collector", return_value=collector):
-            # Also set the collector directly to ensure it's used
-            recorder._metrics_collector = collector
-
+        with patch.object(recorder, "_metrics_collector", collector):
             # Create a new event dispatcher and attach it to the cluster
             event_dispatcher = EventDispatcher()
             r._event_dispatcher = event_dispatcher
@@ -5041,3 +11299,109 @@ class TestClusterPipelineMetricsRecording:
             duration = call_obj[0][0]
             assert isinstance(duration, float)
             assert duration >= 0
+
+
+def test_cluster_shards_slots_shape_is_protocol_agnostic():
+    """CLUSTER SHARDS slots must be the same (start, end) tuples whether the reply
+    arrived as RESP2 (flat shard arrays) or RESP3 (shard maps). The slots value is
+    a flat ``[start, end, ...]`` integer array on both protocols; only the outer
+    shard container changes, so both parse paths must pair it identically."""
+    resp2 = [
+        [
+            b"slots",
+            [0, 5460, 10000, 11000],
+            b"nodes",
+            [[b"id", b"abc", b"role", b"master"]],
+        ]
+    ]
+    resp3 = [
+        {
+            b"slots": [0, 5460, 10000, 11000],
+            b"nodes": [{b"id": b"abc", b"role": b"master"}],
+        }
+    ]
+    expected = [(0, 5460), (10000, 11000)]
+
+    for parser in (parse_cluster_shards_unified, parse_cluster_shards_with_str_keys):
+        assert parser(resp2)[0]["slots"] == expected
+        assert parser(resp3)[0]["slots"] == expected
+        assert parser(resp2)[0]["slots"] == parser(resp3)[0]["slots"]
+
+    # An empty CLUSTER SHARDS reply (node with no slots assigned) must not raise.
+    assert parse_cluster_shards([]) == []
+    assert parse_cluster_shards_unified([]) == []
+    assert parse_cluster_shards_with_str_keys([]) == []
+
+
+@pytest.mark.fixed_client
+def test_node_commands_read_drains_the_replies_after_an_auth_error():
+    """
+    An auth error keeps the socket, so the node's remaining replies are read
+    and every command of the node fails with that error.
+    """
+    connection = Mock()
+    auth_error = AuthenticationError("NOAUTH")
+    parse_response = Mock(side_effect=[auth_error, b"OK", b"value"])
+    node_commands = redis.cluster.NodeCommands(parse_response, Mock(), connection)
+    for args in (("GET", "a"), ("SET", "a", "1"), ("GET", "a")):
+        node_commands.append(redis.cluster.PipelineCommand(args))
+
+    node_commands.write()
+    node_commands.read()
+
+    assert parse_response.call_count == 3
+    assert all(c.result is auth_error for c in node_commands.commands)
+    connection.disconnect.assert_not_called()
+
+
+@pytest.mark.fixed_client
+class TestClusterOnConnectAuthError:
+    """
+    Cluster connections always run RedisCluster.on_connect. Without a user
+    redis_connect_func, it runs only redis-py's own handshake, so an auth
+    error from it keeps the socket. With one, any error disconnects, as
+    before.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _disconnect_after_the_test(self):
+        # A kept socket outlives the test otherwise. A connection freed later by
+        # the garbage collector disconnects then, inside another test that may
+        # count the closes it records.
+        self._connections = []
+        yield
+        for conn in self._connections:
+            conn.disconnect()
+
+    def _connection(self, **cluster_kwargs):
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, **cluster_kwargs
+        )
+        connect_func = rc.nodes_manager.connection_kwargs["redis_connect_func"]
+        conn = Connection(retry=Retry(NoBackoff(), 0), redis_connect_func=connect_func)
+        self._connections.append(conn)
+        sock = Mock()
+        conn._connect = Mock(return_value=sock)
+        conn.on_connect_check_health = Mock(
+            side_effect=AuthenticationError("WRONGPASS")
+        )
+        return conn, sock
+
+    def test_auth_error_keeps_the_socket_without_a_user_connect_func(self):
+        conn, sock = self._connection()
+
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+
+        assert conn._sock is sock
+        assert conn._needs_auth
+
+    def test_auth_error_disconnects_with_a_user_connect_func(self):
+        user_on_connect = Mock()
+        conn, _ = self._connection(redis_connect_func=user_on_connect)
+
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+
+        assert conn._sock is None
+        user_on_connect.assert_not_called()

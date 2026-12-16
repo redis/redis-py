@@ -6,6 +6,10 @@ It is designed to work with Redis Software and Redis Cloud Active-Active setups.
 The client continuously monitors database health, detects failures, and automatically fails over to the next healthy database using a configurable strategy.
 When the original database becomes healthy again, the client can automatically switch back to it.
 
+.. note::
+
+    The multi-database client is experimental: its API may change between releases.
+
 Key concepts
 ------------
 
@@ -20,9 +24,10 @@ Key concepts
 - Health checks:
   A set of checks determines whether a database is healthy in proactive manner.
   By default, an "PING" check runs against the database (all cluster nodes must
-  pass for a cluster). You can provide your own set of health checks or add an
-  additional health check on top of the default one. A Redis Enterprise specific
-  "lag-aware" health check is also available.
+  pass for a cluster). Health checks belong to a database: you can provide your
+  own set of health checks for each database or add an additional health check
+  on top of the ones a database has. A Redis Enterprise specific "lag-aware"
+  health check is also available.
 
 - Failure detector:
   A detector observes command failures over a moving window (reactive monitoring).
@@ -149,7 +154,7 @@ The asyncio API mirrors the synchronous one and provides async/await semantics.
 MultiDBClient
 ^^^^^^^^^^^^^
 
-The client exposes the same API as the `Redis` or `RedisCluster` client, making it fully interchangeable and ensuring a simple migration of your application code. Additionally, it supports runtime reconfiguration, allowing you to add features such as health checks, failure detectors, or even new databases without restarting.
+The client exposes the same API as the `Redis` or `RedisCluster` client, making it fully interchangeable and ensuring a simple migration of your application code. Additionally, it supports runtime reconfiguration, allowing you to add features such as per-database health checks, failure detectors, or even new databases without restarting.
 
 Configuration
 -------------
@@ -174,8 +179,8 @@ MultiDbConfig
                 weight=1.0,
                 # Optional: use a custom circuit breaker grace period
                 grace_period=DEFAULT_GRACE_PERIOD,
-                # Optional: Redis Enterprise cluster FQDN for REST health checks
-                health_check_url="https://cluster.example.com",
+                # Optional: health checks of this database, replacing the default ones
+                health_checks=[PingHealthCheck(health_check_probes=5)],
                 # Optional: Underlying Redis client related configuration
                 client_kwargs={"socket_timeout": 5}
             ),
@@ -190,6 +195,8 @@ MultiDbConfig
         ),
 
         # Health checks
+        # Optional: builds the health checks of a database that has none of its own
+        health_checks_factory: Callable[[DatabaseConfig], list[HealthCheck]] | None = None
         health_check_interval: float = DEFAULT_HEALTH_CHECK_INTERVAL # seconds
         health_check_probes: int = DEFAULT_HEALTH_CHECK_PROBES
         health_check_delay: float = DEFAULT_HEALTH_CHECK_DELAY # seconds
@@ -267,8 +274,97 @@ The `MultiDBClient` uses two complementary mechanisms to ensure database availab
 Health Checks (Proactive Monitoring)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 These checks run continuously in the background at configured intervals to proactively
-detect database issues. They run in the background with a given interval and
-configuration defined in the `MultiDBConfig` class.
+detect database issues. They run in the background with the interval defined in
+the `MultiDbConfig` class.
+
+Every database owns its health checks. There are three ways to configure them,
+from the simplest to the most specific.
+
+**1. Global values: the default ping, tuned**
+
+With nothing else configured every database gets a single `PingHealthCheck`. Use
+`health_check_probes`, `health_check_delay` and `health_check_timeout` of
+`MultiDbConfig` to tune it for all databases:
+
+.. code-block:: python
+
+    from redis.multidb.config import MultiDbConfig, DatabaseConfig
+
+    cfg = MultiDbConfig(
+        databases_config=[
+            DatabaseConfig(from_url="redis://db-primary:6379/0", weight=1.0),
+            DatabaseConfig(from_url="redis://db-secondary:6379/0", weight=0.5),
+        ],
+        health_check_probes=5,
+        health_check_delay=0.2,
+        health_check_timeout=2,
+    )
+
+These three values configure the default `PingHealthCheck` only. They are not
+applied to health checks built by a factory or given for a database, which carry
+their own probes, delay and timeout.
+
+**2. Health checks factory: your own set for every database**
+
+`MultiDbConfig.health_checks_factory` is a callable that receives a
+`DatabaseConfig` and returns the health checks for that database. It replaces the
+default ping and is called once for each database of the set, including the ones
+added at runtime with `add_database()`. It has to return new instances on every
+call.
+
+.. code-block:: python
+
+    from redis.asyncio.multidb.healthcheck import PingHealthCheck
+    from redis.multidb.config import MultiDbConfig, DatabaseConfig
+
+    cfg = MultiDbConfig(
+        databases_config=[
+            DatabaseConfig(from_url="redis://db-primary:6379/0", weight=1.0),
+            DatabaseConfig(from_url="redis://db-secondary:6379/0", weight=0.5),
+        ],
+        health_checks_factory=lambda database_config: [
+            PingHealthCheck(health_check_probes=5),
+            MyHealthCheck(),
+        ],
+    )
+
+**3. Per-database health checks: a specific database**
+
+`DatabaseConfig.health_checks` holds the health check instances of one database.
+They are not combined with the factory: a database with its own health checks
+uses only those, the factory is not called for it and no default ping is added.
+The other databases keep the factory's health checks, or the default ping when
+there is no factory. An empty list (`health_checks=[]`) leaves that database
+without health checks: it is then considered healthy until the failure detector
+reports otherwise, and healthy again once the grace period of its circuit ends.
+
+.. code-block:: python
+
+    from redis.asyncio.multidb.healthcheck import PingHealthCheck
+    from redis.multidb.config import MultiDbConfig, DatabaseConfig
+
+    cfg = MultiDbConfig(
+        databases_config=[
+            # The default ping
+            DatabaseConfig(from_url="redis://db-primary:6379/0", weight=1.0),
+            # Only its own health checks
+            DatabaseConfig(
+                from_url="redis://db-secondary:6379/0",
+                weight=0.5,
+                health_checks=[PingHealthCheck(health_check_probes=5), MyHealthCheck()],
+            ),
+        ],
+    )
+
+A health check instance is owned by its database and is closed with the client,
+so do not share one instance between databases.
+
+A health check can also be added to a database at runtime:
+
+.. code-block:: python
+
+    for database, _ in client.get_databases():
+        database.add_health_check(PingHealthCheck())
 
 To avoid false positives, you can configure amount of health check probes and also
 define one of the health check policies to evaluate probes result.
@@ -276,6 +372,12 @@ define one of the health check policies to evaluate probes result.
 **HealthCheckPolicies.HEALTHY_ALL** - (default) All probes should be successful.
 **HealthCheckPolicies.HEALTHY_MAJORITY** - Majority of probes should be successful.
 **HealthCheckPolicies.HEALTHY_ANY** - Any of probes should be successful.
+
+The whole health check - all of its probes - runs under its `health_check_timeout`
+(3 seconds by default), and a single check running out of it marks the database
+unhealthy regardless of the failure detector's threshold. See
+`Planned maintenance (maintenance notifications)`_ for how this budget behaves
+while a database undergoes a planned maintenance.
 
 PingHealthCheck (default)
 ^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -290,44 +392,51 @@ This is a special type of healthcheck available for Redis (Enterprise) Software
 that utilizes a REST API endpoint to obtain information about the synchronization
 lag between a given database and all other databases in an Active-Active setup.
 
-To use this healthcheck, first you need to adjust your `DatabaseConfig`
-to expose `health_check_url` used by your deployment. By default, your
-Cluster FQDN should be used as URL, unless you have some kind of
+Each database gets its own `LagAwareHealthCheck`, configured with the REST API
+of the cluster that hosts this database: `rest_api_url`, `rest_api_port` and the
+authentication/TLS options may differ between databases. By default, your
+Cluster FQDN should be used as `rest_api_url`, unless you have some kind of
 reverse proxy behind an actual REST API endpoint.
 
 .. code-block:: python
 
     from redis.multidb.client import MultiDBClient
     from redis.multidb.config import MultiDbConfig, DatabaseConfig
-    from redis.multidb.healthcheck import PingHealthCheck, LagAwareHealthCheck
-    from redis.retry import Retry
-    from redis.backoff import ExponentialWithJitterBackoff
+    from redis.asyncio.multidb.healthcheck import PingHealthCheck, LagAwareHealthCheck
 
     cfg = MultiDbConfig(
         databases_config=[
             DatabaseConfig(
                 from_url="redis://db-primary:6379/0",
                 weight=1.0,
-                health_check_url="https://cluster.example.com",  # optional for LagAware
+                # The health checks given here replace the default one, so keep
+                # the ping check if you want it next to the lag-aware one
+                health_checks=[
+                    PingHealthCheck(),
+                    # Redis Enterprise REST-based lag-aware check
+                    LagAwareHealthCheck(
+                        rest_api_url="https://cluster-primary.example.com",
+                        # Customize REST port, lag tolerance, TLS, etc.
+                        rest_api_port=9443,
+                        lag_aware_tolerance=100,  # ms
+                        verify_tls=True,
+                        # auth_basic=("user", "pass"),
+                        # ca_file="/path/ca.pem",
+                        # client_cert_file="/path/cert.pem",
+                        # client_key_file="/path/key.pem",
+                    ),
+                ],
             ),
             DatabaseConfig(
                 from_url="redis://db-secondary:6379/0",
                 weight=0.5,
-                health_check_url="https://cluster.example.com",
-            ),
-        ],
-        # Add custom health check to replace the default
-        health_checks=[
-            # Redis Enterprise REST-based lag-aware check
-            LagAwareHealthCheck(
-                # Customize REST port, lag tolerance, TLS, etc.
-                rest_api_port=9443,
-                lag_aware_tolerance=100,  # ms
-                verify_tls=True,
-                # auth_basic=("user", "pass"),
-                # ca_file="/path/ca.pem",
-                # client_cert_file="/path/cert.pem",
-                # client_key_file="/path/key.pem",
+                health_checks=[
+                    PingHealthCheck(),
+                    LagAwareHealthCheck(
+                        rest_api_url="https://cluster-secondary.example.com",
+                        rest_api_port=8443,
+                    ),
+                ],
             ),
         ],
     )
@@ -338,7 +447,8 @@ reverse proxy behind an actual REST API endpoint.
 **Custom Health Checks**
 ~~~~~~~~~~~~~~~~~~~~~
 You can add custom health checks for specific requirements. Please notice that all health checks are executed within
-asyncio event loop, so please ensure that `check_health` method is async:
+asyncio event loop, so please ensure that `check_health` method is async. Pass them through
+`DatabaseConfig.health_checks`, `MultiDbConfig.health_checks_factory` or `Database.add_health_check()`:
 
 .. code-block:: python
 
@@ -350,8 +460,7 @@ asyncio event loop, so please ensure that `check_health` method is async:
         """
 
         async def check_health(self, database, hc_client: AsyncRedisClientT) -> bool:
-            await connection.send_command("ECHO", "healthcheck")
-            response = await connection.read_response()
+            response = await hc_client.execute_command("ECHO", "healthcheck")
             return response in (b"healthcheck", "healthcheck")
 
 Failure Detection (Reactive Monitoring)
@@ -410,6 +519,161 @@ To enable periodic fallback to a higher-priority healthy database, set `auto_fal
     client = MultiDBClient(cfg)
 
 
+Planned maintenance (maintenance notifications)
+-----------------------------------------------
+
+A planned maintenance on one of the databases - a shard migration, a shard failover or
+an endpoint rebind during an upgrade or a rebalancing - is not an outage, and should not
+turn into a geo failover: the database stays available, and the operation is resolved
+inside its own cluster within seconds. Redis Enterprise announces such operations to the
+connected clients through push notifications (`MIGRATING` / `MIGRATED`,
+`FAILING_OVER` / `FAILED_OVER`, `MOVING`), and redis-py reacts to them on the
+connections of the cluster they concern. What follows describes what the
+`MultiDBClient` does with them, how to enable them, and what to expect without them.
+
+Enabling the notifications
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+`MultiDbConfig` disables maintenance notifications in the underlying clients unless a
+`MaintNotificationsConfig` is passed through `client_kwargs`; a database configured
+with `from_pool` keeps whatever its pool was built with. The notifications require
+RESP3, and the relaxed timeout they apply only means something when the connections
+have a finite socket timeout to relax:
+
+.. code-block:: python
+
+    from redis.maint_notifications import MaintNotificationsConfig
+    from redis.multidb.config import MultiDbConfig, DatabaseConfig
+
+    maint_config = MaintNotificationsConfig(
+        enabled=True,
+        relaxed_timeout=30,  # seconds; the socket timeout during a maintenance
+    )
+
+    cfg = MultiDbConfig(
+        databases_config=[
+            DatabaseConfig(
+                from_url="redis://db-primary:6379/0",
+                weight=1.0,
+                client_kwargs={
+                    "protocol": 3,
+                    "socket_timeout": 5,
+                    "maint_notifications_config": maint_config,
+                },
+            ),
+            DatabaseConfig(
+                from_url="redis://db-secondary:6379/0",
+                weight=0.5,
+                client_kwargs={
+                    "protocol": 3,
+                    "socket_timeout": 5,
+                    "maint_notifications_config": maint_config,
+                },
+            ),
+        ],
+    )
+
+`enabled=True` makes the client require the server-side support (the cluster setting
+`client_maint_notifications`) and fail the connection otherwise; `enabled="auto"`
+attempts to enable the notifications and continues without them if the server rejects
+the command.
+
+What the client does during a maintenance
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+With the notifications enabled, a planned maintenance is handled by the underlying
+client of the affected database, and the `MultiDBClient` keeps that database active:
+
+- **Connections.** A `MIGRATING` or `FAILING_OVER` notification relaxes the socket
+  timeout of the connection it arrives on to `relaxed_timeout`, so a command that the
+  shard switch stalls waits instead of timing out; the matching completion
+  notification restores the timeout. A `MOVING` notification announces the endpoint
+  moving to another node: the pool relaxes all of its connections and reconnects them
+  to the new node, transparently to the commands in flight.
+
+- **Health checks.** The health check client of each database is built from that
+  database's `client_kwargs`, so it receives the same notifications, and the health
+  check budget follows the connection timeout they relax: while the database is under
+  a maintenance, `health_check_timeout` becomes
+  `health_check_probes * (relaxed_timeout + health_check_delay)` - the time every probe
+  needs when each may take as long as the relaxed socket timeout - and it returns to
+  its configured value once the maintenance completes. A stall with no notification
+  behind it, an unplanned failure, keeps the configured budget and fails the database
+  over as before. `relaxed_timeout=-1` disables the relaxation of both the connections
+  and the budget; `relaxed_timeout=None` (blocking sockets) relaxes the budget up to
+  the notification's time-to-live. The notifications reach the health checks through
+  the probe client's Redis connections, which only a check that talks to the
+  database keeps reading - `PingHealthCheck` does, `LagAwareHealthCheck` uses the
+  REST API alone. Combined with a `PingHealthCheck` (the default), the budget of a
+  `LagAwareHealthCheck` is relaxed the same way, with each REST request still bounded
+  by its own `http_timeout`; on its own it keeps the configured budget.
+
+- **Idle connections.** A connection that is idle through the maintenance has the
+  notifications, and possibly the server's close after an endpoint rebind, waiting in
+  its buffer. When the pool hands it out again it reads them first. If the connection
+  is still alive the maintenance is still in progress and the notifications are
+  applied as usual. If the server has closed it, the maintenance is over: the stale
+  notifications are discarded and the connection is reconnected, through the
+  configured address, before the command is sent - so resuming traffic after an idle
+  period does not count as a failure towards a failover.
+
+The failure detector and the circuit breakers are not involved in any of this: a
+maintenance that the notifications cover produces neither the command failures nor
+the failed health checks that would open a circuit.
+
+Without the notifications
+^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Without the notifications the client learns of a maintenance only through its effects:
+connections closed by an endpoint rebind, and commands or health check probes stalled
+by a shard switch for longer than their timeouts. Whether that turns into a geo
+failover depends on the operation and on the configuration - the size of the shard,
+`socket_timeout`, `health_check_timeout`, `min_num_failures` and the failure rate
+threshold. A failover to a healthy database is the intended fallback when it does, and
+the client falls back to the higher-weighted database once it is healthy again (see
+`Failover and automatic fallback`_), but it costs a reconnect of every command in
+flight and a switch of the database the application talks to, for an operation the
+cluster could have resolved on its own. Enabling the notifications is the way to avoid
+that.
+
+Observing a maintenance
+^^^^^^^^^^^^^^^^^^^^^^^
+
+The phases the underlying clients go through are observable: the handlers dispatch a
+`MaintenanceStartedEvent` when a notification starts relaxing timeouts and a
+`MaintenanceCompletedEvent` when the relaxation is reverted, to the `event_dispatcher`
+of the `MaintNotificationsConfig` passed in `client_kwargs`. Both events carry the
+`state` (`MaintenanceState.MOVING` for a pool-level handoff,
+`MaintenanceState.MAINTENANCE` for a connection-level migration or failover), the
+affected `connection_pool` and `connection`, the `notification` and the `config` acted
+with; `notification` is `None` when the relaxation ended because a connection still
+under maintenance was closed. The events are dispatched synchronously from the
+connection's read path, so listeners must not block.
+
+.. code-block:: python
+
+    from redis.event import (
+        EventDispatcher,
+        EventListenerInterface,
+        MaintenanceCompletedEvent,
+        MaintenanceStartedEvent,
+    )
+    from redis.maint_notifications import MaintNotificationsConfig
+
+    class LogMaintenanceListener(EventListenerInterface):
+        def listen(self, event):
+            print(f"{type(event).__name__}: {event.state} {event.notification}")
+
+    dispatcher = EventDispatcher()
+    listener = LogMaintenanceListener()
+    dispatcher.register_listeners(
+        {MaintenanceStartedEvent: [listener], MaintenanceCompletedEvent: [listener]}
+    )
+    maint_config = MaintNotificationsConfig(enabled=True, event_dispatcher=dispatcher)
+
+A geo failover, should one happen anyway, is reported through the
+`ActiveDatabaseChanged` event described in the next section.
+
 Custom failover callbacks
 -------------------------
 
@@ -448,7 +712,7 @@ the `EventDispatcher`.
         health_check_probes=3,
         health_check_interval=health_check_interval,
         event_dispatcher=event_dispatcher,
-        health_check_probes_delay=health_check_delay,
+        health_check_delay=health_check_delay,
     )
 
     client = MultiDBClient(config)
@@ -463,24 +727,16 @@ You can manually add/remove databases, update weights, and promote a database if
 
     from redis.multidb.client import MultiDBClient
     from redis.multidb.config import MultiDbConfig, DatabaseConfig
-    from redis.multidb.database import Database
-    from redis.multidb.circuit import PBCircuitBreakerAdapter
-    import pybreaker
-    from redis import Redis
 
     cfg = MultiDbConfig(
         databases_config=[DatabaseConfig(from_url="redis://db-a:6379/0", weight=1.0)]
     )
     client = MultiDBClient(cfg)
 
-    # Add a database programmatically
-    other = Database(
-        client=Redis.from_url("redis://db-b:6379/0"),
-        circuit=PBCircuitBreakerAdapter(pybreaker.CircuitBreaker(reset_timeout=5.0)),
-        weight=0.5,
-        health_check_url=None,
-    )
-    client.add_database(other)
+    # Add a database programmatically. It gets the health checks of its config,
+    # or the default ones when it has none.
+    client.add_database(DatabaseConfig(from_url="redis://db-b:6379/0", weight=0.5))
+    other = next(db for db, _ in client.get_databases() if db.weight == 0.5)
 
     # Update weight; if it becomes the highest and healthy, it may become active
     client.update_database_weight(other, 0.9)
@@ -556,8 +812,8 @@ Troubleshooting
 
 - Health checks always failing:
   Verify connectivity and, for clusters, that all nodes are reachable. For `LagAwareHealthCheck`,
-  ensure `health_check_url` points to your Redis Enterprise endpoint and authentication/TLS options
-  are configured properly.
+  ensure `rest_api_url` and `rest_api_port` point to the REST API of the Redis Enterprise cluster that
+  hosts the database and authentication/TLS options are configured properly.
 
 - Pub/Sub not receiving messages after failover:
   Ensure you are using the client’s Pub/Sub helper. The client re-subscribes automatically on switch.

@@ -1,8 +1,18 @@
-from ..helpers import nativestr
+from redis.utils import str_if_bytes
+
+from ..helpers import nativestr, parse_to_list
+
+# With GROUPBY and WITHLABELS, RESP2 reports the reducer and the sources as
+# these labels. RESP3 reports them outside the labels.
+_REDUCE_PSEUDO_LABELS = frozenset(
+    ("__reducer__", "__source__", b"__reducer__", b"__source__")
+)
 
 
 def list_to_dict(aList):
-    return {nativestr(aList[i][0]): nativestr(aList[i][1]) for i in range(len(aList))}
+    return {
+        str_if_bytes(aList[i][0]): str_if_bytes(aList[i][1]) for i in range(len(aList))
+    }
 
 
 def _pairs_to_dict(pairs):
@@ -10,16 +20,42 @@ def _pairs_to_dict(pairs):
     return {pairs[i][0]: pairs[i][1] for i in range(len(pairs))}
 
 
-def _nativestr_dict(d):
-    """Apply ``nativestr`` to every key and string-typed value of ``d``.
+def _decode_str_dict(d):
+    """Apply ``str_if_bytes`` to every key and string-typed value of ``d``.
 
     Used by the RESP3-to-RESP2-legacy adapters so labels coming from a
     RESP3 native map match today's RESP2 ``list_to_dict`` semantics.
+    A label literally named ``"null"`` stays ``"null"``.
     """
     return {
-        nativestr(k): nativestr(v) if isinstance(v, (bytes, str)) else v
+        str_if_bytes(k): str_if_bytes(v) if isinstance(v, (bytes, str)) else v
         for k, v in d.items()
     }
+
+
+def parse_queryindex(response, **kwargs):
+    """Normalize the TS.QUERYINDEX reply to a list of key names.
+
+    Key names are decoded without the JSON ``null`` mapping that
+    ``parse_to_list`` applies to values, so a key literally named
+    ``"null"`` stays ``"null"``.
+    """
+    return parse_to_list(response, decoder=str_if_bytes)
+
+
+def parse_query_labels(response, **kwargs):
+    """Normalize the TS.QUERYLABELS reply to a ``set`` of unique strings.
+
+    The reply is a flat array under RESP2 and a set under RESP3; both are
+    surfaced as a Python ``set`` so the collection type is identical across
+    protocols and reflects that the server returns a unique, unordered
+    collection. Elements are kept byte-exact (never coerced or normalized) and
+    the server already deduplicates them. A missing reply maps to an empty
+    ``set`` so an empty result is a normal success rather than an error.
+    """
+    if response is None:
+        return set()
+    return set(response)
 
 
 def parse_range(response, **kwargs):
@@ -45,6 +81,23 @@ def parse_range_unified(response, **kwargs):
     return [[r[0], float(r[1])] for r in response]
 
 
+def parse_n_range(response, **kwargs):
+    """Parse the TS.NRANGE / TS.NREVRANGE response.
+
+    The wire shape is ``[[timestamp, [value_0, value_1, ...]], ...]`` where the
+    value array preserves input key order. Its length equals the number of
+    queried keys, except when a per-key AGGREGATION spec lists multiple
+    aggregators: each such key then contributes one value per aggregator (in
+    spec order), concatenated in key order. Rows are returned in server order
+    (never re-sorted or reversed), and a missing raw sample or missing
+    aggregation bucket is kept as ``float('nan')`` rather than converted to
+    ``None``.
+    """
+    if not response:
+        return []
+    return [[int(row[0]), [float(v) for v in row[1]]] for row in response]
+
+
 def parse_get(response):
     """Parse get response. Used by TS.GET (legacy shape)."""
     if not response:
@@ -64,11 +117,11 @@ def parse_m_get(response):
     res = []
     for item in response:
         if not item[2]:
-            res.append({nativestr(item[0]): [list_to_dict(item[1]), None, None]})
+            res.append({str_if_bytes(item[0]): [list_to_dict(item[1]), None, None]})
         else:
             res.append(
                 {
-                    nativestr(item[0]): [
+                    str_if_bytes(item[0]): [
                         list_to_dict(item[1]),
                         int(item[2][0]),
                         float(item[2][1]),
@@ -111,12 +164,12 @@ def parse_m_get_resp3_to_resp2_legacy(response, **kwargs):
     """RESP3 wire → today's RESP2 legacy shape for TS.MGET."""
     res = []
     for key, item in response.items():
-        labels = _nativestr_dict(item[0]) if item[0] else {}
+        labels = _decode_str_dict(item[0]) if item[0] else {}
         sample = item[1] if len(item) > 1 else []
         if not sample:
-            res.append({nativestr(key): [labels, None, None]})
+            res.append({str_if_bytes(key): [labels, None, None]})
         else:
-            res.append({nativestr(key): [labels, int(sample[0]), float(sample[1])]})
+            res.append({str_if_bytes(key): [labels, int(sample[0]), float(sample[1])]})
     return sorted(res, key=lambda d: list(d.keys()))
 
 
@@ -124,11 +177,17 @@ def parse_m_range(response, **kwargs):
     """Parse multi range response (RESP2 wire)."""
     res = []
     for item in response:
-        res.append({nativestr(item[0]): [list_to_dict(item[1]), parse_range(item[2])]})
+        res.append(
+            {str_if_bytes(item[0]): [list_to_dict(item[1]), parse_range(item[2])]}
+        )
     return sorted(res, key=lambda d: list(d.keys()))
 
 
-def _m_range_metadata(aggregation_type=None):
+def _m_range_metadata(aggregation_type=None, reduce=None):
+    if reduce is not None:
+        # With GROUPBY/REDUCE, RESP3 reports the reducer instead of the
+        # aggregators, e.g. {"reducers": ["sum"]}.
+        return {"reducers": [nativestr(reduce).lower()]}
     if aggregation_type is None:
         # Aggregators are empty when TS.MRANGE/TS.MREVRANGE is called without
         # AGGREGATION; this mirrors RESP3 metadata such as {"aggregators": []}.
@@ -138,6 +197,13 @@ def _m_range_metadata(aggregation_type=None):
     else:
         aggregators = [aggregation_type]
     return {"aggregators": [nativestr(agg).lower() for agg in aggregators]}
+
+
+def _nativestr_metadata(metadata):
+    """Apply ``nativestr`` to RESP3 metadata so it matches the RESP2 shape."""
+    return {
+        nativestr(k): [nativestr(v) for v in values] for k, values in metadata.items()
+    }
 
 
 def parse_m_range_unified(response, **kwargs):
@@ -151,14 +217,20 @@ def parse_m_range_unified(response, **kwargs):
     if isinstance(response, dict):
         res = {}
         for key, item in response.items():
-            metadata = item[1] if len(item) > 2 else []
+            metadata = _nativestr_metadata(item[1]) if len(item) > 2 else []
             res[key] = [item[0], metadata, parse_range_unified(item[-1])]
         return res
     res = {}
-    metadata = _m_range_metadata(kwargs.get("aggregation_type"))
+    reduce = kwargs.get("reduce")
+    metadata = _m_range_metadata(kwargs.get("aggregation_type"), reduce)
     for item in response:
+        if reduce is not None:
+            # Drop the RESP2 reducer and source labels to match RESP3.
+            labels = {k: v for k, v in item[1] if k not in _REDUCE_PSEUDO_LABELS}
+        else:
+            labels = _pairs_to_dict(item[1])
         res[item[0]] = [
-            _pairs_to_dict(item[1]),
+            labels,
             metadata,
             parse_range_unified(item[2]),
         ]
@@ -169,7 +241,7 @@ def parse_m_range_resp3_to_resp2_legacy(response, **kwargs):
     """RESP3 wire → today's RESP2 legacy shape for TS.MRANGE / TS.MREVRANGE."""
     res = []
     for key, item in response.items():
-        labels = _nativestr_dict(item[0]) if item[0] else {}
+        labels = _decode_str_dict(item[0]) if item[0] else {}
         samples = item[-1]
-        res.append({nativestr(key): [labels, parse_range(samples)]})
+        res.append({str_if_bytes(key): [labels, parse_range(samples)]})
     return sorted(res, key=lambda d: list(d.keys()))

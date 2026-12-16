@@ -2,7 +2,8 @@ import json
 import logging
 import os
 import re
-from typing import Optional
+from time import monotonic, sleep
+from typing import Any, Generator, Optional
 from urllib.parse import urlparse
 
 import pytest
@@ -18,9 +19,13 @@ from redis.multidb.config import (
 )
 from redis.multidb.event import ActiveDatabaseChanged
 from redis.multidb.failure_detector import DEFAULT_MIN_NUM_FAILURES
-from redis.asyncio.multidb.healthcheck import DEFAULT_HEALTH_CHECK_DELAY
+from redis.asyncio.multidb.healthcheck import (
+    DEFAULT_HEALTH_CHECK_DELAY,
+    DEFAULT_HEALTH_CHECK_TIMEOUT,
+)
 from redis.backoff import ExponentialWithJitterBackoff
 from redis.client import Redis
+from redis.exceptions import RedisClusterUnreachableError, ResponseError
 from redis.maint_notifications import EndpointType, MaintNotificationsConfig
 from redis.retry import Retry
 from tests.test_scenario.fault_injector_client import (
@@ -30,9 +35,184 @@ from tests.test_scenario.fault_injector_client import (
 
 RELAXED_TIMEOUT = 30
 CLIENT_TIMEOUT = 5
+# How many times a cluster client runs its first topology discovery. The client
+# retries no connect there, so a slow DNS lookup or a packet the network loses
+# would fail the test before any fault runs.
+FIRST_DISCOVERY_ATTEMPTS = 2
 
 DEFAULT_ENDPOINT_NAME = "m-standard"
 DEFAULT_OSS_API_ENDPOINT_NAME = "maint-notifications-oss-api"
+
+# Bounded budget for the Active-Active readiness wait below. Long enough to outlast the
+# recovery of a network failure a preceding test injected, and the propagation of the
+# endpoint's new DNS record after an endpoint rebind a preceding planned maintenance
+# test triggered (observed to take up to about 90 seconds), short enough that a
+# genuinely dead endpoint fails the run instead of hanging it.
+MULTI_DB_READY_TIMEOUT = 180
+MULTI_DB_READY_INTERVAL = 1
+# How long every Active-Active database must keep answering PING before a test starts.
+# After a long network failure, a database can answer once and then stall for a few
+# seconds while Redis Enterprise recovers it.
+MULTI_DB_STABLE_SECONDS = 10
+
+
+def wait_for_databases_reachable(client_class, urls, client_kwargs):
+    """Block until every Active-Active database has answered PING for
+    MULTI_DB_STABLE_SECONDS.
+
+    The Active-Active tests share one environment and each of them injects a network
+    failure into it, so a test can start while the failure the previous one injected is
+    still healing. ``MultiDBClient`` evaluates its initial health check once, and under
+    the default ``ALL_AVAILABLE`` policy raises ``InitialHealthCheckFailedError`` if any
+    database is unreachable at that moment - so without this wait a test fails on the
+    previous test's fault instead of on anything it exercises itself.
+
+    A plain ``PING`` is the gate rather than a faithful replay of ``PingHealthCheck``:
+    the failure these tests inject takes out a whole cluster, so gross reachability is
+    the signal, and the client still runs its own health check afterwards.
+
+    One answer is not enough.
+    After a long network failure, a database can answer once and then stall for a few
+    seconds while it recovers.
+    So every database must answer each round for MULTI_DB_STABLE_SECONDS in a row.
+    A round with an unreachable database starts the count again.
+    client_kwargs should bound the PING by the health check timeout, so a database too
+    slow for the client's health check counts as unreachable.
+    """
+    deadline = monotonic() + MULTI_DB_READY_TIMEOUT
+    reachable_since = None
+
+    while True:
+        unreachable = {}
+
+        for url in urls:
+            error = _ping_error(client_class, url, client_kwargs)
+
+            if error is not None:
+                unreachable[url] = error
+
+        now = monotonic()
+
+        if unreachable:
+            reachable_since = None
+            logging.info("Waiting for Active-Active databases: %s", unreachable)
+        elif reachable_since is None:
+            reachable_since = now
+        elif now - reachable_since >= MULTI_DB_STABLE_SECONDS:
+            return
+
+        if now >= deadline:
+            pytest.fail(
+                f"Active-Active databases not reachable for "
+                f"{MULTI_DB_STABLE_SECONDS}s in a row after {MULTI_DB_READY_TIMEOUT}s: "
+                f"{unreachable or 'they answered, but not for long enough'}"
+            )
+
+        sleep(MULTI_DB_READY_INTERVAL)
+
+
+def _ping_error(client_class, url, client_kwargs):
+    """Return None if the database answers PING, else a description of the failure."""
+    client = None
+
+    try:
+        client = client_class.from_url(url, **client_kwargs)
+        return None if client.ping() else "PING returned a falsy response"
+    except Exception as error:
+        return repr(error)
+    finally:
+        if client is not None:
+            # A throwaway probe client - its pool must not outlive the check.
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+def multi_db_client_kwargs(
+    username: Optional[str],
+    password: Optional[str],
+    maint_notifications_config: Optional[MaintNotificationsConfig] = None,
+) -> dict:
+    """Build the client_kwargs of an Active-Active DatabaseConfig.
+
+    Without a maintenance notifications config this is the plain credentials dict
+    the Active-Active tests always used, and ``MultiDbConfig`` disables the
+    notifications in the underlying clients. With one, the config is passed through
+    (``MultiDbConfig`` leaves it alone when the key is present), together with what it
+    needs to be exercised: RESP3, which the client requires for push notifications,
+    and a finite socket timeout - the relaxed timeout a MIGRATING notification applies
+    only means something when there is a stricter one to relax.
+    """
+    client_kwargs = {
+        "username": username,
+        "password": password,
+        "decode_responses": True,
+    }
+
+    if maint_notifications_config is not None:
+        client_kwargs["maint_notifications_config"] = maint_notifications_config
+        client_kwargs["protocol"] = 3
+        client_kwargs["socket_timeout"] = CLIENT_TIMEOUT
+
+    return client_kwargs
+
+
+def require_maint_notifications_supported(client_class, urls, client_kwargs):
+    """Fail up front when a database does not accept ``CLIENT MAINT_NOTIFICATIONS ON``.
+
+    An Active-Active client handshakes with both clusters, and the setting behind
+    the command is cluster-level (``client_maint_notifications``), so both have to
+    have it. Without this check a cluster missing it is reported by the client as
+    ``InitialHealthCheckFailedError`` - which reads like a client bug - instead of
+    as the infrastructure gap it is.
+
+    Deliberately a failure and not a skip, for the same reason as
+    ``require_lag_aware_credentials``: a skipped test is invisible in a scenario run.
+    """
+    unsupported = {}
+
+    for url in urls:
+        error = _maint_notifications_error(client_class, url, client_kwargs)
+
+        if error is not None:
+            unsupported[url] = error
+
+    if unsupported:
+        pytest.fail(
+            "Maintenance notifications are rejected by the Active-Active databases "
+            f"{unsupported}. Enable client_maint_notifications on every cluster of the "
+            "environment (ENABLE_MAINTENANCE_NOTIFICATIONS=true in the fault injector "
+            "configuration applies it to all of them)."
+        )
+
+
+def _maint_notifications_error(client_class, url, client_kwargs):
+    """Return None if the handshake with notifications enabled succeeds, else why not.
+
+    ``enabled=True`` makes the handshake raise ``ResponseError`` when the server
+    rejects the command, unlike the ``"auto"`` default, which only logs it.
+    """
+    client = None
+    probe_kwargs = {
+        **client_kwargs,
+        "protocol": 3,
+        "maint_notifications_config": MaintNotificationsConfig(enabled=True),
+    }
+
+    try:
+        client = client_class.from_url(url, **probe_kwargs)
+        client.ping()
+        return None
+    except ResponseError as error:
+        return repr(error)
+    finally:
+        if client is not None:
+            # A throwaway probe client - its pool must not outlive the check.
+            try:
+                client.close()
+            except Exception:
+                pass
 
 
 class CheckActiveDatabaseChangedListener(EventListenerInterface):
@@ -51,6 +231,14 @@ def use_mock_proxy():
 # This ensures we create only ONE instance that's shared between parametrize and fixture
 _FAULT_INJECTOR_CLIENT_OSS_API = (
     ProxyServerFaultInjector(oss_cluster=True)
+    if use_mock_proxy()
+    else REFaultInjector(os.getenv("FAULT_INJECTION_API_URL", "http://127.0.0.1:20324"))
+)
+
+# Module-level singleton for fault injector client used in parametrize
+# This ensures we create only ONE instance that's shared between parametrize and fixture
+_FAULT_INJECTOR_STANDALONE_CLIENT = (
+    ProxyServerFaultInjector(oss_cluster=False)
     if use_mock_proxy()
     else REFaultInjector(os.getenv("FAULT_INJECTION_API_URL", "http://127.0.0.1:20324"))
 )
@@ -138,7 +326,9 @@ def fault_injector_client_oss_api():
 @pytest.fixture()
 def r_multi_db(
     request,
-) -> tuple[MultiDBClient, CheckActiveDatabaseChangedListener, dict]:
+) -> Generator[
+    tuple[MultiDBClient, CheckActiveDatabaseChangedListener, dict], Any, Any
+]:
     client_class = request.param.get("client_class", Redis)
 
     if client_class == Redis:
@@ -161,6 +351,10 @@ def r_multi_db(
     health_check_delay = request.param.get(
         "health_check_delay", DEFAULT_HEALTH_CHECK_DELAY
     )
+    health_check_timeout = request.param.get(
+        "health_check_timeout", DEFAULT_HEALTH_CHECK_TIMEOUT
+    )
+    maint_notifications_config = request.param.get("maint_notifications_config", None)
     event_dispatcher = EventDispatcher()
     listener = CheckActiveDatabaseChangedListener()
     event_dispatcher.register_listeners(
@@ -173,24 +367,18 @@ def r_multi_db(
     db_config = DatabaseConfig(
         weight=1.0,
         from_url=endpoint_config["endpoints"][0],
-        client_kwargs={
-            "username": username,
-            "password": password,
-            "decode_responses": True,
-        },
-        health_check_url=extract_cluster_fqdn(endpoint_config["endpoints"][0]),
+        client_kwargs=multi_db_client_kwargs(
+            username, password, maint_notifications_config
+        ),
     )
     db_configs.append(db_config)
 
     db_config1 = DatabaseConfig(
         weight=0.9,
         from_url=endpoint_config["endpoints"][1],
-        client_kwargs={
-            "username": username,
-            "password": password,
-            "decode_responses": True,
-        },
-        health_check_url=extract_cluster_fqdn(endpoint_config["endpoints"][1]),
+        client_kwargs=multi_db_client_kwargs(
+            username, password, maint_notifications_config
+        ),
     )
     db_configs.append(db_config1)
 
@@ -203,9 +391,39 @@ def r_multi_db(
         health_check_interval=health_check_interval,
         event_dispatcher=event_dispatcher,
         health_check_delay=health_check_delay,
+        health_check_timeout=health_check_timeout,
     )
 
-    return MultiDBClient(config), listener, endpoint_config
+    # Before the client exists, so the initial health check it runs on first use is not
+    # evaluated against a database still recovering from the previous test's fault.
+    wait_for_databases_reachable(
+        client_class,
+        endpoint_config["endpoints"][:2],
+        {
+            "username": username,
+            "password": password,
+            "socket_timeout": health_check_timeout,
+            "socket_connect_timeout": health_check_timeout,
+        },
+    )
+
+    if maint_notifications_config is not None and (
+        maint_notifications_config.enabled is True
+    ):
+        require_maint_notifications_supported(
+            client_class,
+            endpoint_config["endpoints"][:2],
+            {"username": username, "password": password},
+        )
+
+    client = MultiDBClient(config)
+
+    yield client, listener, endpoint_config
+
+    # Without this the client keeps a health check loop thread and its event loop
+    # thread running for the rest of the session, polling the databases of a test
+    # that already finished.
+    client.close()
 
 
 def extract_cluster_fqdn(url):
@@ -259,11 +477,6 @@ def _prepare_ssl_certificates(cert_chain: bool) -> dict:
     }
 
 
-@pytest.fixture()
-def client_maint_notifications(endpoints_config):
-    return _get_client_maint_notifications(endpoints_config)
-
-
 def _get_client_maint_notifications(
     endpoints_config,
     protocol: int = 3,
@@ -272,6 +485,7 @@ def _get_client_maint_notifications(
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    auth_ssl_client_certs: bool = False,
     socket_timeout: Optional[float] = None,
     host_config: Optional[str] = None,
 ):
@@ -313,6 +527,11 @@ def _get_client_maint_notifications(
     tls_enabled = True if parsed.scheme == "rediss" else False
     logging.info(f"TLS enabled: {tls_enabled}")
 
+    tls_kwargs = {"ssl": tls_enabled}
+    if tls_enabled:
+        ssl_config = _prepare_ssl_certificates(auth_ssl_client_certs)
+        tls_kwargs.update(ssl_config)
+
     # Create Redis client with maintenance notifications config
     # This will automatically create the MaintNotificationsPoolHandler
     client = Redis(
@@ -321,15 +540,99 @@ def _get_client_maint_notifications(
         socket_timeout=CLIENT_TIMEOUT if socket_timeout is None else socket_timeout,
         username=username,
         password=password,
-        ssl=tls_enabled,
-        ssl_cert_reqs="none",
-        ssl_check_hostname=False,
         protocol=protocol,  # RESP3 required for push notifications
         maint_notifications_config=maintenance_config,
         retry=retry,
+        **tls_kwargs,
     )
     logging.info("Redis client created with maintenance notifications enabled")
     logging.info(f"Client uses Protocol: {client.connection_pool.get_protocol()}")
+
+    return client
+
+
+def get_standalone_client_maint_notifications(
+    endpoints_config,
+    protocol: int = 3,
+    enable_maintenance_notifications: bool = True,
+    endpoint_type: EndpointType | None = None,
+    enable_relaxed_timeout: bool = True,
+    enable_proactive_reconnect: bool = True,
+    disable_retries: bool = False,
+    retries: int = 10,
+    auth_ssl_client_certs: bool = False,
+    socket_timeout: float | None = None,
+    socket_connect_timeout: float | None = None,
+    host_config: str | None = None,
+):
+    """Create a Redis standalone client for the database.
+
+    enable_maintenance_notifications turns maintenance notifications on or off.
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
+    host_config replaces the host of the endpoint URL, for example with the
+    database's DNS name.
+    """
+    # Get credentials from the configuration
+    username = endpoints_config.get("username")
+    password = endpoints_config.get("password")
+
+    # Parse host and port from endpoints URL
+    endpoints = endpoints_config.get("endpoints", [])
+    if not endpoints:
+        raise ValueError("No endpoints found in configuration")
+
+    parsed = urlparse(endpoints[0])
+    host = parsed.hostname if host_config is None else host_config
+    port = parsed.port
+
+    if not host:
+        raise ValueError(f"Could not parse host from endpoint URL: {endpoints[0]}")
+
+    logging.info(f"Connecting to Redis Enterprise: {host}:{port} with user: {username}")
+
+    if disable_retries:
+        retry = Retry(NoBackoff(), 0)
+    else:
+        retry = Retry(
+            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=retries
+        )
+
+    tls_enabled = True if parsed.scheme == "rediss" else False
+    logging.info(f"TLS enabled: {tls_enabled}")
+
+    tls_kwargs = {"ssl": tls_enabled}
+
+    if tls_enabled:
+        # Prepare SSL certificate configuration
+        ssl_config = _prepare_ssl_certificates(auth_ssl_client_certs)
+        tls_kwargs.update(ssl_config)
+
+    # Configure maintenance notifications
+    maintenance_config = MaintNotificationsConfig(
+        enabled=enable_maintenance_notifications,
+        proactive_reconnect=enable_proactive_reconnect,
+        relaxed_timeout=RELAXED_TIMEOUT if enable_relaxed_timeout else -1,
+        endpoint_type=endpoint_type,
+    )
+
+    # Create Redis cluster client with maintenance notifications config
+    client = Redis(
+        host=host,
+        port=port,
+        socket_timeout=CLIENT_TIMEOUT if socket_timeout is None else socket_timeout,
+        socket_connect_timeout=socket_connect_timeout,
+        username=username,
+        password=password,
+        protocol=protocol,  # RESP3 required for push notifications
+        maint_notifications_config=maintenance_config,
+        retry=retry,
+        **tls_kwargs,
+    )
+    logging.info(
+        "Redis standalone client created with maintenance notifications "
+        f"{'enabled' if enable_maintenance_notifications else 'disabled'}"
+    )
 
     return client
 
@@ -338,14 +641,21 @@ def get_cluster_client_maint_notifications(
     endpoints_config,
     protocol: int = 3,
     enable_maintenance_notifications: bool = True,
-    endpoint_type: Optional[EndpointType] = None,
+    endpoint_type: EndpointType | None = None,
     enable_relaxed_timeout: bool = True,
     enable_proactive_reconnect: bool = True,
     disable_retries: bool = False,
+    retries: int = 10,
     auth_ssl_client_certs: bool = False,
-    socket_timeout: Optional[float] = None,
+    socket_timeout: float | None = None,
+    socket_connect_timeout: float | None = None,
+    dynamic_startup_nodes: bool = True,
 ):
-    """Create Redis cluster client with maintenance notifications enabled."""
+    """Create Redis cluster client with maintenance notifications enabled.
+
+    retries is how many times the client runs a command again after a connection
+    error or a timeout. disable_retries overrides it with no retries.
+    """
     # Get credentials from the configuration
     username = endpoints_config.get("username")
     password = endpoints_config.get("password")
@@ -368,7 +678,7 @@ def get_cluster_client_maint_notifications(
         retry = Retry(NoBackoff(), 0)
     else:
         retry = Retry(
-            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=10
+            backoff=ExponentialWithJitterBackoff(base=0.01, cap=1), retries=retries
         )
 
     tls_enabled = True if parsed.scheme == "rediss" else False
@@ -389,19 +699,42 @@ def get_cluster_client_maint_notifications(
         endpoint_type=endpoint_type,
     )
 
-    # Create Redis cluster client with maintenance notifications config
-    client = RedisCluster(
-        host=host,
-        port=port,
-        socket_timeout=CLIENT_TIMEOUT if socket_timeout is None else socket_timeout,
-        username=username,
-        password=password,
-        protocol=protocol,  # RESP3 required for push notifications
-        maint_notifications_config=maintenance_config,
-        retry=retry,
-        **tls_kwargs,
+    # Create Redis cluster client with maintenance notifications config. The
+    # constructor runs the first topology discovery, so a discovery that reached no
+    # node creates the client again (see FIRST_DISCOVERY_ATTEMPTS).
+    for attempt in range(1, FIRST_DISCOVERY_ATTEMPTS + 1):
+        try:
+            client = RedisCluster(
+                host=host,
+                port=port,
+                socket_timeout=(
+                    CLIENT_TIMEOUT if socket_timeout is None else socket_timeout
+                ),
+                socket_connect_timeout=(
+                    CLIENT_TIMEOUT
+                    if socket_connect_timeout is None
+                    else socket_connect_timeout
+                ),
+                username=username,
+                password=password,
+                protocol=protocol,  # RESP3 required for push notifications
+                maint_notifications_config=maintenance_config,
+                retry=retry,
+                dynamic_startup_nodes=dynamic_startup_nodes,
+                **tls_kwargs,
+            )
+            break
+        except RedisClusterUnreachableError as e:
+            if attempt == FIRST_DISCOVERY_ATTEMPTS:
+                raise
+            logging.warning(
+                f"The first topology discovery reached no node, creating the "
+                f"client again: {e}"
+            )
+    logging.info(
+        "Redis cluster client created with maintenance notifications "
+        f"{'enabled' if enable_maintenance_notifications else 'disabled'}"
     )
-    logging.info("Redis cluster client created with maintenance notifications enabled")
     logging.info(
         f"Cluster working with the following nodes: {[(node.name, node.server_type) for node in client.get_nodes()]}"
     )

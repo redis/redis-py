@@ -29,9 +29,62 @@ As you can see from the example above, Redis client supports 2 parameters to con
       which can be overridden by passing a tuple with :ref:`exceptions-label` to the ``supported_errors`` parameter.
 * ``retry_on_error``: list of additional :ref:`exceptions-label` to retry on
 
+``retry_on_error`` can also be set in a connection URL as a comma-separated
+list of names from :mod:`redis.exceptions` (for example
+``redis://localhost?retry_on_error=ConnectionError,TimeoutError``).
 
-If no ``retry`` is provided, a default one is created with  :class:`~.ExponentialWithJitterBackoff` as backoff strategy
-and 3 retries.
+
+If no ``retry`` is provided to ``Redis(...)``, a default one is created with :class:`~.ExponentialWithJitterBackoff`
+as backoff strategy and 10 retries. This default only applies when ``Redis(...)`` creates the connection pool itself.
+A client created with ``Redis.from_url()`` or with a ``connection_pool`` uses the retry configuration of the pool.
+When the pool was created without ``retry``, its connections do not retry: they use ``Retry(NoBackoff(), 0)``,
+or ``Retry(NoBackoff(), 1)`` when ``retry_on_error`` is set.
+To configure retries for such a client, pass ``retry`` to ``Redis.from_url()`` or to the connection pool.
+
+
+Opt-in retryability checker
+***************************
+
+A :class:`~.Retry` object accepts an optional ``is_retryable`` callable. When it
+is set, an error is retried only if its type is one of the ``supported_errors``
+AND the callable returns ``True`` for it. The default (``None``) leaves the
+retry behavior unchanged.
+
+``redis.retry.is_retryable_connect_error`` is a ready-made checker that
+returns ``False`` for definitively unrecoverable connection errors - currently
+a missing Unix socket path (``ENOENT``) - while leaving transient errors such as
+``ECONNREFUSED`` retryable. Use it to fail fast instead of spending the whole
+backoff budget on a socket path that does not exist:
+
+>>> from redis import Redis
+>>> from redis.backoff import ExponentialBackoff
+>>> from redis.retry import Retry, is_retryable_connect_error
+>>> retry = Retry(
+...     ExponentialBackoff(), 3, is_retryable=is_retryable_connect_error
+... )
+>>> r = Redis(unix_socket_path="/tmp/does-not-exist.sock", retry=retry)
+
+The same checker works with ``redis.asyncio.retry.Retry``.
+
+
+Retry with asyncio
+******************
+
+Async clients use ``redis.asyncio.retry.Retry`` so retry callbacks and backoff
+delays can be awaited:
+
+>>> from redis.asyncio import Redis
+>>> from redis.asyncio.retry import Retry
+>>> from redis.backoff import ExponentialBackoff
+>>>
+>>> retry = Retry(ExponentialBackoff(), 3)
+>>> r = Redis(host='localhost', port=6379, retry=retry)
+
+Passing :class:`redis.retry.Retry` to an async client is supported for
+compatibility, but it is converted to ``redis.asyncio.retry.Retry`` and emits a
+warning. Custom synchronous ``call_with_retry`` implementations cannot be
+preserved by that conversion, so async clients should be configured with an
+async retry policy directly.
 
 
 Retry in Redis Cluster
@@ -49,13 +102,38 @@ Retry in Redis Cluster
 Retry behaviour in Redis Cluster is a little bit different from Standalone:
 
 * ``retry``: :class:`~.Retry` instance with a :ref:`backoff-label` strategy and the max number of retries, default value is ``Retry(ExponentialWithJitterBackoff(base=0.01, cap=1), cluster_error_retry_attempts)``
-* ``cluster_error_retry_attempts``: number of times to retry before raising an error when :class:`~.TimeoutError`, :class:`~.ConnectionError`, :class:`~.ClusterDownError` or :class:`~.SlotNotCoveredError` are encountered, default value is ``10``
+* ``cluster_error_retry_attempts``: number of times to retry before raising an error, default value is ``10``
+    * The client retries in these cases:
+
+        * :class:`~.TimeoutError`, :class:`~.ConnectionError`, :class:`~.ClusterDownError`
+          or :class:`~.SlotNotCoveredError` is encountered.
+        * A node the client takes for a primary answers with :class:`~.ReadOnlyError`.
+          A failover demoted it.
+        * A failover makes a node answer a blocking command with the UNBLOCKED error.
+          ``WAIT`` and ``WAITAOF`` are not retried.
+
+    .. warning::
+
+        A pipeline does not retry the UNBLOCKED error. This is intentional. The
+        blocking command keeps the error as its result, and ``raise_on_error``
+        raises it. The pipeline only asks for a topology refresh and closes the
+        connection, as the server does. Send the blocking command again, or send
+        it outside a pipeline.
+
+        The handling of the commands that a pipeline sent after the blocking one
+        on the same connection is intentionally unchanged. The server does not
+        run them, and reading their replies fails with a connection error. The
+        sync pipeline then sends all commands of that node again, one at a time,
+        the blocking command included. The asyncio pipeline gives them a
+        :class:`~.ConnectionError` result.
+
     * This argument is deprecated - it is used to initialize the number of retries for the retry object,
       only in the case when the ``retry`` object is not provided.
       When the ``retry`` argument is provided, the ``cluster_error_retry_attempts`` argument is ignored!
 
-* The retry object is not yet fully utilized in the cluster client.
-  The retry object is used only to determine the number of retries for the cluster level calls.
+* The retry object sets both the number of retries and the delay before each one:
+  the cluster client waits as long as its backoff says before it retries a command or a pipeline.
+  See :ref:`cluster-retries-label` for the delays and for how often the topology is refreshed.
 
 Let's consider the following example:
 
@@ -69,5 +147,18 @@ Let's consider the following example:
 #. the client library calculates the hash slot for key 'foo'.
 #. given the hash slot, it then determines which node to connect to, in order to execute the command.
 #. during the connection, a :class:`~.ConnectionError` is raised.
-#. because we set ``retry=Retry(ExponentialBackoff(), 6)``, the cluster client starts a cluster update, removes the failed node from the startup nodes, and re-initializes the cluster.
-#. the cluster client retries the command until it either succeeds or the max number of retries is reached.
+#. because we set ``retry=Retry(ExponentialBackoff(), 6)``, the cluster client asks for
+   a refresh of the cluster topology, which tries the failed node last. The request is
+   shared by the whole client: the first command attempt that starts once the refresh
+   is due runs it, whether that is the retry of this command or another command.
+   Refreshes run at most once per ``topology_refresh_min_interval`` seconds (one second
+   by default), so a retry inside that interval still uses the current topology. When
+   a refresh is running, run by another command or by an ``SMIGRATED`` notification, the
+   retry of a command that failed with a
+   connection error waits for it to end, at most ``topology_refresh_min_interval``
+   seconds, and routes by the topology it brings. A retry that goes to another node does
+   not wait for it, such as the retry of a command without keys, which goes to a random
+   primary, or of a read that ``load_balancing_strategy`` sends to the primary and the
+   replicas in turn, which can go to another node of the shard. A retry after a timeout
+   does not wait for it either.
+#. the cluster client waits as long as the backoff says and retries the command, until it either succeeds or the max number of retries is reached.

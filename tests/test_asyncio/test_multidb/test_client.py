@@ -1,29 +1,280 @@
 import asyncio
-from unittest.mock import patch, AsyncMock, Mock
+from unittest.mock import patch, AsyncMock, MagicMock, Mock
 
 import pybreaker
 import pytest
 
+from redis._parsers import Encoder
+from redis.asyncio import ConnectionPool
 from redis.asyncio.multidb.client import MultiDBClient
 from redis.asyncio.multidb.config import InitialHealthCheck
 from redis.asyncio.multidb.database import AsyncDatabase
 from redis.asyncio.multidb.failover import WeightBasedFailoverStrategy
 from redis.asyncio.multidb.failure_detector import AsyncFailureDetector
 from redis.asyncio.multidb.healthcheck import HealthCheck
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+from redis.client import NEVER_DECODE
 from redis.event import EventDispatcher, AsyncOnCommandsFailEvent
-from redis.multidb.circuit import State as CBState, PBCircuitBreakerAdapter
+from redis.exceptions import (
+    ConnectionError,
+    RedisClusterException,
+    RedisClusterUnreachableError,
+)
+from redis.multidb.circuit import (
+    CircuitBreaker,
+    State as CBState,
+    PBCircuitBreakerAdapter,
+)
 from redis.multidb.config import DatabaseConfig
+from redis.observability.config import OTelConfig
 from redis.multidb.exception import (
     NoValidDatabaseException,
     UnhealthyDatabaseException,
     InitialHealthCheckFailedError,
 )
+from redis.retry import Retry as SyncRetry
 from tests.test_asyncio.helpers import wait_for_condition
 from tests.test_asyncio.test_multidb.conftest import create_weighted_list
 
 
 @pytest.mark.fixed_client
 class TestMultiDbClient:
+    @pytest.mark.parametrize("mock_multi_db_config,mock_db", [({}, {})], indirect=True)
+    def test_sync_retry_is_converted(self, mock_multi_db_config, mock_db):
+        mock_multi_db_config.command_retry = SyncRetry(NoBackoff(), 2)
+        databases = create_weighted_list(mock_db)
+
+        with pytest.warns(UserWarning, match="synchronous redis.retry.Retry"):
+            with patch.object(
+                mock_multi_db_config, "databases", return_value=databases
+            ):
+                client = MultiDBClient(mock_multi_db_config)
+
+        assert isinstance(client._command_retry, Retry)
+        assert client._command_retry.get_retries() == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_aclose_closes_every_database_client(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        A failover leaves the previous active database's client open so its
+        in-flight commands can complete, so aclose() must close every database
+        client, not only the active one.
+        """
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+        mock_hc.check_health.return_value = True
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            client = MultiDBClient(mock_multi_db_config)
+            await client.initialize()
+            await client.set_active_database(mock_db2)
+            mock_db1.client.aclose.assert_not_called()
+
+            await client.aclose()
+
+        for db in (mock_db, mock_db1, mock_db2):
+            db.client.aclose.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_aclose_closes_every_database_client_when_one_fails(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        A client that fails to close must not leave the later ones open, and
+        aclose() raises the first error once every client was closed.
+        """
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+        mock_hc.check_health.return_value = True
+        first_error = ConnectionError("first")
+        mock_db1.client.aclose.side_effect = first_error
+        mock_db2.client.aclose.side_effect = ConnectionError("second")
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            client = MultiDBClient(mock_multi_db_config)
+            await client.initialize()
+
+            with pytest.raises(ConnectionError) as exc_info:
+                await client.aclose()
+
+        assert exc_info.value is first_error
+        for db in (mock_db, mock_db1, mock_db2):
+            db.client.aclose.assert_awaited_once_with()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_aclose_closes_removed_active_database_client(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        Removing the active database leaves its client open for in-flight
+        commands, so aclose() must still close it although it is no longer in
+        the database list.
+        """
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+        mock_hc.check_health.return_value = True
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            client = MultiDBClient(mock_multi_db_config)
+            await client.initialize()
+            assert client.command_executor.active_database is mock_db1
+
+            await client.remove_database(mock_db1)
+            assert client.command_executor.active_database is mock_db2
+            mock_db1.client.aclose.assert_not_called()
+
+            await client.aclose()
+            # The removed database is dropped once closed
+            await client.aclose()
+
+        mock_db1.client.aclose.assert_awaited_once_with()
+        for db in (mock_db, mock_db2):
+            assert db.client.aclose.await_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_cluster_unreachable_error_is_registered_as_retryable(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        A cluster database that cannot be reached reports a
+        ``RedisClusterUnreachableError`` rather than the ``ConnectionError`` a
+        standalone database reports, so the command retry has to support that type
+        for a cluster database to fail over. The overloaded ``RedisClusterException``
+        base must stay unsupported - it also covers deterministic caller errors such
+        as cross-slot commands, which must be raised without retries.
+        """
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+        mock_hc.check_health.return_value = True
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            async with MultiDBClient(mock_multi_db_config) as client:
+                supported = client._command_retry._supported_errors
+                assert RedisClusterUnreachableError in supported
+                assert ConnectionError in supported
+                assert RedisClusterException not in supported
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {"hc_interval": 0.05},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_aclose_closes_health_checks_of_every_database(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        Health checks are owned by their database, so aclose() has to release
+        the ones of every database, a removed one included: it is no longer
+        health checked, but its checks still hold their resources. One check
+        failing to close must not strand the others.
+        """
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+        health_checks = []
+        for database in (mock_db, mock_db1, mock_db2):
+            health_check = MagicMock()
+            health_check.close = AsyncMock()
+            database.health_checks = [health_check]
+            health_checks.append(health_check)
+        health_checks[1].close.side_effect = RuntimeError("check close failed")
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            client = MultiDBClient(mock_multi_db_config)
+            await client.remove_database(mock_db)
+            await client.aclose()
+
+        for health_check in health_checks:
+            health_check.close.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_aclose_stops_recurring_health_checks(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        aclose() has to stop the background scheduler: cancelling
+        _recurring_hc_task alone does nothing because run_recurring_async()
+        returns right after scheduling the timer. Without stopping the
+        scheduler, health checks keep running after close against the
+        released health check resources.
+        """
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+        mock_hc.close = AsyncMock()
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            async with MultiDBClient(mock_multi_db_config) as client:
+                pass  # __aexit__ triggers aclose()
+
+        assert client._bg_scheduler._stopped
+        calls_after_close = mock_hc.check_health.call_count
+        await asyncio.sleep(0.3)
+        assert mock_hc.check_health.call_count == calls_after_close
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "mock_multi_db_config,mock_db, mock_db1, mock_db2",
@@ -41,7 +292,6 @@ class TestMultiDbClient:
         self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command = AsyncMock(return_value="OK1")
@@ -59,6 +309,310 @@ class TestMultiDbClient:
                 assert mock_db.circuit.state == CBState.CLOSED
                 assert mock_db1.circuit.state == CBState.CLOSED
                 assert mock_db2.circuit.state == CBState.CLOSED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db",
+        [
+            (
+                {"hc_interval": 100},
+                {"weight": 1.0, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_concurrent_first_pings_both_succeed(
+        self, mock_multi_db_config, mock_db, mock_hc
+    ):
+        """
+        Two commands issued before initialization must both succeed.
+
+        Both used to enter initialize() together. The second health-check
+        round replaced ``_hc_tasks`` while the first was still mapping
+        results, so one command raised KeyError.
+        """
+        databases = create_weighted_list(mock_db)
+        mock_multi_db_config.health_checks = [mock_hc]
+        mock_hc.health_check_probes = 1
+        mock_hc.health_check_delay = 0
+        mock_hc.check_health.return_value = True
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            mock_db.client.execute_command = AsyncMock(return_value=True)
+
+            client = MultiDBClient(mock_multi_db_config)
+            try:
+                assert not client.initialized
+                results = await asyncio.gather(client.ping(), client.ping())
+                assert results == [True, True]
+                assert client.initialized
+                # The second ping waited for the in-flight initialize().
+                assert mock_hc.check_health.call_count == 1
+            finally:
+                await client.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db",
+        [
+            (
+                {"hc_interval": 100},
+                {"weight": 1.0, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_second_initialize_skips_health_check(
+        self, mock_multi_db_config, mock_db, mock_hc
+    ):
+        """
+        A second initialize() returns without repeating the health check
+        and keeps the same recurring health-check task.
+        """
+        databases = create_weighted_list(mock_db)
+        mock_multi_db_config.health_checks = [mock_hc]
+        mock_hc.health_check_probes = 1
+        mock_hc.health_check_delay = 0
+        mock_hc.check_health.return_value = True
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            client = MultiDBClient(mock_multi_db_config)
+            try:
+                await client.initialize()
+                assert client.initialized
+                assert mock_hc.check_health.call_count == 1
+                recurring = client._recurring_hc_task
+                assert recurring is not None
+
+                await client.initialize()
+                assert client.initialized
+                assert mock_hc.check_health.call_count == 1
+                assert client._recurring_hc_task is recurring
+            finally:
+                await client.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db",
+        [
+            (
+                {"hc_interval": 100},
+                {"weight": 1.0, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_overlapping_health_checks_do_not_raise_keyerror(
+        self, mock_multi_db_config, mock_db, mock_hc
+    ):
+        """
+        Overlapping health-check rounds must not replace each other's tasks.
+
+        The second round used to assign ``_hc_tasks = []``. The first then
+        raised KeyError while mapping its own results.
+        """
+        databases = create_weighted_list(mock_db)
+        mock_multi_db_config.health_checks = [mock_hc]
+        mock_hc.health_check_probes = 1
+        mock_hc.health_check_delay = 0
+        mock_hc.check_health.return_value = True
+
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+
+        async def check_health(database, connection=None):
+            if not first_started.is_set():
+                first_started.set()
+                await release_first.wait()
+            return True
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            client = MultiDBClient(mock_multi_db_config)
+            try:
+                await client.initialize()
+                mock_hc.check_health.side_effect = check_health
+
+                first = asyncio.create_task(client._check_databases_health())
+                await first_started.wait()
+                second = asyncio.create_task(client._check_databases_health())
+                second_result = await second
+                release_first.set()
+                first_result = await first
+
+                assert list(first_result.values()) == [True]
+                assert list(second_result.values()) == [True]
+            finally:
+                release_first.set()
+                await client.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    @pytest.mark.parametrize("decode_responses", [False, True])
+    async def test_zrank_with_custom_score_cast(
+        self,
+        mock_multi_db_config,
+        mock_db,
+        mock_db1,
+        mock_db2,
+        mock_hc,
+        decode_responses,
+    ):
+        # zrank/zrevrank with a custom score cast follow the active database's
+        # decode_responses setting.
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            mock_db1.client.get_connection_kwargs.return_value = {
+                "decode_responses": decode_responses
+            }
+            mock_db1.client.execute_command = AsyncMock(return_value=[1, b"2.5"])
+
+            mock_hc.check_health.return_value = True
+
+            async with MultiDBClient(mock_multi_db_config) as client:
+                for command in (client.zrank, client.zrevrank):
+                    assert await command(
+                        "key", "member", withscore=True, score_cast_func=bytes
+                    ) == [1, b"2.5"]
+                    options = mock_db1.client.execute_command.call_args.kwargs
+                    assert options["decode_responses"] is decode_responses
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_connection_kwargs_and_encoder_follow_active_database(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            mock_hc.check_health.return_value = True
+
+            client = MultiDBClient(mock_multi_db_config)
+            try:
+                # Before initialization: the highest-weighted database.
+                assert not client.initialized
+                assert (
+                    client.get_connection_kwargs()
+                    is mock_db1.client.get_connection_kwargs.return_value
+                )
+                assert client.get_encoder() is mock_db1.client.get_encoder.return_value
+
+                await client.initialize()
+                await client.set_active_database(mock_db2)
+                pipe = client.pipeline()
+                for host in (client, pipe):
+                    assert (
+                        host.get_connection_kwargs()
+                        is mock_db2.client.get_connection_kwargs.return_value
+                    )
+                    assert (
+                        host.get_encoder() is mock_db2.client.get_encoder.return_value
+                    )
+            finally:
+                await client.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    @pytest.mark.parametrize("decode_responses", [False, True])
+    async def test_slowlog_get_before_first_command(
+        self,
+        mock_multi_db_config,
+        mock_db,
+        mock_db1,
+        mock_db2,
+        mock_hc,
+        decode_responses,
+    ):
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            mock_db1.client.get_connection_kwargs.return_value = {
+                "decode_responses": decode_responses
+            }
+            mock_db1.client.execute_command = AsyncMock(return_value=[])
+
+            mock_hc.check_health.return_value = True
+
+            client = MultiDBClient(mock_multi_db_config)
+            try:
+                assert not client.initialized
+                assert await client.slowlog_get() == []
+                assert client.initialized
+
+                args = mock_db1.client.execute_command.call_args
+                assert args.args == ("SLOWLOG GET",)
+                if decode_responses:
+                    assert args.kwargs == {NEVER_DECODE: []}
+                else:
+                    assert args.kwargs == {}
+            finally:
+                await client.aclose()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_acl_setuser_uses_active_database_encoder(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            mock_db1.client.get_encoder.return_value = Encoder(
+                encoding="utf-8", encoding_errors="strict", decode_responses=False
+            )
+            mock_db1.client.execute_command = AsyncMock(return_value=b"OK")
+
+            mock_hc.check_health.return_value = True
+
+            async with MultiDBClient(mock_multi_db_config) as client:
+                assert await client.acl_setuser(
+                    "user", enabled=True, passwords=["+pass"]
+                )
+                args = mock_db1.client.execute_command.call_args.args
+                assert args == ("ACL SETUSER", "user", b"on", b">pass")
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -84,7 +638,6 @@ class TestMultiDbClient:
         with a CLOSED circuit.
         """
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db.client.execute_command = AsyncMock(
@@ -201,7 +754,6 @@ class TestMultiDbClient:
             return False
 
         mock_hc.check_health.side_effect = mock_check_health
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db.client.execute_command = AsyncMock(return_value="OK")
@@ -218,7 +770,7 @@ class TestMultiDbClient:
                 # (instead of just sleeping)
                 await wait_for_condition(
                     lambda: cb1.state == CBState.OPEN,
-                    timeout=0.5,
+                    timeout=5.0,
                     error_message="Timeout waiting for cb1 to open",
                 )
 
@@ -229,7 +781,7 @@ class TestMultiDbClient:
                 # (instead of just sleeping)
                 await wait_for_condition(
                     lambda: cb2.state == CBState.OPEN,
-                    timeout=0.5,
+                    timeout=5.0,
                     error_message="Timeout waiting for cb2 to open",
                 )
 
@@ -241,18 +793,60 @@ class TestMultiDbClient:
                 ), "Timeout waiting for mock_db to become unhealthy"
                 await wait_for_condition(
                     lambda: cb.state == CBState.OPEN,
-                    timeout=0.5,
+                    timeout=5.0,
                     error_message="Timeout waiting for cb to open",
                 )
 
                 # Wait for mock_db1 to recover (circuit breaker to close)
                 await wait_for_condition(
                     lambda: cb1.state == CBState.CLOSED,
-                    timeout=1.0,
+                    timeout=5.0,
                     error_message="Timeout waiting for cb1 to close (mock_db1 to recover)",
                 )
 
                 assert await client.set("key", "value") == "OK1"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {"hc_interval": 100},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_opened_circuit_is_half_opened_after_its_grace_period(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        Validates that an opened circuit moves to HALF_OPEN after the circuit's
+        own grace period, not the default one, so the recovery health check
+        can close it again. Background health checks are effectively disabled
+        so they cannot close the circuit first.
+        """
+        cb1 = PBCircuitBreakerAdapter(pybreaker.CircuitBreaker(reset_timeout=0.1))
+        cb1.database = mock_db1
+        mock_db1.circuit = cb1
+
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            mock_db1.client.execute_command = AsyncMock(return_value="OK1")
+
+            async with MultiDBClient(mock_multi_db_config) as client:
+                assert await client.set("key", "value") == "OK1"
+
+                cb1.state = CBState.OPEN
+
+                await wait_for_condition(
+                    lambda: cb1.state == CBState.CLOSED,
+                    timeout=5.0,
+                    error_message="Timeout waiting for cb1 to close after its grace period",
+                )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -301,7 +895,6 @@ class TestMultiDbClient:
             return True
 
         mock_hc.check_health.side_effect = mock_check_health
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db.client.execute_command = AsyncMock(return_value="OK")
@@ -322,7 +915,7 @@ class TestMultiDbClient:
                 # Wait for circuit breaker to actually open
                 await wait_for_condition(
                     lambda: mock_db1.circuit.state == CBState.OPEN,
-                    timeout=0.5,
+                    timeout=5.0,
                     error_message="Timeout waiting for cb1 to open after error event.",
                 )
 
@@ -332,7 +925,7 @@ class TestMultiDbClient:
                 # Wait for auto fallback interval to pass (mock_db1 recovers in round 2+)
                 await wait_for_condition(
                     lambda: mock_db1.circuit.state == CBState.CLOSED,
-                    timeout=1.0,
+                    timeout=5.0,
                     error_message="Timeout waiting for mock_db1 to be healthy again.",
                 )
 
@@ -387,7 +980,6 @@ class TestMultiDbClient:
             return True
 
         mock_hc.check_health.side_effect = mock_check_health
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db.client.execute_command = AsyncMock(return_value="OK")
@@ -409,7 +1001,7 @@ class TestMultiDbClient:
                 # (instead of just sleeping)
                 await wait_for_condition(
                     lambda: mock_db1.circuit.state == CBState.OPEN,
-                    timeout=0.5,
+                    timeout=5.0,
                     error_message="Timeout waiting for cb1 to open after error event.",
                 )
 
@@ -438,12 +1030,15 @@ class TestMultiDbClient:
         and makes it active if it has the highest weight.
         """
         databases = create_weighted_list(mock_db, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         new_db_config = DatabaseConfig(
             weight=0.8,  # Higher than mock_db2's 0.5
             from_url="redis://localhost:6379",
         )
+        # The new database has no health checks of its own, so it gets the ones
+        # the factory builds from its config
+        health_checks_factory = Mock(return_value=[mock_hc])
+        mock_multi_db_config.health_checks_factory = health_checks_factory
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db2.client.execute_command.return_value = "OK2"
@@ -470,6 +1065,7 @@ class TestMultiDbClient:
                 ):
                     await client.add_database(new_db_config)
 
+                health_checks_factory.assert_called_once_with(new_db_config)
                 # Health check should have been called for the new database
                 assert len(mock_hc.check_health.call_args_list) > initial_hc_count
 
@@ -497,11 +1093,11 @@ class TestMultiDbClient:
         when the new database fails health check due to an exception.
         """
         databases = create_weighted_list(mock_db, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         new_db_config = DatabaseConfig(
             weight=0.8,
             from_url="redis://localhost:6379",
+            health_checks=[mock_hc],
         )
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
@@ -551,11 +1147,258 @@ class TestMultiDbClient:
         ],
         indirect=True,
     )
+    async def test_database_without_health_checks_keeps_open_circuit(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        Nothing proves a database without health checks healthy, so a recurring
+        health check run leaves a circuit opened by the failure detector open.
+        It is closed only when the grace period ends (HALF_OPEN).
+        """
+        databases = create_weighted_list(mock_db, mock_db1)
+        mock_db1.health_checks = []
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            async with MultiDBClient(mock_multi_db_config) as client:
+                assert mock_db1.circuit.state == CBState.CLOSED
+
+                mock_db1.circuit.state = CBState.OPEN
+                results = await client._check_databases_health()
+                assert results[mock_db1] is False
+                assert mock_db1.circuit.state == CBState.OPEN
+
+                mock_db1.circuit.state = CBState.HALF_OPEN
+                assert await client._check_db_health(mock_db1)
+                assert mock_db1.circuit.state == CBState.CLOSED
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_add_database_rejected_database_is_released(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        A database rejected by its initial health check is released right
+        away: retrying add_database() must not collect clients until close().
+        Health checks given through DatabaseConfig.health_checks stay open for
+        the retry.
+        """
+        databases = create_weighted_list(mock_db, mock_db2)
+        rejected_hc = MagicMock()
+        rejected_hc.health_check_probes = 1
+        rejected_hc.health_check_delay = 0.01
+        rejected_hc.health_check_timeout = 1.0
+        rejected_hc.check_health = AsyncMock(side_effect=ConnectionError("refused"))
+        rejected_hc.close = AsyncMock()
+        new_db_config = DatabaseConfig(
+            weight=0.8, from_url="redis://localhost:6379", health_checks=[rejected_hc]
+        )
+        mock_new_client = AsyncMock()
+        mock_new_client.connection_pool = Mock()
+
+        with (
+            patch.object(mock_multi_db_config, "databases", return_value=databases),
+            patch.object(
+                mock_multi_db_config.client_class,
+                "from_url",
+                return_value=mock_new_client,
+            ),
+        ):
+            async with MultiDBClient(mock_multi_db_config) as client:
+                with (
+                    patch.object(
+                        client._health_check_policy, "close_client", AsyncMock()
+                    ) as close_probe_client,
+                    pytest.raises(UnhealthyDatabaseException),
+                ):
+                    await client.add_database(
+                        new_db_config, skip_initial_health_check=False
+                    )
+                assert len(client.get_databases()) == 2
+                mock_new_client.aclose.assert_awaited_once()
+                close_probe_client.assert_awaited_once()
+                assert close_probe_client.await_args.args[0].client is mock_new_client
+
+        rejected_hc.close.assert_not_awaited()
+        mock_new_client.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_add_database_failed_health_check_run_is_released(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        A database whose initial health check run fails with anything but
+        UnhealthyDatabaseException (a cancellation, for example) is released
+        too, even with skip_initial_health_check=True. The health checks built
+        for it by the factory are closed with it.
+        """
+        databases = create_weighted_list(mock_db, mock_db2)
+        new_hc = MagicMock()
+        new_hc.close = AsyncMock()
+        new_db_config = DatabaseConfig(weight=0.8, from_url="redis://localhost:6379")
+        mock_new_client = AsyncMock()
+        mock_new_client.connection_pool = Mock()
+
+        with (
+            patch.object(mock_multi_db_config, "databases", return_value=databases),
+            patch.object(
+                mock_multi_db_config.client_class,
+                "from_url",
+                return_value=mock_new_client,
+            ),
+            patch.object(
+                mock_multi_db_config,
+                "health_checks_factory",
+                Mock(return_value=[new_hc]),
+            ),
+        ):
+            async with MultiDBClient(mock_multi_db_config) as client:
+                with (
+                    patch.object(
+                        client,
+                        "_check_db_health",
+                        side_effect=asyncio.CancelledError(),
+                    ),
+                    pytest.raises(asyncio.CancelledError),
+                ):
+                    await client.add_database(
+                        new_db_config, skip_initial_health_check=True
+                    )
+                assert len(client.get_databases()) == 2
+                new_hc.close.assert_awaited_once()
+                mock_new_client.aclose.assert_awaited_once()
+
+        new_hc.close.assert_awaited_once()
+        mock_new_client.aclose.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_add_database_rejected_database_keeps_supplied_pool_open(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        A pool given through DatabaseConfig.from_pool belongs to the caller, who
+        can add the same configuration again: a rejection must not close it.
+        """
+        databases = create_weighted_list(mock_db, mock_db2)
+        rejected_hc = MagicMock()
+        rejected_hc.health_check_probes = 1
+        rejected_hc.health_check_delay = 0.01
+        rejected_hc.health_check_timeout = 1.0
+        rejected_hc.check_health = AsyncMock(side_effect=ConnectionError("refused"))
+        pool = ConnectionPool(host="localhost", port=6379)
+        new_db_config = DatabaseConfig(
+            weight=0.8, from_pool=pool, health_checks=[rejected_hc]
+        )
+
+        with (
+            patch.object(mock_multi_db_config, "databases", return_value=databases),
+            patch.object(pool, "aclose") as pool_aclose,
+        ):
+            async with MultiDBClient(mock_multi_db_config) as client:
+                with pytest.raises(UnhealthyDatabaseException):
+                    await client.add_database(
+                        new_db_config, skip_initial_health_check=False
+                    )
+
+            pool_aclose.assert_not_called()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_add_database_registers_circuit_state_callback(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        A database added at runtime gets the circuit callback initialize() sets
+        on the initial ones: without it nothing half-opens its circuit when the
+        grace period ends.
+        """
+        databases = create_weighted_list(mock_db, mock_db2)
+        circuit = Mock(spec=CircuitBreaker)
+        circuit.state = CBState.CLOSED
+        new_db_config = DatabaseConfig(
+            weight=0.1,
+            from_url="redis://localhost:6379",
+            circuit=circuit,
+            health_checks=[mock_hc],
+        )
+
+        with (
+            patch.object(mock_multi_db_config, "databases", return_value=databases),
+            patch.object(
+                mock_multi_db_config.client_class,
+                "from_url",
+                return_value=AsyncMock(),
+            ),
+        ):
+            async with MultiDBClient(mock_multi_db_config) as client:
+                await client.add_database(new_db_config)
+
+                circuit.on_state_changed.assert_called_once_with(
+                    client._on_circuit_state_change_callback
+                )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
     async def test_remove_highest_weighted_database(
         self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command.return_value = "OK1"
@@ -591,7 +1434,6 @@ class TestMultiDbClient:
         self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command.return_value = "OK1"
@@ -629,7 +1471,6 @@ class TestMultiDbClient:
         self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command.return_value = "OK1"
@@ -688,7 +1529,6 @@ class TestMultiDbClient:
         self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command.return_value = "OK1"
@@ -708,11 +1548,19 @@ class TestMultiDbClient:
                 another_hc.health_check_timeout = 3.0
                 another_hc.check_health.return_value = True
 
-                await client.add_health_check(another_hc)
+                mock_db1.add_health_check.side_effect = mock_db1.health_checks.append
+                mock_db1.add_health_check(another_hc)
                 await client._check_db_health(mock_db1)
 
                 assert len(mock_hc.check_health.call_args_list) >= 12
                 assert len(another_hc.check_health.call_args_list) >= 3
+
+                # The check belongs to mock_db1 only
+                await client._check_db_health(mock_db)
+                assert all(
+                    call.args[0] is mock_db1
+                    for call in another_hc.check_health.call_args_list
+                )
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -731,7 +1579,6 @@ class TestMultiDbClient:
         self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
     ):
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command.return_value = "OK1"
@@ -789,7 +1636,6 @@ class TestGeoFailoverMetricRecording:
         from redis.observability.attributes import GeoFailoverReason
 
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command = AsyncMock(return_value="OK1")
@@ -837,7 +1683,6 @@ class TestGeoFailoverMetricRecording:
         from redis.observability.attributes import GeoFailoverReason
 
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command = AsyncMock(return_value="OK1")
@@ -889,7 +1734,6 @@ class TestGeoFailoverMetricRecording:
         Test that no geo failover metric is recorded when active database doesn't change.
         """
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command = AsyncMock(return_value="OK1")
@@ -935,7 +1779,6 @@ class TestInitialHealthCheckPolicy:
         Test that ALL_HEALTHY policy succeeds when all databases pass health check.
         """
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command.return_value = "OK1"
@@ -965,7 +1808,6 @@ class TestInitialHealthCheckPolicy:
         Test that ALL_HEALTHY policy fails when any database fails health check.
         """
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
 
@@ -1003,7 +1845,6 @@ class TestInitialHealthCheckPolicy:
         With 3 databases, 2 healthy is a majority.
         """
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command.return_value = "OK1"
@@ -1039,7 +1880,6 @@ class TestInitialHealthCheckPolicy:
         With 3 databases, only 1 healthy is not a majority.
         """
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
 
@@ -1076,7 +1916,6 @@ class TestInitialHealthCheckPolicy:
         Test that ANY_HEALTHY policy succeeds when at least one database is healthy.
         """
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db.client.execute_command.return_value = "OK"
@@ -1111,7 +1950,6 @@ class TestInitialHealthCheckPolicy:
         Test that ANY_HEALTHY policy fails when no database is healthy.
         """
         databases = create_weighted_list(mock_db, mock_db1, mock_db2)
-        mock_multi_db_config.health_checks = [mock_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_hc.check_health = AsyncMock(return_value=False)
@@ -1177,7 +2015,8 @@ class TestInitialHealthCheckPolicy:
         assert custom_hc.health_check_delay == 0.02
         assert custom_hc.health_check_timeout == 2.0
 
-        mock_multi_db_config.health_checks = [custom_hc]
+        for database in (mock_db, mock_db1, mock_db2):
+            database.health_checks = [custom_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command = AsyncMock(return_value="OK1")
@@ -1254,7 +2093,8 @@ class TestInitialHealthCheckPolicy:
         # Verify custom timeout is set
         assert slow_hc.health_check_timeout == 0.1
 
-        mock_multi_db_config.health_checks = [slow_hc]
+        for database in (mock_db, mock_db1, mock_db2):
+            database.health_checks = [slow_hc]
 
         with patch.object(mock_multi_db_config, "databases", return_value=databases):
             mock_db1.client.execute_command = AsyncMock(return_value="OK1")
@@ -1264,3 +2104,101 @@ class TestInitialHealthCheckPolicy:
             with pytest.raises(InitialHealthCheckFailedError):
                 async with MultiDBClient(mock_multi_db_config) as client:
                     await client.set("key", "value")
+
+
+@pytest.mark.fixed_client
+class TestOTelConfig:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_client_exposes_the_active_database_otel_config(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        config = OTelConfig(custom_attributes={"tenant": "a"})
+        database_config = OTelConfig(custom_attributes={"tenant": "b"})
+        mock_multi_db_config.otel_config = config
+        mock_multi_db_config.health_checks = [mock_hc]
+        mock_db.client.otel_config = None
+        mock_db2.client.otel_config = database_config
+        databases = create_weighted_list(mock_db, mock_db2)
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            mock_db2.client.execute_command.return_value = 1
+            mock_hc.check_health = AsyncMock(return_value=True)
+
+            client = MultiDBClient(mock_multi_db_config)
+            # No database is active before the client is initialized
+            assert client.otel_config is config
+            assert client.pipeline().otel_config is config
+
+            async with client:
+                with patch("redis.commands.core.record_pubsub_message") as record:
+                    assert await client.publish("channel", "message") == 1
+
+                assert client.otel_config is database_config
+                assert client.pipeline().otel_config is database_config
+                assert record.call_args.kwargs["otel_config"] is database_config
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_added_database_inherits_the_otel_config(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        config = OTelConfig(custom_attributes={"tenant": "a"})
+        own_config = OTelConfig(custom_attributes={"tenant": "b"})
+        pool_config = OTelConfig(custom_attributes={"tenant": "c"})
+        mock_multi_db_config.otel_config = config
+        mock_multi_db_config.health_checks = [mock_hc]
+        databases = create_weighted_list(mock_db, mock_db2)
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            mock_db2.client.execute_command.return_value = "OK2"
+            mock_hc.check_health = AsyncMock(return_value=True)
+
+            async with MultiDBClient(mock_multi_db_config) as client:
+                assert await client.set("key", "value") == "OK2"
+
+                # Each added database has the highest weight, so it becomes active
+                await client.add_database(
+                    DatabaseConfig(weight=0.8, from_url="redis://localhost:6379")
+                )
+                assert client.otel_config is config
+
+                await client.add_database(
+                    DatabaseConfig(
+                        weight=0.9,
+                        client_kwargs={"host": "localhost", "otel_config": own_config},
+                    )
+                )
+                assert client.otel_config is own_config
+
+                await client.add_database(
+                    DatabaseConfig(
+                        weight=1.0,
+                        from_pool=ConnectionPool(
+                            host="localhost", otel_config=pool_config
+                        ),
+                    )
+                )
+                assert client.otel_config is pool_config

@@ -1,12 +1,20 @@
+import logging
+import time
 from unittest.mock import Mock, AsyncMock
 
 import pytest
 
+from redis import event
+from redis.credentials import StreamingCredentialProvider
 from redis.event import (
+    AfterPooledConnectionsInstantiationEvent,
+    ClientType,
     EventListenerInterface,
     EventDispatcher,
     AsyncEventListenerInterface,
+    RegisterReAuthForPooledConnections,
 )
+from redis.exceptions import AuthenticationError, ConnectionError
 
 
 @pytest.mark.fixed_client
@@ -169,3 +177,87 @@ class TestEventDispatcher:
         assert later_calls == 0
         await dispatcher.dispatch_async(_Evt())
         assert later_calls == 1
+
+
+@pytest.mark.fixed_client
+class TestRegisterReAuthForPooledConnections:
+    async def test_failed_re_auth_does_not_stop_the_other_pools_async(self):
+        credential_provider = Mock(spec=StreamingCredentialProvider)
+        pools = [Mock(), Mock(), Mock()]
+        pools[0].re_auth_callback = AsyncMock(side_effect=ConnectionError("first"))
+        pools[1].re_auth_callback = AsyncMock(side_effect=ConnectionError("second"))
+        pools[2].re_auth_callback = AsyncMock()
+        token = Mock()
+
+        RegisterReAuthForPooledConnections().listen(
+            AfterPooledConnectionsInstantiationEvent(
+                pools, ClientType.ASYNC, credential_provider
+            )
+        )
+        re_auth = credential_provider.on_next.call_args.args[0]
+
+        with pytest.raises(ConnectionError, match="first"):
+            await re_auth(token)
+
+        for pool in pools:
+            pool.re_auth_callback.assert_awaited_once_with(token)
+
+
+class TestReAuthConnectionListener:
+    @pytest.fixture(autouse=True)
+    def _fresh_rate_limit(self, monkeypatch):
+        monkeypatch.setattr(event, "_last_re_auth_failure_warning", float("-inf"))
+        monkeypatch.setattr(event, "_suppressed_re_auth_failures", 0)
+
+    def test_failure_is_logged_not_raised(self, caplog):
+        """A deferred AUTH runs between commands and must not fail one."""
+        connection = Mock()
+        connection.re_auth.side_effect = AuthenticationError("rejected")
+
+        with caplog.at_level(logging.WARNING, logger="redis.event"):
+            event.ReAuthConnectionListener().listen(
+                event.AfterConnectionReleasedEvent(connection)
+            )
+
+        connection.re_auth.assert_called_once()
+        assert "Deferred re-authentication" in caplog.text
+
+    async def test_async_failure_is_logged_not_raised(self, caplog):
+        connection = Mock()
+        connection.re_auth = AsyncMock(side_effect=ConnectionError("closed"))
+
+        with caplog.at_level(logging.WARNING, logger="redis.event"):
+            await event.AsyncReAuthConnectionListener().listen(
+                event.AsyncAfterConnectionReleasedEvent(connection)
+            )
+
+        connection.re_auth.assert_awaited_once()
+        assert "Deferred re-authentication" in caplog.text
+
+    def test_failures_are_warned_at_most_once_per_interval(self, caplog, monkeypatch):
+        """Every connection logs on every retry, which must not flood the log."""
+        connection = Mock()
+        connection.re_auth.side_effect = AuthenticationError("rejected")
+        listener = event.ReAuthConnectionListener()
+        caplog.set_level(logging.DEBUG, logger="redis.event")
+
+        for _ in range(3):
+            listener.listen(event.AfterConnectionReleasedEvent(connection))
+
+        assert [r.levelno for r in caplog.records] == [
+            logging.WARNING,
+            logging.DEBUG,
+            logging.DEBUG,
+        ]
+
+        # The next warning, once the interval has passed, counts the others
+        monkeypatch.setattr(
+            event,
+            "_last_re_auth_failure_warning",
+            time.monotonic() - event._RE_AUTH_FAILURE_WARNING_INTERVAL,
+        )
+        caplog.clear()
+        listener.listen(event.AfterConnectionReleasedEvent(connection))
+
+        assert [r.levelno for r in caplog.records] == [logging.WARNING]
+        assert "2 failures since the last warning" in caplog.text

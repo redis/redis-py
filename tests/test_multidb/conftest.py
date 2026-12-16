@@ -1,4 +1,4 @@
-from unittest.mock import Mock, AsyncMock, patch
+from unittest.mock import Mock, AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -19,17 +19,24 @@ from redis.asyncio.multidb.healthcheck import (
     HealthCheck,
     AbstractHealthCheckPolicy,
     DEFAULT_HEALTH_CHECK_PROBES,
-    DEFAULT_HEALTH_CHECK_POLICY,
     DEFAULT_HEALTH_CHECK_TIMEOUT,
+    DEFAULT_HEALTH_CHECK_POLICY,
 )
 
 
 @pytest.fixture(autouse=True)
-def mock_health_check_connections():
+def mock_health_check_connections(request):
     """
     Mock clients for health check policies.
     Uses real policy classes but mocks only the client layer.
+
+    Skip this fixture for tests marked with @pytest.mark.no_mock_connections
+    (e.g. the integration tests that talk to real Redis deployments).
     """
+    # Check if the test is marked to skip connection mocking
+    if request.node.get_closest_marker("no_mock_connections"):
+        yield
+        return
 
     async def mock_get_client(self, database):
         mock_client = AsyncMock()
@@ -39,16 +46,6 @@ def mock_health_check_connections():
 
     with patch.object(AbstractHealthCheckPolicy, "get_client", mock_get_client):
         yield
-
-
-@pytest.fixture()
-def mock_client() -> Redis:
-    return Mock(spec=Redis)
-
-
-@pytest.fixture()
-def mock_cb() -> CircuitBreaker:
-    return Mock(spec=CircuitBreaker)
 
 
 @pytest.fixture()
@@ -75,12 +72,13 @@ def mock_hc() -> HealthCheck:
     return mock
 
 
-def _create_mock_db(request) -> Database:
+def _create_mock_db(request, mock_hc) -> Database:
     """Helper to create a mock Database with proper client setup."""
     db = Mock(spec=Database)
+    db.health_checks = [mock_hc]
     db.weight = request.param.get("weight", 1.0)
     db.client = Mock(spec=Redis)
-    db.client.connection_pool = Mock(spec=ConnectionPool)
+    db.client.connection_pool = MagicMock(spec=ConnectionPool)
 
     cb = request.param.get("circuit", {})
     mock_cb = Mock(spec=CircuitBreaker)
@@ -92,18 +90,18 @@ def _create_mock_db(request) -> Database:
 
 
 @pytest.fixture()
-def mock_db(request) -> Database:
-    return _create_mock_db(request)
+def mock_db(request, mock_hc) -> Database:
+    return _create_mock_db(request, mock_hc)
 
 
 @pytest.fixture()
-def mock_db1(request) -> Database:
-    return _create_mock_db(request)
+def mock_db1(request, mock_hc) -> Database:
+    return _create_mock_db(request, mock_hc)
 
 
 @pytest.fixture()
-def mock_db2(request) -> Database:
-    return _create_mock_db(request)
+def mock_db2(request, mock_hc) -> Database:
+    return _create_mock_db(request, mock_hc)
 
 
 @pytest.fixture()

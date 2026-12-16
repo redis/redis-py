@@ -1,19 +1,25 @@
 import asyncio
 import logging
 import threading
-from typing import Any, Callable, List, Literal, Optional
+from typing import Any, Callable, Dict, Iterable, List, Literal, Optional
 
-from redis.asyncio.multidb.healthcheck import HealthCheck, HealthCheckPolicy
+from redis._parsers import Encoder
+from redis.asyncio.multidb.healthcheck import (
+    HealthCheck,
+    HealthCheckPolicy,
+    database_maint_notifications_config,
+    relaxed_health_check_budget,
+)
 from redis.background import BackgroundScheduler
 from redis.backoff import NoBackoff
 from redis.client import PubSubWorkerThread
 from redis.commands import CoreCommands, RedisModuleCommands
+from redis.exceptions import DataError, RedisClusterUnreachableError
 from redis.maint_notifications import MaintNotificationsConfig
 from redis.multidb.circuit import CircuitBreaker
 from redis.multidb.circuit import State as CBState
 from redis.multidb.command_executor import DefaultCommandExecutor
 from redis.multidb.config import (
-    DEFAULT_GRACE_PERIOD,
     DatabaseConfig,
     InitialHealthCheck,
     MultiDbConfig,
@@ -26,11 +32,17 @@ from redis.multidb.exception import (
 )
 from redis.multidb.failure_detector import FailureDetector
 from redis.observability.attributes import GeoFailoverReason
+from redis.observability.config import OTelConfig
 from redis.retry import Retry
 from redis.typing import ChannelT, PubSubHandler, Subscription
 from redis.utils import experimental
 
 logger = logging.getLogger(__name__)
+
+# The floor of the time a health check run from the calling thread is waited
+# for, and the margin left on top of the largest budget a check can take
+DEFAULT_SYNC_HEALTH_CHECK_TIMEOUT = 10.0
+SYNC_HEALTH_CHECK_TIMEOUT_MARGIN = 1.0
 
 
 @experimental
@@ -42,11 +54,8 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
 
     def __init__(self, config: MultiDbConfig):
         self._databases = config.databases()
-        self._health_checks = (
-            config.default_health_checks()
-            if not config.health_checks
-            else config.health_checks
-        )
+        # Removed databases, kept so that close() still closes their clients
+        self._removed_databases: List[SyncDatabase] = []
         self._health_check_interval = config.health_check_interval
         self._health_check_policy: HealthCheckPolicy = (
             config.health_check_policy.value()
@@ -66,7 +75,9 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
         self._auto_fallback_interval = config.auto_fallback_interval
         self._event_dispatcher = config.event_dispatcher
         self._command_retry = config.command_retry
-        self._command_retry.update_supported_errors((ConnectionRefusedError,))
+        self._command_retry.update_supported_errors(
+            (ConnectionRefusedError, RedisClusterUnreachableError)
+        )
         self.command_executor = DefaultCommandExecutor(
             failure_detectors=self._failure_detectors,
             databases=self._databases,
@@ -76,10 +87,12 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
             failover_delay=config.failover_delay,
             event_dispatcher=self._event_dispatcher,
             auto_fallback_interval=self._auto_fallback_interval,
+            otel_config=config.otel_config,
         )
         self.initialized = False
+        # One in-flight initialize(); concurrent callers wait for that run.
+        self._initialize_lock = threading.Lock()
         self._bg_scheduler = BackgroundScheduler()
-        self._hc_lock = threading.Lock()
         self._config = config
 
     def __del__(self):
@@ -94,40 +107,90 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
     def initialize(self):
         """
         Perform initialization of databases to define their initial state.
+
+        Concurrent callers share one in-flight run and wait for it. Once
+        initialization has finished, later calls return without repeating it.
         """
+        if self.initialized:
+            return
 
-        # Initial databases check to define initial state.
-        # Uses run_coro_sync to run in the shared background loop - this ensures
-        # connection pools created during initial health check remain valid for
-        # subsequent recurring health checks (they use the same event loop).
-        self._bg_scheduler.run_coro_sync(self._perform_initial_health_check)
+        with self._initialize_lock:
+            # The run we waited for may have finished already.
+            if self.initialized:
+                return
 
-        # Starts recurring health checks on the background.
-        # Uses run_recurring_coro which shares the same event loop as run_coro_sync
-        self._bg_scheduler.run_recurring_coro(
-            self._health_check_interval,
-            self._check_databases_health,
-        )
-
-        is_active_db_found = False
-
-        for database, weight in self._databases:
-            # Set on state changed callback for each circuit.
-            database.circuit.on_state_changed(self._on_circuit_state_change_callback)
-
-            # Set states according to a weights and circuit state
-            if database.circuit.state == CBState.CLOSED and not is_active_db_found:
-                # Directly set the active database during initialization
-                # without recording a geo failover metric
-                self.command_executor._active_database = database
-                is_active_db_found = True
-
-        if not is_active_db_found:
-            raise NoValidDatabaseException(
-                "Initial connection failed - no active database found"
+            # Initial databases check to define initial state.
+            # Uses run_coro_sync to run in the shared background loop - this ensures
+            # connection pools created during initial health check remain valid for
+            # subsequent recurring health checks (they use the same event loop).
+            self._bg_scheduler.run_coro_sync(
+                self._perform_initial_health_check,
+                timeout=self._sync_health_check_timeout(
+                    database for database, _ in self._databases
+                ),
             )
 
-        self.initialized = True
+            # Starts recurring health checks on the background.
+            # Uses run_recurring_coro which shares the same event loop as run_coro_sync
+            self._bg_scheduler.run_recurring_coro(
+                self._health_check_interval,
+                self._check_databases_health,
+            )
+
+            is_active_db_found = False
+
+            for database, weight in self._databases:
+                # Set on state changed callback for each circuit.
+                database.circuit.on_state_changed(
+                    self._on_circuit_state_change_callback
+                )
+
+                # Set states according to a weights and circuit state
+                if database.circuit.state == CBState.CLOSED and not is_active_db_found:
+                    # Directly set the active database during initialization
+                    # without recording a geo failover metric
+                    self.command_executor._active_database = database
+                    is_active_db_found = True
+
+            if not is_active_db_found:
+                raise NoValidDatabaseException(
+                    "Initial connection failed - no active database found"
+                )
+
+            self.initialized = True
+
+    def get_connection_kwargs(self) -> Dict[str, Any]:
+        """
+        Get the connection keyword arguments of the active database's client.
+        """
+        return self._underlying_client().get_connection_kwargs()
+
+    def get_encoder(self) -> Encoder:
+        """
+        Get the encoder of the active database's client.
+        """
+        return self._underlying_client().get_encoder()
+
+    def _underlying_client(self):
+        active_database = self.command_executor.active_database
+        if active_database is not None:
+            return active_database.client
+
+        # Before initialization there is no active database yet, so use the
+        # first configured one (databases are kept in descending weight order).
+        database, _ = self._databases.get_top_n(1)[0]
+        return database.client
+
+    @property
+    def otel_config(self) -> OTelConfig | None:
+        """
+        The OpenTelemetry configuration of the active database's client, or the
+        one of the MultiDB configuration when no database is active yet.
+        """
+        active_database = self.command_executor.active_database
+        if active_database is None:
+            return self._config.otel_config
+        return getattr(active_database.client, "otel_config", None)
 
     def get_databases(self) -> Databases:
         """
@@ -149,7 +212,11 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
         if not exists:
             raise ValueError("Given database is not a member of database list")
 
-        self._bg_scheduler.run_coro_sync(self._check_db_health, database)
+        self._bg_scheduler.run_coro_sync(
+            self._check_db_health,
+            database,
+            timeout=self._sync_health_check_timeout((database,)),
+        )
 
         if database.circuit.state == CBState.CLOSED:
             highest_weighted_db, _ = self._databases.get_top_n(1)[0]
@@ -172,17 +239,34 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
         Args:
             config: DatabaseConfig object that contains the database configuration.
             skip_initial_health_check: If True, adds the database even if it is unhealthy.
+                If False, an unhealthy database is rejected and released. Health
+                checks given through ``DatabaseConfig.health_checks`` and a pool
+                given through ``DatabaseConfig.from_pool`` are left open, so the
+                same configuration can be added again.
         """
         # The retry object is not used in the lower level clients, so we can safely remove it.
         # We rely on command_retry in terms of global retries.
         config.client_kwargs["retry"] = Retry(retries=0, backoff=NoBackoff())
 
         # Maintenance notifications are disabled by default in underlying clients,
-        # but user can override this by providing their own config.
-        if "maint_notifications_config" not in config.client_kwargs:
+        # but user can override this by providing their own config. A supplied
+        # pool keeps its own configuration.
+        if (
+            not config.from_pool
+            and "maint_notifications_config" not in config.client_kwargs
+        ):
             config.client_kwargs["maint_notifications_config"] = (
                 MaintNotificationsConfig(enabled=False)
             )
+
+        # A database added later inherits the per-client OTel configuration
+        # unless it has its own. A supplied pool keeps its own configuration.
+        if (
+            self._config.otel_config is not None
+            and not config.from_pool
+            and "otel_config" not in config.client_kwargs
+        ):
+            config.client_kwargs["otel_config"] = self._config.otel_config
 
         if config.from_url:
             client = self._config.client_class.from_url(
@@ -206,18 +290,65 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
             client=client,
             circuit=circuit,
             weight=config.weight,
-            health_check_url=config.health_check_url,
+            health_checks=self._config.database_health_checks(config),
         )
 
         try:
-            self._bg_scheduler.run_coro_sync(self._check_db_health, database)
-        except UnhealthyDatabaseException:
-            if not skip_initial_health_check:
+            self._bg_scheduler.run_coro_sync(
+                self._check_db_health,
+                database,
+                timeout=self._sync_health_check_timeout((database,)),
+            )
+        except BaseException as e:
+            if not skip_initial_health_check or not isinstance(
+                e, UnhealthyDatabaseException
+            ):
+                self._release_rejected_database(database, config)
                 raise
 
         highest_weighted_db, highest_weight = self._databases.get_top_n(1)[0]
         self._databases.add(database, database.weight)
+        if self.initialized:
+            # initialize() sets the callback of the databases it starts with
+            database.circuit.on_state_changed(self._on_circuit_state_change_callback)
         self._change_active_database(database, highest_weighted_db)
+
+    def _release_rejected_database(
+        self, database: SyncDatabase, config: DatabaseConfig
+    ):
+        """
+        Releases a database that was not added. It is never used, so nothing
+        is in flight: its client, its health check client and the health checks
+        built for it are closed. Health checks given through
+        ``DatabaseConfig.health_checks`` and a pool given through
+        ``DatabaseConfig.from_pool`` belong to the caller's configuration,
+        which can be added again, and stay open.
+        """
+        health_checks = (
+            () if config.health_checks is not None else database.health_checks
+        )
+        if config.from_pool:
+            database.client.auto_close_connection_pool = False
+        # A failing release must not hide the error the database was rejected for
+        try:
+            self._bg_scheduler.run_coro_sync(
+                self._close_rejected_database_checks, database, health_checks
+            )
+        except Exception:
+            pass
+        try:
+            database.client.close()
+        except Exception:
+            pass
+
+    async def _close_rejected_database_checks(
+        self, database: SyncDatabase, health_checks: Iterable[HealthCheck]
+    ):
+        await asyncio.gather(
+            self._health_check_policy.close_client(database),
+            *(health_check.close() for health_check in health_checks),
+            return_exceptions=True,
+        )
 
     def _change_active_database(
         self, new_database: SyncDatabase, highest_weight_database: SyncDatabase
@@ -236,6 +367,9 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
         Removes a database from the database list.
         """
         weight = self._databases.remove(database)
+        # The client is left open for in-flight commands when the database
+        # was the active one, so it is closed with the others on close()
+        self._removed_databases.append(database)
         highest_weighted_db, highest_weight = self._databases.get_top_n(1)[0]
 
         if (
@@ -272,13 +406,6 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
         """
         self._failure_detectors.append(failure_detector)
 
-    def add_health_check(self, healthcheck: HealthCheck):
-        """
-        Adds a new health check to the database.
-        """
-        with self._hc_lock:
-            self._health_checks.append(healthcheck)
-
     def execute_command(self, *args, **options):
         """
         Executes a single command and return its result.
@@ -287,6 +414,29 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
             self.initialize()
 
         return self.command_executor.execute_command(*args, **options)
+
+    # HIMPORT is not supported on the multi-database client. A HIMPORT fieldset is
+    # per-connection server session state tracked by a single client's registry;
+    # there is no coherent way to keep that state consistent across independent
+    # database clients through failover. ``himport_set`` is inherited from
+    # ``CoreCommands`` (and the lifecycle methods would otherwise be missing entirely),
+    # so override them to fail early and clearly instead of surfacing a confusing
+    # ``no such fieldset`` at runtime.
+    _HIMPORT_UNSUPPORTED = (
+        "HIMPORT is not supported on the multi-database (Active-Active) client"
+    )
+
+    def himport_prepare(self, *args: Any, **kwargs: Any) -> Any:
+        raise DataError(self._HIMPORT_UNSUPPORTED)
+
+    def himport_set(self, *args: Any, **kwargs: Any) -> Any:
+        raise DataError(self._HIMPORT_UNSUPPORTED)
+
+    def himport_discard(self, *args: Any, **kwargs: Any) -> Any:
+        raise DataError(self._HIMPORT_UNSUPPORTED)
+
+    def himport_discard_all(self, *args: Any, **kwargs: Any) -> Any:
+        raise DataError(self._HIMPORT_UNSUPPORTED)
 
     def pipeline(self):
         """
@@ -301,7 +451,7 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
         if not self.initialized:
             self.initialize()
 
-        return self.command_executor.execute_transaction(func, *watches, *options)
+        return self.command_executor.execute_transaction(func, *watches, **options)
 
     def pubsub(self, **kwargs):
         """
@@ -314,17 +464,72 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
 
         return PubSub(self, **kwargs)
 
+    def _sync_health_check_timeout(
+        self, databases: Iterable[SyncDatabase]
+    ) -> Optional[float]:
+        """
+        How long a health check of the given databases, run from the calling
+        thread, is waited for before it is given up on.
+
+        The wait has to hold the largest budget a check can take, or a check
+        that legitimately runs long would surface as a ``TimeoutError`` to the
+        caller instead of as an unhealthy database. A budget is relaxed while
+        the database is under a server maintenance (see
+        ``relaxed_health_check_budget``), so databases with maintenance
+        notifications enabled count with their relaxed budget. A blocking
+        relaxed timeout (``None``) relaxes the budget up to the notification's
+        time-to-live, which is not known here: the wait is then unbounded, and
+        the check itself ends when that window does.
+        """
+        timeout = DEFAULT_SYNC_HEALTH_CHECK_TIMEOUT
+        for database in databases:
+            config = database_maint_notifications_config(database.client)
+            if not (
+                config is not None
+                and config.enabled
+                and config.is_relaxed_timeouts_enabled()
+            ):
+                relaxed_timeout = None
+                relaxed = False
+            else:
+                relaxed_timeout = config.relaxed_timeout
+                relaxed = True
+                if relaxed_timeout is None:
+                    return None
+
+            for health_check in list(database.health_checks):
+                budget = health_check.health_check_timeout
+                if relaxed:
+                    budget = max(
+                        budget,
+                        relaxed_health_check_budget(health_check, relaxed_timeout),
+                    )
+                timeout = max(timeout, budget + SYNC_HEALTH_CHECK_TIMEOUT_MARGIN)
+
+        return timeout
+
     async def _check_db_health(self, database: SyncDatabase) -> bool:
         """
         Runs health checks on the given database until first failure.
         """
-        with self._hc_lock:
-            health_checks = list(self._health_checks)
+        if not database.health_checks:
+            # Nothing proves a database without health checks healthy, so a
+            # recurring run must not close a circuit the failure detector
+            # opened: only the end of the grace period (HALF_OPEN) does
+            if database.circuit.state == CBState.HALF_OPEN:
+                database.circuit.state = CBState.CLOSED
+            return database.circuit.state == CBState.CLOSED
 
-        # Health check will setup circuit state
-        is_healthy = await self._health_check_policy.execute(health_checks, database)
+        # Health check will setup circuit state. A copy is executed, so a check
+        # added from another thread does not change the list while it is run.
+        is_healthy = await self._health_check_policy.execute(
+            list(database.health_checks), database
+        )
 
         if not is_healthy:
+            # The exception path is logged by the caller; a check that reports
+            # unhealthy without raising would otherwise open the circuit silently
+            logger.debug(f"Health check reported database unhealthy: {database}")
             if database.circuit.state != CBState.OPEN:
                 database.circuit.state = CBState.OPEN
             return is_healthy
@@ -339,18 +544,21 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
         Runs health checks against all databases.
         """
         task_to_db: dict[asyncio.Task, Database] = {}
+        # Gather this round on a local list. close() stops the background
+        # loop, which cancels pending tasks, so the instance does not keep
+        # a second copy of them.
+        hc_tasks: list[asyncio.Task] = []
 
-        self._hc_tasks = []
         for database, _ in self._databases:
             task = asyncio.create_task(self._check_db_health(database))
             task_to_db[task] = database
-            self._hc_tasks.append(task)
+            hc_tasks.append(task)
 
-        results = await asyncio.gather(*self._hc_tasks, return_exceptions=True)
+        results = await asyncio.gather(*hc_tasks, return_exceptions=True)
 
         # Map end results to databases
         db_results = {
-            task_to_db[task]: result for task, result in zip(self._hc_tasks, results)
+            task_to_db[task]: result for task, result in zip(hc_tasks, results)
         }
 
         for database, result in db_results.items():
@@ -406,7 +614,7 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
             )
 
             self._bg_scheduler.run_once(
-                DEFAULT_GRACE_PERIOD, _half_open_circuit, circuit
+                circuit.grace_period, _half_open_circuit, circuit
             )
 
         if old_state != CBState.CLOSED and new_state == CBState.CLOSED:
@@ -416,19 +624,57 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
         """
         Closes the client and all its resources.
         """
-        # Close health check policy BEFORE stopping the scheduler.
-        # The policy's connection pools were created on the shared health check
-        # event loop, so they must be disconnected on that same loop to avoid
-        # leaking sockets/file descriptors.
+        # Close health check policy and health checks BEFORE stopping the
+        # scheduler. The policy's connection pools were created on the shared
+        # health check event loop, so they must be disconnected on that same
+        # loop to avoid leaking sockets/file descriptors.
         if self._bg_scheduler:
+            # Each resource gets its own guard: a policy close that raises or
+            # times out must not skip the health checks, which hold resources of
+            # their own (the lag-aware check's HTTP thread pool).
             try:
                 self._bg_scheduler.run_coro_sync(self._health_check_policy.close)
             except Exception:
                 pass
+            try:
+                self._bg_scheduler.run_coro_sync(self._close_health_checks)
+            except Exception:
+                pass
             self._bg_scheduler.stop()
 
-        if self.command_executor.active_database:
-            self.command_executor.active_database.client.close()
+        # Close every database client: a failover leaves the previous active
+        # database's client open, so its in-flight commands can complete. A
+        # failing client must not leave the later ones open, so the first error
+        # is raised only after every client was closed.
+        error = None
+        databases = [database for database, _ in self._databases]
+        databases.extend(self._removed_databases)
+        # A removed database is only kept to be closed here
+        self._removed_databases.clear()
+        for database in databases:
+            try:
+                database.client.close()
+            except Exception as e:
+                if error is None:
+                    error = e
+        if error is not None:
+            raise error
+
+    async def _close_health_checks(self):
+        # Keep closing the remaining checks when one of them raises, the way the
+        # async client does with gather(..., return_exceptions=True): a single
+        # failing check must not strand the resources of the others.
+        # Removed databases are included: their checks are no longer run, but
+        # still hold their resources.
+        for database in (
+            *(database for database, _ in self._databases),
+            *self._removed_databases,
+        ):
+            for health_check in database.health_checks:
+                try:
+                    await health_check.close()
+                except Exception:
+                    pass
 
 
 def _half_open_circuit(circuit: CircuitBreaker):
@@ -445,6 +691,19 @@ class Pipeline(RedisModuleCommands, CoreCommands):
     def __init__(self, client: MultiDBClient):
         self._command_stack = []
         self._client = client
+
+    def get_connection_kwargs(self) -> Dict[str, Any]:
+        """Get the connection keyword arguments of the parent client."""
+        return self._client.get_connection_kwargs()
+
+    @property
+    def otel_config(self) -> OTelConfig | None:
+        """The OpenTelemetry configuration of the parent client."""
+        return self._client.otel_config
+
+    def get_encoder(self) -> Encoder:
+        """Get the encoder of the parent client."""
+        return self._client.get_encoder()
 
     def __enter__(self) -> "Pipeline":
         return self
@@ -490,6 +749,22 @@ class Pipeline(RedisModuleCommands, CoreCommands):
     def execute_command(self, *args, **kwargs):
         """Adds a command to the stack"""
         return self.pipeline_execute_command(*args, **kwargs)
+
+    # HIMPORT is unsupported on the multi-database client (see MultiDBClient). A
+    # pipeline inherits ``himport_set`` from ``CoreCommands`` and would otherwise
+    # queue an unprepared ``HIMPORT SET`` that fails with a confusing server-side
+    # error, bypassing the client-level guard. Block all HIMPORT methods here too.
+    def himport_prepare(self, *args: Any, **kwargs: Any) -> Any:
+        raise DataError(MultiDBClient._HIMPORT_UNSUPPORTED)
+
+    def himport_set(self, *args: Any, **kwargs: Any) -> Any:
+        raise DataError(MultiDBClient._HIMPORT_UNSUPPORTED)
+
+    def himport_discard(self, *args: Any, **kwargs: Any) -> Any:
+        raise DataError(MultiDBClient._HIMPORT_UNSUPPORTED)
+
+    def himport_discard_all(self, *args: Any, **kwargs: Any) -> Any:
+        raise DataError(MultiDBClient._HIMPORT_UNSUPPORTED)
 
     def execute(self) -> List[Any]:
         """Execute all the commands in the current pipeline"""
