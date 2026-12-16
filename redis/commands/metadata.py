@@ -235,6 +235,8 @@ _BLOCK_TIME_SPECS: dict[str, tuple[int | None, float]] = {
     "BLMOVEM": (4, 1.0),
     "BZPOPMIN": (-1, 1.0),
     "BZPOPMAX": (-1, 1.0),
+    # BZMOVE source destination MIN|MAX timeout [COUNT count]
+    "BZMOVE": (3, 1.0),
     "BLMPOP": (0, 1.0),
     "BZMPOP": (0, 1.0),
     "XREAD": (None, 0.001),
