@@ -18,8 +18,11 @@ logger = logging.getLogger(__name__)
 _RENEWAL_RETRY_BASE_DELAY_S = 1.0
 # The longest wait, in seconds, before the next renewal round after a failed one.
 _RENEWAL_RETRY_MAX_DELAY_S = 30.0
-# The lowest that the time left on the last renewed token can bring that longest
-# wait down to, so the rounds just before the token expires do not run back to back.
+# How long, in seconds, before the last renewed token expires a renewal round runs,
+# so that open connections can still be re-authenticated before the expiry.
+_RENEWAL_RETRY_EXPIRY_MARGIN_S = 5.0
+# The lowest that the time left until that round can bring the longest wait down
+# to, so the rounds around it do not run back to back.
 _RENEWAL_RETRY_MIN_MAX_DELAY_S = 1.0
 
 
@@ -258,21 +261,6 @@ class TokenManager:
                     raise
 
     def acquire_token(self, force_refresh=False) -> TokenResponse:
-        return self._acquire_token(force_refresh)
-
-    async def acquire_token_async(self, force_refresh=False) -> TokenResponse:
-        return await self._acquire_token_async(force_refresh)
-
-    def _acquire_token(
-        self, force_refresh: bool = False, generation: int | None = None
-    ) -> TokenResponse:
-        """
-        Request a token, and retry a ``RequestTokenErr`` as the retry policy says.
-
-        A renewal round passes its generation, so that it makes no further
-        attempt once the renewal has been stopped or started again. The last
-        error is raised instead.
-        """
         retries = 0
         while True:
             try:
@@ -284,19 +272,8 @@ class TokenManager:
                     raise
                 retries += 1
                 sleep(retry_policy.get_delay_in_ms() / 1000)
-                if generation is not None and generation != self._generation:
-                    raise
 
-    async def _acquire_token_async(
-        self, force_refresh: bool = False, generation: int | None = None
-    ) -> TokenResponse:
-        """
-        Request a token, and retry a ``RequestTokenErr`` as the retry policy says.
-
-        A renewal round passes its generation, so that it makes no further
-        attempt once the renewal has been stopped or started again. The last
-        error is raised instead.
-        """
+    async def acquire_token_async(self, force_refresh=False) -> TokenResponse:
         retries = 0
         while True:
             try:
@@ -308,8 +285,6 @@ class TokenManager:
                     raise
                 retries += 1
                 await asyncio.sleep(retry_policy.get_delay_in_ms() / 1000)
-                if generation is not None and generation != self._generation:
-                    raise
 
     def _calculate_renewal_delay(self, expire_date: float, issue_date: float) -> float:
         delay_for_lower_refresh = self._delay_for_lower_refresh(expire_date)
@@ -348,20 +323,22 @@ class TokenManager:
 
         The wait backs off exponentially, with jitter, from
         ``_RENEWAL_RETRY_BASE_DELAY_S``, as failed rounds add up.
-        It is at most the time left until the last renewed token expires, so a
-        retry runs while open connections can still be re-authenticated.
-        That limit never goes below ``_RENEWAL_RETRY_MIN_MAX_DELAY_S``, so the
-        rounds just before the token expires do not run back to back.
-        It is also at most ``_RENEWAL_RETRY_MAX_DELAY_S``, so the retries go on
-        at that pace once the token has expired.
+        It is at most ``_RENEWAL_RETRY_MAX_DELAY_S``.
+        It also ends no later than ``_RENEWAL_RETRY_EXPIRY_MARGIN_S`` before the
+        last renewed token expires, so one round runs while open connections can
+        still be re-authenticated before the expiry.
+        That second limit never goes below ``_RENEWAL_RETRY_MIN_MAX_DELAY_S``, so
+        the rounds around that moment do not run back to back.
+        Once that moment has passed, only the first limit applies.
         Each call counts one more failed round.
         """
         cap = _RENEWAL_RETRY_MAX_DELAY_S
         expires_at_ms = self._renewed_token_expires_at_ms
         if expires_at_ms is not None:
+            # Until the round that runs the margin before the expiry
             time_left = (
                 expires_at_ms - datetime.now(timezone.utc).timestamp() * 1000
-            ) / 1000
+            ) / 1000 - _RENEWAL_RETRY_EXPIRY_MARGIN_S
             if time_left > 0:
                 cap = min(cap, max(time_left, _RENEWAL_RETRY_MIN_MAX_DELAY_S))
 
@@ -409,7 +386,7 @@ class TokenManager:
             return
 
         try:
-            token_res = self._acquire_token(force_refresh=True, generation=generation)
+            token_res = self.acquire_token(force_refresh=True)
             if token_res.get_token().is_expired():
                 raise TokenRenewalErr("Requested token is expired")
         except Exception as e:
@@ -490,9 +467,7 @@ class TokenManager:
                 return
 
             try:
-                token_res = await self._acquire_token_async(
-                    force_refresh=True, generation=generation
-                )
+                token_res = await self.acquire_token_async(force_refresh=True)
                 if token_res.get_token().is_expired():
                     raise TokenRenewalErr("Requested token is expired")
             except Exception as e:
