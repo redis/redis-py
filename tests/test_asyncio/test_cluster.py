@@ -37,6 +37,7 @@ from redis.asyncio.cluster import (
     NodesManager,
     PipelineCommand,
     RedisCluster,
+    _ClusterNodePoolAdapter,
 )
 from redis.asyncio.connection import Connection, SSLConnection, async_timeout
 from redis.asyncio.retry import Retry
@@ -10123,7 +10124,8 @@ class TestNodesManager:
         socket may be dead), would raise if re-authenticated and stop the
         token renewal. It is skipped - it authenticates with fresh credentials
         when it reconnects on acquire - and goes back to the free queue at
-        once. The marked one is closed on its next acquire.
+        once. The marked one is closed first, without waiting for the close
+        to finish.
         """
         node = ClusterNode(default_host, 7000)
         marked = self._re_auth_connection(True, ConnectionError("dead socket"))
@@ -10145,16 +10147,13 @@ class TestNodesManager:
         disconnected.send_command.assert_not_called()
         healthy.send_command.assert_awaited_once_with("AUTH", "oid", "value")
         healthy.read_response.assert_awaited_once()
-        # Back at once, with nothing closed in the background
+        # The marked one is closed without waiting, so all are back at once,
+        # with nothing left to close in the background
+        marked.disconnect.assert_awaited_once_with(nowait=True)
         assert not node._background_tasks
-        marked.disconnect.assert_not_called()
         disconnected.disconnect.assert_not_called()
         healthy.disconnect.assert_not_called()
         assert list(node._free) == [marked, disconnected, healthy]
-        # The marked one is closed on its next acquire
-        assert node.acquire_connection() is marked
-        await node._prepare_acquired_connection(marked)
-        marked.disconnect.assert_awaited_once_with(nowait=True)
 
     @pytest.mark.fixed_client
     async def test_re_auth_skips_a_free_connection_that_needs_the_handshake(
@@ -10623,6 +10622,51 @@ class TestNodesManager:
         assert node._connections == [connection]
         assert connection.read_response.await_count == 2
         assert list(node._free) == [connection]
+        connection.is_connected = False
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("checkout", ["pipeline", "pubsub"])
+    async def test_other_checkouts_wait_for_a_connection_out_for_its_re_auth_reply(
+        self, checkout
+    ) -> None:
+        """
+        ``execute_pipeline`` and the pool adapter that Pub/Sub uses wait as
+        ``execute_command`` does, here at the limit.
+        """
+        node, connection, read_started, finish_read = self._held_re_auth_node(1)
+        connection.pack_commands.return_value = [b"packed"]
+
+        async def check_out():
+            if checkout == "pipeline":
+                return await node.execute_pipeline([PipelineCommand(0, "GET", "key")])
+            return await _ClusterNodePoolAdapter(node).get_connection()
+
+        refresh = asyncio.create_task(node.re_auth_callback(mock.Mock()))
+        with mock.patch.object(
+            ClusterNode, "parse_response", new=mock.AsyncMock(return_value=b"value")
+        ):
+            task = None
+            try:
+                await read_started.wait()
+                task = asyncio.create_task(check_out())
+                for _ in range(5):
+                    await asyncio.sleep(0)
+                # Waiting for the AUTH reply, with no connection opened and
+                # no MaxConnectionsError
+                assert not task.done()
+                assert node._connections == [connection]
+            finally:
+                finish_read.set()
+                await refresh
+            result = await asyncio.wait_for(task, timeout=5)
+
+        assert node._connections == [connection]
+        if checkout == "pipeline":
+            assert result is False
+            assert list(node._free) == [connection]
+        else:
+            assert result is connection
+            assert not node._free
         connection.is_connected = False
 
     @pytest.mark.fixed_client
@@ -13026,12 +13070,70 @@ class TestClusterPipelineMocked:
                 await asyncio.sleep(0)
             assert not waiter.done()
 
-            node._release_after_re_auth(conn)
-            await asyncio.wait_for(waiter, timeout=5)
+            await node._release_after_re_auth(conn)
+            # After a wait the acquire looks the node up again
+            assert await asyncio.wait_for(waiter, timeout=5) is None
             # It gets that connection instead of opening one
             _, held = strategy._get_client_and_connection_for_transaction()
             assert held is conn
             assert node._connections.count(conn) == 1
+            await strategy.reset()
+        finally:
+            await r.aclose()
+
+    async def test_transaction_looks_up_its_node_once_for_a_new_connection(
+        self,
+    ) -> None:
+        """
+        The first command looks the slot owner up once, for the wait and the
+        acquire together. A command on the held connection does not look it
+        up, and starts no wait.
+        """
+        r = await get_mocked_redis_client(host=default_host, port=default_port)
+        try:
+            node = r.get_node(host=default_host, port=7000)
+            node._free.clear()
+            conn = mock.AsyncMock(spec=Connection)
+            conn.host = node.host
+            conn.port = node.port
+            conn.db = 0
+            conn.should_reconnect.return_value = False
+            conn.is_connected = False
+            node._connections.append(conn)
+            node._free.append(conn)
+            slot = 0
+            r.nodes_manager.slots_cache[slot] = [node]
+
+            pipe = r.pipeline(transaction=True)
+            strategy = pipe._execution_strategy
+            strategy._pipeline_slots = {slot}
+            with (
+                mock.patch.object(
+                    NodesManager,
+                    "get_node_from_slot",
+                    autospec=True,
+                    side_effect=NodesManager.get_node_from_slot,
+                ) as lookup,
+                mock.patch.object(
+                    type(strategy),
+                    "_wait_for_transaction_connection",
+                    autospec=True,
+                    side_effect=type(strategy)._wait_for_transaction_connection,
+                ) as wait,
+                mock.patch.object(
+                    type(strategy),
+                    "_send_command_parse_response",
+                    new=mock.AsyncMock(return_value=b"OK"),
+                ),
+            ):
+                await strategy._get_connection_and_send_command("GET", "foo")
+                assert strategy._transaction_connection is conn
+                assert lookup.call_count == 1
+                assert wait.await_count == 1
+
+                await strategy._get_connection_and_send_command("GET", "foo")
+                assert lookup.call_count == 1
+                assert wait.await_count == 1
             await strategy.reset()
         finally:
             await r.aclose()
