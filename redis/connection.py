@@ -5697,23 +5697,28 @@ class BlockingConnectionPool(ConnectionPool):
         No release listener runs and no metric changes: for those, the
         connections stayed idle. A checkout waiting for one of them is woken.
 
-        Under the pool lock: a newer rotation could otherwise drain one of
-        them from the queue before this one drops it from the connections out
-        for AUTH, which would drop the newer rotation's entry too.
+        They are disconnected before the pool lock is taken: they are still
+        out of the queue, so no other thread can take them meanwhile. They go
+        back under the pool lock: a newer rotation could otherwise drain one
+        of them from the queue before this one drops it from the connections
+        out for AUTH, which would drop the newer rotation's entry too.
         """
-        with self._lock:
-            try:
-                for conn in connections:
-                    if (
-                        self._retired
-                        or conn.should_reconnect()
-                        or not self.owns_connection(conn)
-                    ):
-                        conn.disconnect()
-                    self.pool.put_nowait(conn)
-            finally:
-                self._connections_out_for_re_auth.difference_update(connections)
-                self._re_auth_returned.notify_all()
+        try:
+            for conn in connections:
+                if (
+                    self._retired
+                    or conn.should_reconnect()
+                    or not self.owns_connection(conn)
+                ):
+                    conn.disconnect()
+        finally:
+            with self._lock:
+                try:
+                    for conn in connections:
+                        self.pool.put_nowait(conn)
+                finally:
+                    self._connections_out_for_re_auth.difference_update(connections)
+                    self._re_auth_returned.notify_all()
 
     def _get_free_connections(self):
         with self._lock:

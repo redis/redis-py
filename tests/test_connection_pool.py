@@ -1294,6 +1294,42 @@ class TestBlockingConnectionPool:
         assert len(pool._connections) == 2
 
     @pytest.mark.fixed_client
+    def test_return_after_re_auth_closes_a_marked_connection_outside_the_pool_lock(
+        self,
+    ):
+        """
+        A connection marked for reconnect while its AUTH reply is read is
+        closed before the pool lock is taken, and then goes back to the queue.
+        """
+        pool = self.get_pool(max_connections=10)
+        connection = pool.get_connection()
+        pool.release(connection)
+        connection.should_reconnect = mock.Mock(return_value=False)
+        lock_held_on_close = []
+        disconnect = connection.disconnect
+
+        def read_auth_response():
+            # Marked by a notification read along with the AUTH reply
+            connection.should_reconnect.return_value = True
+            return b"OK"
+
+        def close():
+            lock_held_on_close.append(pool._lock._is_owned())
+            disconnect()
+
+        connection.retry = Retry(NoBackoff(), 0)
+        connection.send_command = mock.Mock()
+        connection.read_response = mock.Mock(side_effect=read_auth_response)
+        connection.disconnect = mock.Mock(side_effect=close)
+
+        pool.re_auth_callback(mock.Mock())
+
+        assert lock_held_on_close == [False]
+        assert not connection.is_connected
+        assert not pool._connections_out_for_re_auth
+        assert pool.pool.queue[-1] is connection
+
+    @pytest.mark.fixed_client
     def test_a_newer_rotation_keeps_its_entry_for_a_connection_returned_meanwhile(
         self,
     ):

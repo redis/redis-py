@@ -4045,7 +4045,15 @@ class BlockingConnectionPool(ConnectionPool):
                     # shorter than this wait still opens a connection, as the
                     # sync pool does, instead of raising.
                     await self._wait_for_re_auth_return(self._condition, timeout)
-                    if timeout is not None:
+                    if self.can_get_connection():
+                        # Every checkout holds the condition to take a
+                        # connection, so this one is sure to get it. Only the
+                        # pool lock is left to take, which its holders keep
+                        # briefly, so no timeout applies to it: a checkout
+                        # whose timeout the wait used up still takes the
+                        # connection, as the sync pool takes an empty slot.
+                        timeout = None
+                    elif timeout is not None:
                         timeout = max(
                             0.0, timeout - (time.monotonic() - start_time_acquired)
                         )
