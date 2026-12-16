@@ -416,12 +416,16 @@ class TokenManager:
             if generation != self._generation:
                 return
             delay = self._renewal_retry_delay()
-            loop = asyncio.get_running_loop()
-            self._next_timer = loop.call_later(delay, self._renew_token, generation)
             logger.warning(
                 f"Token renewal failed, next attempt in {delay:.3f} seconds: {e!r}"
             )
             self._on_renewal_error(e)
+            # The callback may have stopped the renewal
+            if generation != self._generation:
+                return
+            # Scheduled after the callback, so that rounds never overlap
+            loop = asyncio.get_running_loop()
+            self._next_timer = loop.call_later(delay, self._renew_token, generation)
             return
 
         if generation != self._generation:
@@ -495,15 +499,19 @@ class TokenManager:
                 if generation != self._generation:
                     return
                 delay = self._renewal_retry_delay()
+                logger.warning(
+                    f"Token renewal failed, next attempt in {delay:.3f} seconds: {e!r}"
+                )
+                await self._on_renewal_error_async(e)
+                # The callback may have stopped the renewal
+                if generation != self._generation:
+                    return
+                # Scheduled after the callback, so that rounds never overlap
                 loop = asyncio.get_running_loop()
                 wrapped = _async_to_sync_wrapper(
                     loop, self._renew_token_async, generation
                 )
                 self._next_timer = loop.call_later(delay, wrapped)
-                logger.warning(
-                    f"Token renewal failed, next attempt in {delay:.3f} seconds: {e!r}"
-                )
-                await self._on_renewal_error_async(e)
                 return
 
             if generation != self._generation:

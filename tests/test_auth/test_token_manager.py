@@ -1640,3 +1640,69 @@ class TestTokenManager:
             listener.on_error.assert_not_awaited()
         finally:
             mgr.stop()
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(10)
+    async def test_async_retry_waits_for_the_error_callback(self, monkeypatch):
+        _speed_up_renewal_retries(monkeypatch)
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = RequestTokenErr("down")
+        errors = []
+        release = asyncio.Event()
+
+        async def on_error(error):
+            errors.append(error)
+            if len(errors) == 1:
+                await release.wait()
+
+        listener = CredentialsListener()
+        listener.on_next = AsyncMock()
+        listener.on_error = on_error
+
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(0, 1))
+        mgr = TokenManager(mock_provider, config)
+        await mgr.start_async(listener)
+        try:
+            while not errors:
+                await asyncio.sleep(0.005)
+            # Retries would be due by now
+            await asyncio.sleep(0.1)
+            assert mock_provider.request_token.call_count == 1
+
+            release.set()
+            deadline = monotonic() + 5
+            while mock_provider.request_token.call_count < 2:
+                assert monotonic() < deadline
+                await asyncio.sleep(0.005)
+        finally:
+            release.set()
+            mgr.stop()
+
+    def test_stop_from_error_callback_schedules_no_retry(self):
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = RequestTokenErr("down")
+        listener = CredentialsListener()
+        listener.on_next = Mock()
+        listener.on_error = Mock(side_effect=lambda error: mgr.stop())
+
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(0, 1))
+        mgr = TokenManager(mock_provider, config)
+        mgr.start(listener)
+
+        listener.on_error.assert_called_once()
+        assert mgr._next_timer is None
+
+    @pytest.mark.asyncio
+    async def test_async_stop_from_error_callback_schedules_no_retry(self):
+        mock_provider = Mock(spec=IdentityProviderInterface)
+        mock_provider.request_token.side_effect = RequestTokenErr("down")
+        listener = CredentialsListener()
+        listener.on_next = AsyncMock()
+        listener.on_error = AsyncMock(side_effect=lambda error: mgr.stop())
+
+        config = TokenManagerConfig(0.9, 0, 1000, RetryPolicy(0, 1))
+        mgr = TokenManager(mock_provider, config)
+        await mgr.start_async(listener, block_for_initial=True)
+
+        listener.on_error.assert_awaited_once()
+        assert mgr._next_timer is None
