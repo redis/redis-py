@@ -44,9 +44,9 @@ class _JSONBase(JSONCommands):
         _MODULE_CALLBACKS = {
             "JSON.ARRPOP": self._decode,
             "JSON.DEBUG": self._decode,
-            "JSON.GET": self._decode_value,
+            "JSON.GET": self._decode,
             "JSON.MERGE": lambda r: r and nativestr(r) == "OK",
-            "JSON.MGET": bulk_of_jsons(self._decode_value),
+            "JSON.MGET": bulk_of_jsons(self._decode),
             "JSON.MSET": lambda r: r and nativestr(r) == "OK",
             "JSON.RESP": self._decode,
             "JSON.SET": lambda r: r and nativestr(r) == "OK",
@@ -62,7 +62,7 @@ class _JSONBase(JSONCommands):
             "JSON.CLEAR": int,
             "JSON.DEL": int,
             "JSON.FORGET": int,
-            "JSON.GET": self._decode_value,
+            "JSON.GET": self._decode,
             "JSON.NUMINCRBY": lambda r, **kwargs: self._decode(r),
             "JSON.NUMMULTBY": lambda r, **kwargs: self._decode(r),
             "JSON.OBJKEYS": self._decode_objkeys,
@@ -130,27 +130,13 @@ class _JSONBase(JSONCommands):
             return obj
 
         try:
-            x = self.__decoder__.decode(obj)
-            if x is None:
-                raise TypeError
-            return x
+            return self.__decoder__.decode(obj)
         except TypeError:
             try:
                 return self.__decoder__.decode(obj.decode())
             except AttributeError:
                 return decode_list(obj)
         except (AttributeError, JSONDecodeError):
-            return decode_list(obj)
-
-    def _decode_value(self, obj):
-        """Decode a JSON.GET or JSON.MGET value, returning JSON ``null`` as
-        ``None`` whether or not the client decodes responses.
-        """
-        if not isinstance(obj, str):
-            return self._decode(obj)
-        try:
-            return self.__decoder__.decode(obj)
-        except (AttributeError, TypeError, JSONDecodeError):
             return decode_list(obj)
 
     def _decode_objkeys(self, obj):

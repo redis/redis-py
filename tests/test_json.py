@@ -941,7 +941,7 @@ def test_arrpop_dollar(client):
         },
     )
     # Test multi (all paths are updated, but return result of last path)
-    assert client.json().arrpop("doc1", "..a", "1") == "null"
+    assert client.json().arrpop("doc1", "..a", "1") is None
     res = [{"a": [], "nested1": {"a": ["hello", "world"]}, "nested2": {"a": 31}}]
     assert client.json().get("doc1", "$") == res
 
