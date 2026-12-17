@@ -1,6 +1,7 @@
 import asyncio
 import random
 import weakref
+from contextlib import aclosing
 from typing import (
     Any,
     AsyncIterator,
@@ -74,11 +75,12 @@ class SentinelManagedConnection(Connection):
         if self.connection_pool.is_master:
             await self.connect_to(await self.connection_pool.get_master_address())
         else:
-            async for slave in self.connection_pool.rotate_slaves():
-                try:
-                    return await self.connect_to(slave)
-                except ConnectionError:
-                    continue
+            async with aclosing(self.connection_pool.rotate_slaves()) as slaves:
+                async for slave in slaves:
+                    try:
+                        return await self.connect_to(slave)
+                    except (ConnectionError, TimeoutError):
+                        continue
             raise SlaveNotFoundError  # Never be here
 
     async def connect(self):

@@ -1,4 +1,5 @@
 import asyncio
+import ctypes
 import gc
 import math
 import os
@@ -9,6 +10,7 @@ import threading
 import time
 import types
 import weakref
+from array import array
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 from errno import ECONNREFUSED, ENOENT, ETIMEDOUT
@@ -336,6 +338,49 @@ async def test_async_resp_read_response_raises_after_disconnect(parser_class):
     with pytest.raises(ConnectionError):
         await parser.read_response()
     assert stream.read_called is False
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("length", [100, 4097, 70000])
+@pytest.mark.parametrize("split", [2, 3000, -3, -2, -1])
+@pytest.mark.parametrize("parser_class", [_AsyncRESP2Parser, _AsyncRESP3Parser])
+async def test_async_resp_read_reply_split_across_reads(parser_class, split, length):
+    # the parser has part of the reply and reads the rest from the stream
+    reply = bytes(range(256)) * (length // 256) + b"x" * (length % 256)
+    frame = b"$%d\r\n" % length + reply + b"\r\n"
+    split = split if split > 0 else len(frame) + split
+    stream = asyncio.StreamReader()
+    stream.feed_data(frame[split:] + b"+next\r\n")
+    parser = parser_class(socket_read_size=65536)
+    parser.on_connect(types.SimpleNamespace(_reader=stream, encoder=mock.Mock()))
+    parser._buffer = frame[:split]
+
+    assert await parser.read_response(disable_decoding=True) == reply
+    assert await parser.read_response(disable_decoding=True) == b"next"
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("split", [8, 3000, -3, -2, -1])
+@pytest.mark.parametrize("parser_class", [_AsyncRESP2Parser, _AsyncRESP3Parser])
+async def test_async_resp_read_large_reply_after_timeout(parser_class, split):
+    # a timeout interrupts the read, and the next read_response replays it
+    length = 70000
+    reply = bytes(range(256)) * (length // 256) + b"x" * (length % 256)
+    frame = b"$%d\r\n" % length + reply + b"\r\n"
+    split = split if split > 0 else len(frame) + split
+    stream = asyncio.StreamReader()
+    stream.feed_data(frame[:split])
+    parser = parser_class(socket_read_size=65536)
+    parser.on_connect(types.SimpleNamespace(_reader=stream, encoder=mock.Mock()))
+
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(parser.read_response(disable_decoding=True), 0.01)
+    # the connection still shows pending data
+    assert await parser.can_read() is True
+    stream.feed_data(frame[split:] + b"+next\r\n")
+
+    assert await parser.read_response(disable_decoding=True) == reply
+    assert await parser.read_response(disable_decoding=True) == b"next"
 
 
 # A burst of consecutive push frames ahead of a reply, far more than the default
@@ -2774,3 +2819,55 @@ class TestConnectionErrorRepliesLeaveTheStreamInSync:
         parser._read_response = read_reply
         stream.feed_data(b"+PONG\r\n")
         assert await parser.read_response() == b"PONG"
+
+
+@pytest.mark.fixed_client
+class TestMemoryviewPacking:
+    @pytest.fixture
+    def connection(self):
+        return Connection()
+
+    @pytest.mark.parametrize("pipelined", [False, True], ids=["command", "pipeline"])
+    @pytest.mark.parametrize(
+        "arg",
+        [
+            pytest.param(memoryview(array("f", [1.0, 2.0, 3.0])), id="float32"),
+            pytest.param(memoryview(bytes(range(16))).cast("q"), id="int64"),
+            pytest.param(memoryview(bytes(range(16))).cast("B", (4, 4)), id="2d"),
+            pytest.param(memoryview(b"abcd").cast("I", ()), id="0d"),
+            pytest.param(memoryview(array("f")), id="empty-typed"),
+            pytest.param(memoryview(((ctypes.c_ubyte * 2) * 0)()), id="empty-2d-outer"),
+            pytest.param(memoryview(((ctypes.c_ubyte * 0) * 2)()), id="empty-2d-inner"),
+            pytest.param(memoryview(b"abcdef")[::2], id="strided"),
+            pytest.param(memoryview(b"some_arg"), id="bytes"),
+        ],
+    )
+    def test_pack_memoryview(self, connection, arg, pipelined):
+        args = ("ECHO", arg)
+        payload = arg.tobytes()
+        expected = b"*2\r\n$4\r\nECHO\r\n$%d\r\n%s\r\n" % (len(payload), payload)
+
+        if pipelined:
+            chunks = connection.pack_commands([args, ("PING",)])
+            expected += b"*1\r\n$4\r\nPING\r\n"
+        else:
+            chunks = connection.pack_command(*args)
+
+        assert b"".join(chunks) == expected
+        if arg.c_contiguous and arg.nbytes > 0:
+            (chunk,) = [chunk for chunk in chunks if isinstance(chunk, memoryview)]
+            assert chunk.obj is arg.obj
+            assert chunk.ndim == 1
+            assert chunk.format == "B"
+            if arg.ndim == 1 and arg.format == "B":
+                assert chunk is arg
+
+    def test_send_packed_strided_memoryview(self, connection):
+        chunks = connection.pack_command("ECHO", memoryview(b"abcdef")[::2])
+        sender, receiver = socket.socketpair()
+        with sender, receiver, receiver.makefile("rb") as stream:
+            receiver.settimeout(1)
+            for chunk in chunks:
+                sender.sendall(chunk)
+            sender.shutdown(socket.SHUT_WR)
+            assert stream.read() == b"*2\r\n$4\r\nECHO\r\n$3\r\nace\r\n"

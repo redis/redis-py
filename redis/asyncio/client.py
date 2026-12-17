@@ -2197,6 +2197,11 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         """Alias for reset(), a standard method name for cleanup"""
         await self.reset()
 
+    @deprecated_function(version="5.0.1", reason="Use aclose() instead", name="close")
+    async def close(self) -> None:
+        """Alias for aclose(), for backwards compatibility"""
+        await self.aclose()
+
     def multi(self):
         """
         Start a transactional block of the pipeline after WATCH commands
