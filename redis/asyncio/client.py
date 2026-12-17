@@ -2008,8 +2008,8 @@ class PubSub:
                     f"Shard Channel: '{s_channel}' has no handler registered"
                 )
 
-        await self.connect()
         try:
+            await self.connect()
             while True:
                 try:
                     if pubsub is None:

@@ -1769,11 +1769,25 @@ class TestPubSubRun:
             )
             assert not replacement.subscribed
 
-    async def test_run_cancellation_preserves_pubsub(self, pubsub):
+    async def test_run_closes_pubsub_after_reconnect_error(self, pubsub):
         p = pubsub
         await self._subscribe(p, foo=lambda message: None)
         connection = p.connection
-        with mock.patch.object(p, "get_message", side_effect=asyncio.CancelledError):
+        await connection.disconnect()
+        error = ConnectionError("reconnect failed")
+        with mock.patch.object(connection, "connect", side_effect=error):
+            with pytest.raises(ConnectionError) as exc_info:
+                await p.run()
+        assert exc_info.value is error
+        assert p.connection is None, "failed reconnect retained its PubSub connection"
+        assert not p.subscribed
+
+    @pytest.mark.parametrize("operation", ["get_message", "connect"])
+    async def test_run_cancellation_preserves_pubsub(self, pubsub, operation):
+        p = pubsub
+        await self._subscribe(p, foo=lambda message: None)
+        connection = p.connection
+        with mock.patch.object(p, operation, side_effect=asyncio.CancelledError):
             with pytest.raises(asyncio.CancelledError):
                 await p.run()
         assert p.connection is connection
