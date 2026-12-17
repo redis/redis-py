@@ -653,6 +653,13 @@ that expire. It supplies the credentials for the handshake of every new
 connection. When the token is renewed, the client sends ``AUTH`` with the new
 credentials on its open connections.
 
+An idle connection is out of the pool until its ``AUTH`` reply arrives. A
+command that finds no other free connection meanwhile waits for one to come
+back. The wait lasts at most ``socket_timeout``, and never more than one
+second. After that, the pool opens a new connection. At ``max_connections``, a ``ConnectionPool``
+raises ``MaxConnectionsError`` instead, and a ``BlockingConnectionPool`` waits
+up to its ``timeout``.
+
 For Microsoft Entra ID, use the ``redis-entraid`` package.
 
 Using your own identity provider

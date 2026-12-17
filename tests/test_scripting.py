@@ -1,3 +1,5 @@
+import hashlib
+
 import pytest
 import redis
 from redis import exceptions
@@ -47,6 +49,22 @@ class TestScript:
     def test_bytes_script_sha(self, r, script_bytes):
         script = Script(r, script_bytes)
         assert script.sha == "1329344e6bf995a35a8dc57ab1a6af8b2d54a763"
+
+    def test_sha_does_not_need_sha1_approved_for_security(
+        self, r, script_str, script_bytes, monkeypatch
+    ):
+        # Under a FIPS OpenSSL provider without SHA-1 (e.g. FIPS 140-3 builds),
+        # hashlib.sha1() raises unless usedforsecurity=False is passed.
+        real_sha1 = hashlib.sha1
+
+        def fips_sha1(data=b"", *, usedforsecurity=True):
+            if usedforsecurity:
+                raise ValueError("[digital envelope routines] unsupported")
+            return real_sha1(data, usedforsecurity=False)
+
+        monkeypatch.setattr(hashlib, "sha1", fips_sha1)
+        assert Script(r, script_str).sha == "505e4245f0866b60552741b3cce9a0c3d3b66a87"
+        assert Script(r, script_bytes).sha == "1329344e6bf995a35a8dc57ab1a6af8b2d54a763"
 
     def test_encoder(self, r, script_bytes):
         encoder = Script(r, script_bytes).get_encoder()

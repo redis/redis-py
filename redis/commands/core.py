@@ -12025,7 +12025,9 @@ class Script:
             # accurate byte representation of the script
             encoder = self.get_encoder()
             script = encoder.encode(script)
-        self.sha = hashlib.sha1(script).hexdigest()
+        # SHA1 is only the script's identifier for EVALSHA, not a security
+        # use; marking it so keeps register_script working under FIPS.
+        self.sha = hashlib.sha1(script, usedforsecurity=False).hexdigest()
 
     def __call__(
         self,
@@ -12103,7 +12105,9 @@ class AsyncScript:
                 # Cluster
                 encoder = registered_client.get_encoder()
             script = encoder.encode(script)
-        self.sha = hashlib.sha1(script).hexdigest()
+        # SHA1 is only the script's identifier for EVALSHA, not a security
+        # use; marking it so keeps register_script working under FIPS.
+        self.sha = hashlib.sha1(script, usedforsecurity=False).hexdigest()
 
     async def __call__(
         self,
