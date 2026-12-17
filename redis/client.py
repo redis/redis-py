@@ -2324,7 +2324,8 @@ class Pipeline(Redis):
             [args for args, options in cmds if EMPTY_RESPONSE not in options]
         )
         connection.send_packed_command(all_cmds)
-        errors = []
+        response_inserts = []
+        first_error = None
         # An auth error keeps the socket, so every reply up to and including
         # the EXEC is read before it is raised
         auth_error = None
@@ -2336,20 +2337,22 @@ class Pipeline(Redis):
         try:
             self.parse_response(connection, "_")
         except ResponseError as e:
-            errors.append((0, e))
+            first_error = e
         except _AUTH_ERRORS as e:
             auth_error = e
 
         # and all the other commands
         for i, command in enumerate(commands):
             if EMPTY_RESPONSE in command[1]:
-                errors.append((i, command[1][EMPTY_RESPONSE]))
+                response_inserts.append((i, command[1][EMPTY_RESPONSE]))
             else:
                 try:
                     self.parse_response(connection, "_")
                 except ResponseError as e:
                     self.annotate_exception(e, i + 1, command[0])
-                    errors.append((i, e))
+                    response_inserts.append((i, e))
+                    if first_error is None:
+                        first_error = e
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
@@ -2360,8 +2363,8 @@ class Pipeline(Redis):
         except ExecAbortError:
             if auth_error is not None:
                 raise auth_error
-            if errors:
-                raise errors[0][1]
+            if first_error is not None:
+                raise first_error
             raise
         except _AUTH_ERRORS as e:
             raise auth_error or e
@@ -2374,9 +2377,8 @@ class Pipeline(Redis):
         if response is None:
             raise WatchError("Watched variable changed.")
 
-        # put any parse errors into the response
-        for i, e in errors:
-            response.insert(i, e)
+        for i, value in response_inserts:
+            response.insert(i, value)
 
         if len(response) != len(commands):
             self.connection.disconnect()
