@@ -288,6 +288,8 @@ class AsyncScenarioApp:
 
     async def _worker(self, index: int):
         iteration = 0
+        # The task runs in a copy of the context, so this stays with this worker.
+        self.stats.start_worker(index)
         with bound_to(self.monitor):
             while not self._stop.is_set():
                 await self.workload.round(self, index, self.keys[index], iteration)

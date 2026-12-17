@@ -19,6 +19,7 @@ from tests.test_asyncio.test_scenario.async_fault_injector_client import (
 )
 from tests.test_asyncio.test_scenario.async_scenario_monitor import (
     AsyncClientMonitor,
+    _client_connections,
     _closed_peers,
     _connected_peers,
     _open_sockets,
@@ -81,6 +82,7 @@ from tests.test_scenario.scenario_monitor import (
     _slot_map,
     bound_to,
     process_sockets_to,
+    request_rtts,
     unattributed_events,
 )
 from tests.test_scenario.scenario_workloads import CommandError, keys_on_every_primary
@@ -279,7 +281,11 @@ class AsyncMaintScenarioBase(TestAsyncPushNotificationsBase):
         raise NotImplementedError
 
     async def _new_run(self, workload: str, **client_kwargs) -> AsyncWorkloadRun:
-        monitor = AsyncClientMonitor(lambda: _snapshot(client), workload)
+        monitor = AsyncClientMonitor(
+            lambda: _snapshot(client),
+            workload,
+            lambda: request_rtts(_client_connections(client)),
+        )
         with bound_to(monitor):
             client = await self._new_client(**client_kwargs)
         app = AsyncScenarioApp(
