@@ -2138,30 +2138,39 @@ class Pipeline(Redis):
     def reset(self) -> None:
         self.command_stack = []
         self.scripts = set()
-        # make sure to reset the connection state in the event that we were
-        # watching something. A dropped connection has already lost its
-        # WATCHes, so skip the UNWATCH instead of reconnecting to send it.
-        if self.watching and self.connection and self.connection.is_connected:
-            try:
-                # call this manually since our unwatch or
-                # immediate_execute_command methods can call reset()
-                self.connection.send_command("UNWATCH")
-                self.connection.read_response()
-            except ConnectionError:
-                # disconnect will also remove any previous WATCHes
-                self.connection.disconnect()
-        # clean up the other instance attributes
-        self.watching = False
-        self.explicit_transaction = False
+        try:
+            # make sure to reset the connection state in the event that we were
+            # watching something. A dropped connection has already lost its
+            # WATCHes, so skip the UNWATCH instead of reconnecting to send it.
+            if self.watching and self.connection and self.connection.is_connected:
+                try:
+                    # call this manually since our unwatch or
+                    # immediate_execute_command methods can call reset()
+                    self.connection.send_command("UNWATCH")
+                    self.connection.read_response()
+                except ConnectionError:
+                    # disconnect will also remove any previous WATCHes
+                    self.connection.disconnect()
+                except BaseException:
+                    # Anything else (an error reply, or an interrupt mid read)
+                    # may leave the WATCH in place or a reply unread, so
+                    # disconnect before the connection goes back to the pool,
+                    # then let it raise.
+                    self.connection.disconnect()
+                    raise
+        finally:
+            self.watching = False
+            self.explicit_transaction = False
 
-        # we can safely return the connection to the pool here since we're
-        # sure we're no longer WATCHing anything. Drop self.connection before
-        # releasing it: release() can raise, for example from a listener, and
-        # a pipeline still holding the reference would release the same
-        # connection again, which BlockingConnectionPool cannot detect.
-        if self.connection:
-            connection, self.connection = self.connection, None
-            self.connection_pool.release(connection)
+            # we can safely return the connection to the pool here since we're
+            # sure we're no longer WATCHing anything. Drop self.connection
+            # before releasing it: release() can raise, for example from a
+            # listener, and a pipeline still holding the reference would
+            # release the same connection again, which BlockingConnectionPool
+            # cannot detect.
+            if self.connection:
+                connection, self.connection = self.connection, None
+                self.connection_pool.release(connection)
 
     def close(self) -> None:
         """Close the pipeline"""
