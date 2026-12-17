@@ -2009,27 +2009,33 @@ class PubSub:
                 )
 
         await self.connect()
-        while True:
-            try:
-                if pubsub is None:
-                    await self.get_message(
-                        ignore_subscribe_messages=True, timeout=poll_timeout
-                    )
-                else:
-                    await pubsub.get_message(
-                        ignore_subscribe_messages=True, timeout=poll_timeout
-                    )
-            except asyncio.CancelledError:
-                raise
-            except BaseException as e:
-                if exception_handler is None:
+        try:
+            while True:
+                try:
+                    if pubsub is None:
+                        await self.get_message(
+                            ignore_subscribe_messages=True, timeout=poll_timeout
+                        )
+                    else:
+                        await pubsub.get_message(
+                            ignore_subscribe_messages=True, timeout=poll_timeout
+                        )
+                except asyncio.CancelledError:
                     raise
-                res = exception_handler(e, self)
-                if inspect.isawaitable(res):
-                    await res
-            # Ensure that other tasks on the event loop get a chance to run
-            # if we didn't have to block for I/O anywhere.
-            await asyncio.sleep(0)
+                except BaseException as e:
+                    if exception_handler is None:
+                        raise
+                    res = exception_handler(e, self)
+                    if inspect.isawaitable(res):
+                        await res
+                # Ensure that other tasks on the event loop get a chance to run
+                # if we didn't have to block for I/O anywhere.
+                await asyncio.sleep(0)
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            await self.aclose()
+            raise
 
 
 class PubsubWorkerExceptionHandler(Protocol):

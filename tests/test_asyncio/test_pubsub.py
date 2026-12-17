@@ -1694,6 +1694,41 @@ class TestPubSubRun:
             ):
                 return
 
+    @pytest.mark.parametrize("handler", [None, "sync", "async"])
+    async def test_run_closes_pubsub_after_error(self, pubsub, handler):
+        p = pubsub
+        await self._subscribe(p, foo=lambda message: None)
+        read_error = ConnectionError("read failed")
+        handler_error = RuntimeError("handler failed")
+
+        def sync_handler(error, pubsub):
+            assert error is read_error
+            assert pubsub is p
+            raise handler_error
+
+        async def async_handler(error, pubsub):
+            await asyncio.sleep(0)
+            sync_handler(error, pubsub)
+
+        callback = {None: None, "sync": sync_handler, "async": async_handler}[handler]
+        expected = read_error if handler is None else handler_error
+        with mock.patch.object(p, "get_message", side_effect=read_error):
+            with pytest.raises(type(expected)) as exc_info:
+                await p.run(exception_handler=callback)
+        assert exc_info.value is expected
+        assert p.connection is None, "failed runner retained its PubSub connection"
+        assert not p.subscribed
+
+    async def test_run_cancellation_preserves_pubsub(self, pubsub):
+        p = pubsub
+        await self._subscribe(p, foo=lambda message: None)
+        connection = p.connection
+        with mock.patch.object(p, "get_message", side_effect=asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await p.run()
+        assert p.connection is connection
+        assert p.subscribed
+
     async def test_callbacks(self, r: redis.Redis, pubsub):
         def callback(message):
             messages.put_nowait(message)
