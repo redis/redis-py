@@ -56,7 +56,7 @@ jobs:
     permissions:
       id-token: write  # mandatory for OIDC trusted publishing
     environment:
-      name: pypi
+      name: release
       url: https://pypi.org/project/redis/
     steps:
       - name: Download distributions
