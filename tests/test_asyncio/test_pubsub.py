@@ -27,6 +27,7 @@ from redis.asyncio import Subscription
 from redis._parsers import Encoder
 from redis.asyncio.client import PubSub
 from redis.asyncio.cluster import _DISPATCHED, ClusterPubSub
+from redis.asyncio.multidb.client import PubSub as MultiDBPubSub
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.crc import key_slot
@@ -1719,6 +1720,49 @@ class TestPubSubRun:
         assert p.connection is None, "failed runner retained its PubSub connection"
         assert not p.subscribed
 
+    @pytest.mark.parametrize("handler", [None, "sync", "async"])
+    async def test_run_closes_current_pubsub_after_failover(self, r, pubsub, handler):
+        original = pubsub
+        await self._subscribe(original, foo=lambda message: None)
+        async with r.pubsub() as replacement:
+            await self._subscribe(replacement, foo=lambda message: None)
+            client = MagicMock()
+            client.command_executor.active_pubsub = original
+
+            async def execute(method, *args, **kwargs):
+                active = client.command_executor.active_pubsub
+                return await getattr(active, method)(*args, **kwargs)
+
+            client.command_executor.execute_pubsub_method = AsyncMock(side_effect=execute)
+            proxy = MultiDBPubSub(client)
+            read_error = ConnectionError("replacement read failed")
+            handler_error = RuntimeError("handler failed")
+
+            async def failover(**kwargs):
+                client.command_executor.active_pubsub = replacement
+                await original.aclose()
+
+            def sync_handler(error, pubsub):
+                assert error is read_error
+                assert pubsub is original
+                raise handler_error
+
+            async def async_handler(error, pubsub):
+                await asyncio.sleep(0)
+                sync_handler(error, pubsub)
+
+            callback = {None: None, "sync": sync_handler, "async": async_handler}[handler]
+            expected = read_error if handler is None else handler_error
+            with (
+                mock.patch.object(original, "get_message", side_effect=failover),
+                mock.patch.object(replacement, "get_message", side_effect=read_error),
+            ):
+                with pytest.raises(type(expected)) as exc_info:
+                    await original.run(pubsub=proxy, exception_handler=callback)
+            assert exc_info.value is expected
+            assert replacement.connection is None, "failed runner retained failover connection"
+            assert not replacement.subscribed
+
     async def test_run_cancellation_preserves_pubsub(self, pubsub):
         p = pubsub
         await self._subscribe(p, foo=lambda message: None)
@@ -2242,7 +2286,8 @@ class TestAsyncPubSubBlockingListen:
     PUBLISH_DELAY = SOCKET_TIMEOUT * 2
 
     async def _make_subscriber(self, create_redis):
-        from redis.asyncio.retry import Retry
+        from redis.asyncio.multidb.client import PubSub as MultiDBPubSub
+from redis.asyncio.retry import Retry
         from redis.backoff import NoBackoff
 
         return await create_redis(

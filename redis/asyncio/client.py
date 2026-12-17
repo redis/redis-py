@@ -2034,7 +2034,7 @@ class PubSub:
         except asyncio.CancelledError:
             raise
         except BaseException:
-            await self.aclose()
+            await (self if pubsub is None else pubsub).aclose()
             raise
 
 
