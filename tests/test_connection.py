@@ -26,7 +26,7 @@ import pytest
 import redis
 from packaging.version import Version
 from redis import ConnectionPool, Redis
-from redis._parsers import _HiredisParser, _RESP2Parser, _RESP3Parser
+from redis._parsers import Encoder, _HiredisParser, _RESP2Parser, _RESP3Parser
 from redis._parsers.hiredis import NOT_ENOUGH_DATA, _socket_can_read, _socket_is_closed
 from redis._parsers.socket import SocketBuffer
 from redis.backoff import NoBackoff
@@ -49,6 +49,7 @@ from redis.connection import (
     Connection,
     ConnectionInterface,
     HiredisRespSerializer,
+    PythonRespSerializer,
     SSLConnection,
     UnixDomainSocketConnection,
     parse_url,
@@ -64,6 +65,7 @@ from redis.exceptions import (
     AuthenticationError,
     ExternalAuthProviderError,
     ConnectionError,
+    DataError,
     InvalidResponse,
     MovedError,
     RedisError,
@@ -1543,6 +1545,80 @@ def test_hiredis_command_packer_no_arg_constructor():
 
     assert connection.pack_command("SET", "key", "value") == expected
     assert connection.pack_command("SET", "key", memoryview(b"value")) == expected
+
+
+class _IntSubclass(int):
+    pass
+
+
+class _StrEncoder(Encoder):
+    def encode(self, value):
+        if isinstance(value, str):
+            return value.upper().encode()
+        return super().encode(value)
+
+
+@pytest.mark.fixed_client
+@pytest.mark.skipif(not HIREDIS_AVAILABLE, reason="hiredis is not installed")
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("GET", "key"),
+        ("MGET", *(f"key:{i}" for i in range(1000))),
+        ("SET", "ключ", "значение", "EX", 3600),
+        (b"SET", b"key", b"\x00\xff\r\n"),
+        ("HSET", "h", "i", 2**100, "f", 3.14159265359, "nan", float("nan")),
+        ("SET", "key", _IntSubclass(5)),
+        ("SET", "key", bytearray(b"value")),
+        ("CLIENT SETNAME", "name"),
+        (b"CONFIG GET", b"maxmemory"),
+        ("CONFIG\tGET", "maxmemory"),
+        ("GET\n", "key"),
+        ("", "key"),
+        ("FT.SEARCH", "idx", "*"),
+        ("SET", "key", memoryview(b"abcdef")[::2]),
+    ],
+)
+def test_hiredis_command_packer_matches_python_packer(args):
+    encode = Encoder("utf-8", "strict", False).encode
+    python_packer = PythonRespSerializer(6000, encode)
+    hiredis_packer = HiredisRespSerializer(python_packer.pack, encode)
+
+    assert b"".join(bytes(part) for part in hiredis_packer.pack(*args)) == b"".join(
+        bytes(part) for part in python_packer.pack(*args)
+    )
+
+
+@pytest.mark.fixed_client
+@pytest.mark.skipif(not HIREDIS_AVAILABLE, reason="hiredis is not installed")
+def test_hiredis_command_packer_no_arg_constructor_strided_memoryview():
+    packer = HiredisRespSerializer()
+
+    assert packer.pack("SET", "key", memoryview(b"abcdef")[::2]) == [
+        b"*3\r\n$3\r\nSET\r\n$3\r\nkey\r\n$3\r\nace\r\n"
+    ]
+
+
+@pytest.mark.fixed_client
+@pytest.mark.skipif(not HIREDIS_AVAILABLE, reason="hiredis is not installed")
+@pytest.mark.parametrize("value", [True, None])
+def test_hiredis_command_packer_rejects_unsupported_types(value):
+    encode = Encoder("utf-8", "strict", False).encode
+    packer = HiredisRespSerializer(PythonRespSerializer(6000, encode).pack, encode)
+
+    with pytest.raises(DataError):
+        packer.pack("SET", "key", value)
+
+
+@pytest.mark.fixed_client
+@pytest.mark.skipif(not HIREDIS_AVAILABLE, reason="hiredis is not installed")
+def test_hiredis_command_packer_uses_custom_encoder():
+    encode = _StrEncoder("utf-8", "strict", False).encode
+    packer = HiredisRespSerializer(PythonRespSerializer(6000, encode).pack, encode)
+
+    assert packer.pack("SET", "key", "value") == [
+        b"*3\r\n$3\r\nSET\r\n$3\r\nKEY\r\n$5\r\nVALUE\r\n"
+    ]
 
 
 @pytest.mark.fixed_client
