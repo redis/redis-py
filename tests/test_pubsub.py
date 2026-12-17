@@ -2053,6 +2053,45 @@ class TestPubSubTimeouts:
 
 
 class TestPubSubWorkerThread:
+    @pytest.mark.parametrize("sharded_pubsub", [False, True])
+    @pytest.mark.parametrize("handler_raises", [False, True])
+    def test_worker_closes_pubsub_after_error(self, r, sharded_pubsub, handler_raises):
+        if sharded_pubsub and not isinstance(r, redis.RedisCluster):
+            pytest.skip("Sharded PubSub worker requires a cluster")
+        p = r.pubsub()
+        getter = "get_sharded_message" if sharded_pubsub else "get_message"
+        read_error = ConnectionError("read failed")
+        handler_error = RuntimeError("handler failed")
+
+        def exception_handler(error, pubsub, worker):
+            assert error is read_error
+            assert pubsub is p
+            raise handler_error
+
+        try:
+            if sharded_pubsub:
+                p.ssubscribe(**{"foo": lambda message: None})
+            else:
+                p.subscribe(**{"foo": lambda message: None})
+            assert wait_for_message(p, func=getattr(p, getter)) is not None
+            worker = redis.client.PubSubWorkerThread(
+                p,
+                sleep_time=0,
+                sharded_pubsub=sharded_pubsub,
+                exception_handler=exception_handler if handler_raises else None,
+            )
+            expected = handler_error if handler_raises else read_error
+            with mock.patch.object(p, getter, side_effect=read_error):
+                with pytest.raises(type(expected)) as exc_info:
+                    worker.run()
+            assert exc_info.value is expected
+            assert p.connection is None, "failed worker retained its PubSub connection"
+            assert not p.subscribed
+            if sharded_pubsub:
+                assert not p.node_pubsub_mapping
+        finally:
+            p.close()
+
     @pytest.mark.skipif(
         platform.python_implementation() == "PyPy", reason="Pypy threading issue"
     )
