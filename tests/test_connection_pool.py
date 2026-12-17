@@ -861,6 +861,136 @@ class TestConnectionPool:
         assert pool._available_connections == [connection]
         assert not pool._in_use_connections
 
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
+    )
+    def test_checkout_skips_re_auth_before_any_rotation(
+        self, pool_class, master_connection_kwargs
+    ):
+        """Without a token rotation, a checkout does not pay for the re-auth step."""
+        with closing(pool_class(max_connections=1, **master_connection_kwargs)) as pool:
+            connection = pool.get_connection()
+            pool.release(connection)
+
+            with mock.patch.object(connection, "re_auth") as re_auth:
+                assert pool.get_connection() is connection
+
+            re_auth.assert_not_called()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
+    )
+    def test_rotation_between_release_auth_and_return(
+        self, pool_class, master_connection_kwargs
+    ):
+        """
+        release() runs the deferred AUTH before it takes the pool lock. A
+        rotation that sets the token in between leaves the connection free
+        with the token pending, so the checkout has to send it.
+        """
+        token = mock.Mock()
+        token.try_get.return_value = "default"
+        token.get_value.return_value = "token"
+        with closing(pool_class(max_connections=1, **master_connection_kwargs)) as pool:
+            connection = pool.get_connection()
+            re_auth = connection.re_auth
+
+            def re_auth_then_rotate():
+                re_auth()
+                # The rotation starts once the release has found no token
+                pool.re_auth_callback(token)
+
+            with (
+                mock.patch.object(connection, "send_command") as send_command,
+                mock.patch.object(connection, "read_response") as read_response,
+            ):
+                with mock.patch.object(
+                    connection, "re_auth", side_effect=re_auth_then_rotate
+                ):
+                    pool.release(connection)
+
+                send_command.assert_not_called()
+                assert connection._re_auth_token is token
+
+                assert pool.get_connection() is connection
+                send_command.assert_called_once_with("AUTH", "default", "token")
+                read_response.assert_called_once_with()
+                assert connection._re_auth_token is None
+
+    @pytest.mark.fixed_client
+    def test_checkout_keeps_a_failed_pending_token_pending(
+        self, master_connection_kwargs
+    ):
+        pool = self.get_pool(
+            connection_kwargs=master_connection_kwargs, max_connections=1
+        )
+        with closing(pool):
+            connection = pool.get_connection()
+            pool.release(connection)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
+            connection.set_re_auth_token(token)
+
+            with (
+                mock.patch.object(connection, "send_command") as send_command,
+                mock.patch.object(
+                    connection,
+                    "read_response",
+                    side_effect=redis.ResponseError("rejected"),
+                ),
+            ):
+                assert pool.get_connection() is connection
+
+            send_command.assert_called_once_with("AUTH", "default", "token")
+            # The socket is still authenticated with the previous credentials,
+            # and the token stays pending for the next checkout to retry.
+            assert connection._re_auth_token is token
+            assert connection.is_connected
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
+    )
+    def test_interrupted_checkout_re_auth_disconnects_and_releases(
+        self, pool_class, master_connection_kwargs
+    ):
+        """
+        The AUTH reply was not read, so the socket must not serve the next
+        command, and the connection must go back to the pool.
+        """
+
+        class Interrupt(BaseException):
+            pass
+
+        with closing(pool_class(max_connections=1, **master_connection_kwargs)) as pool:
+            connection = pool.get_connection()
+            pool.release(connection)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
+            connection.set_re_auth_token(token)
+
+            with (
+                mock.patch.object(connection, "send_command"),
+                mock.patch.object(connection, "read_response", side_effect=Interrupt),
+            ):
+                with pytest.raises(Interrupt):
+                    pool.get_connection()
+
+            assert not connection.is_connected
+            # The slot is not lost. The new socket authenticates with current
+            # credentials, which replaces the pending token.
+            assert pool.get_connection() is connection
+            assert connection.is_connected
+            assert connection._re_auth_token is None
+
     def test_reuse_previously_released_connection(self, master_connection_kwargs):
         pool = self.get_pool(connection_kwargs=master_connection_kwargs)
         c1 = pool.get_connection()
@@ -1526,6 +1656,8 @@ class TestBlockingConnectionPool:
         connection.re_auth = mock.Mock(
             side_effect=[redis.ConnectionError("broken"), None]
         )
+        # As re_auth_callback() does before it sets any token
+        pool._latest_re_auth_token = mock.Mock()
 
         pool.release(connection)
 
@@ -1551,11 +1683,21 @@ class TestBlockingConnectionPool:
             token = mock.Mock()
             token.try_get.return_value = "re-auth-test-no-such-user"
             token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
             connection.set_re_auth_token(token)
 
             # The checkout logs the failure and hands the connection out.
-            assert r.ping() is True
-            assert r.ping() is True
+            with mock.patch.object(
+                connection, "send_command", wraps=connection.send_command
+            ) as send_command:
+                assert r.ping() is True
+                assert r.ping() is True
+
+            # Sent by the checkout, before the command
+            assert send_command.call_args_list[0] == mock.call(
+                "AUTH", "re-auth-test-no-such-user", "token"
+            )
 
     @pytest.mark.fixed_client
     def test_checkout_keeps_a_failed_pending_token_pending(
@@ -1569,10 +1711,12 @@ class TestBlockingConnectionPool:
             token = mock.Mock()
             token.try_get.return_value = "default"
             token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
             connection.set_re_auth_token(token)
 
             with (
-                mock.patch.object(connection, "send_command"),
+                mock.patch.object(connection, "send_command") as send_command,
                 mock.patch.object(
                     connection,
                     "read_response",
@@ -1581,6 +1725,7 @@ class TestBlockingConnectionPool:
             ):
                 assert pool.get_connection() is connection
 
+            send_command.assert_called_once_with("AUTH", "default", "token")
             # The socket is still authenticated with the previous credentials,
             # and the token stays pending for the next checkout to retry.
             assert connection._re_auth_token is token

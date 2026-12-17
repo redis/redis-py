@@ -3103,6 +3103,154 @@ class TestDeferredReAuthOnRelease:
         assert connection in pool._available_connections
         self._disconnected(connection)
 
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
+    )
+    async def test_checkout_skips_re_auth_before_any_rotation(
+        self, pool_class, master_connection_kwargs
+    ):
+        """Without a token rotation, a checkout does not pay for the re-auth step."""
+        pool = pool_class(max_connections=1, **master_connection_kwargs)
+        try:
+            connection = await pool.get_connection()
+            await pool.release(connection)
+
+            with patch.object(connection, "re_auth") as re_auth:
+                assert await pool.get_connection() is connection
+
+            re_auth.assert_not_called()
+        finally:
+            await pool.disconnect(inuse_connections=True)
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
+    )
+    async def test_rotation_between_release_auth_and_return(
+        self, pool_class, master_connection_kwargs
+    ):
+        """
+        release() runs the deferred AUTH before it takes the pool lock. A
+        rotation that sets the token in between leaves the connection free
+        with the token pending, so the checkout has to send it.
+        """
+        token = mock.Mock()
+        token.try_get.return_value = "default"
+        token.get_value.return_value = "token"
+        pool = pool_class(max_connections=1, **master_connection_kwargs)
+        try:
+            connection = await pool.get_connection()
+            re_auth = connection.re_auth
+
+            async def re_auth_then_rotate():
+                await re_auth()
+                # The rotation starts once the release has found no token
+                await pool.re_auth_callback(token)
+
+            with (
+                patch.object(connection, "send_command") as send_command,
+                patch.object(connection, "read_response") as read_response,
+            ):
+                with patch.object(
+                    connection, "re_auth", side_effect=re_auth_then_rotate
+                ):
+                    await pool.release(connection)
+
+                send_command.assert_not_awaited()
+                assert connection._re_auth_token is token
+
+                assert await pool.get_connection() is connection
+                send_command.assert_awaited_once_with("AUTH", "default", "token")
+                read_response.assert_awaited_once_with()
+                assert connection._re_auth_token is None
+        finally:
+            await pool.disconnect(inuse_connections=True)
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
+    )
+    async def test_checkout_keeps_a_failed_pending_token_pending(
+        self, pool_class, master_connection_kwargs
+    ):
+        pool = pool_class(max_connections=1, **master_connection_kwargs)
+        try:
+            connection = await pool.get_connection()
+            await pool.release(connection)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
+            connection.set_re_auth_token(token)
+
+            with (
+                patch.object(connection, "send_command") as send_command,
+                patch.object(
+                    connection,
+                    "read_response",
+                    side_effect=redis.ResponseError("rejected"),
+                ),
+            ):
+                assert await pool.get_connection() is connection
+
+            send_command.assert_awaited_once_with("AUTH", "default", "token")
+            # The socket is still authenticated with the previous credentials,
+            # and the token stays pending for the next checkout to retry.
+            assert connection._re_auth_token is token
+            assert connection.is_connected
+        finally:
+            await pool.disconnect(inuse_connections=True)
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
+    )
+    async def test_cancelled_checkout_re_auth_disconnects_and_releases(
+        self, pool_class, master_connection_kwargs
+    ):
+        """
+        The AUTH reply was not read, so the socket must not serve the next
+        command, and the connection must go back to the pool.
+        """
+        pool = pool_class(max_connections=1, **master_connection_kwargs)
+        try:
+            connection = await pool.get_connection()
+            await pool.release(connection)
+            token = mock.Mock()
+            token.try_get.return_value = "default"
+            token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
+            connection.set_re_auth_token(token)
+            auth_sent = asyncio.Event()
+
+            async def read_auth_response():
+                auth_sent.set()
+                await asyncio.Event().wait()
+
+            with (
+                patch.object(connection, "send_command"),
+                patch.object(
+                    connection, "read_response", side_effect=read_auth_response
+                ),
+            ):
+                checkout = asyncio.create_task(pool.get_connection())
+                await asyncio.wait_for(auth_sent.wait(), 5)
+                checkout.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await checkout
+
+            assert not connection.is_connected
+            # The slot is not lost. The new socket authenticates with current
+            # credentials, which replaces the pending token.
+            assert await pool.get_connection() is connection
+            assert connection.is_connected
+            assert connection._re_auth_token is None
+        finally:
+            await pool.disconnect(inuse_connections=True)
+
     async def test_blocking_pool_runs_the_auth_outside_the_condition(self):
         """Tasks waiting for a connection are not held up by the AUTH."""
         pool = redis.BlockingConnectionPool()
