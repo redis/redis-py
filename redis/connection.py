@@ -5510,8 +5510,14 @@ class BlockingConnectionPool(ConnectionPool):
         on top. An empty queue means max_connections are out, and the checkout
         waits in the queue itself, which any returned connection wakes.
         Indexing the queue is atomic, so this needs no pool lock.
+
+        Any other ``queue_class``, such as a first in, first out ``Queue``,
+        may hand out an empty slot even once the connection is back, so the
+        checkout does not wait for it.
         """
-        if not self._connections_out_for_re_auth:
+        if not self._connections_out_for_re_auth or not isinstance(
+            self.pool, LifoQueue
+        ):
             return True
         try:
             return self.pool.queue[-1] is not None

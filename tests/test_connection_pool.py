@@ -1,4 +1,5 @@
 import os
+import queue
 import re
 import time
 from contextlib import closing
@@ -1290,6 +1291,42 @@ class TestBlockingConnectionPool:
             refresher.join(timeout=5)
 
         assert checked_out is disconnected
+        assert elapsed < 0.25
+        assert len(pool._connections) == 2
+
+    @pytest.mark.fixed_client
+    def test_checkout_from_a_fifo_queue_does_not_wait_for_re_auth(self):
+        """
+        A first in, first out queue hands out its empty slots first, so the
+        connection out for AUTH would not be the one the checkout gets, and
+        it does not wait for it.
+        """
+        pool = redis.BlockingConnectionPool(
+            connection_class=DummyConnection,
+            max_connections=10,
+            queue_class=queue.Queue,
+            socket_timeout=0.5,
+        )
+        read_started = Event()
+        finish_read = Event()
+        connection = self._idle_connection_with_held_re_auth_reply(
+            pool, read_started, finish_read
+        )
+
+        refresher = Thread(target=pool.re_auth_callback, args=(mock.Mock(),))
+        refresher.start()
+        try:
+            assert read_started.wait(timeout=5)
+            assert pool._connections_out_for_re_auth == {connection}
+            started = time.monotonic()
+            checked_out = pool.get_connection()
+            elapsed = time.monotonic() - started
+        finally:
+            finish_read.set()
+            refresher.join(timeout=5)
+
+        assert checked_out is not connection
+        assert isinstance(checked_out, DummyConnection)
         assert elapsed < 0.25
         assert len(pool._connections) == 2
 

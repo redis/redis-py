@@ -4055,18 +4055,24 @@ class BlockingConnectionPool(ConnectionPool):
                     # shorter than this wait still opens a connection, as the
                     # sync pool does, instead of raising.
                     await self._wait_for_re_auth_return(self._condition, timeout)
-                    if self.can_get_connection():
-                        # Every checkout holds the condition to take a
-                        # connection, so this one is sure to get it. Only the
-                        # pool lock is left to take, which its holders keep
-                        # briefly, so no timeout applies to it: a checkout
-                        # whose timeout the wait used up still takes the
-                        # connection, as the sync pool takes an empty slot.
-                        timeout = None
-                    elif timeout is not None:
+                    if timeout is not None:
                         timeout = max(
                             0.0, timeout - (time.monotonic() - start_time_acquired)
                         )
+                        if self.can_get_connection():
+                            # Every checkout holds the condition to take a
+                            # connection, so this one is sure to get it. Only
+                            # the pool lock is left to take. The checkout waits
+                            # for it at least as long as for the AUTH reply, so
+                            # a brief hold does not make a used-up timeout
+                            # raise, and a long one, such as a maintenance
+                            # handler's, still ends the checkout.
+                            timeout = max(
+                                timeout,
+                                _re_auth_checkout_wait(
+                                    self.connection_kwargs.get("socket_timeout")
+                                ),
+                            )
                 async with async_timeout(timeout):
                     await self._condition.wait_for(self.can_get_connection)
                     async with self._lock:

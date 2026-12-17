@@ -1364,6 +1364,44 @@ class TestBlockingConnectionPool:
             await pool.release(checked_out)
 
     @pytest.mark.fixed_client
+    async def test_checkout_with_a_used_up_timeout_waits_for_a_held_pool_lock_no_longer_than_for_re_auth(
+        self,
+    ):
+        """
+        Once the wait for the AUTH reply used up the checkout timeout, a
+        checkout does not wait for a held pool lock any longer than it waited
+        for the connection.
+        """
+        async with self.get_pool(
+            connection_kwargs={"socket_timeout": 0.05},
+            max_connections=10,
+            timeout=0.05,
+        ) as pool:
+            read_started = asyncio.Event()
+            finish_read = asyncio.Event()
+            await self._idle_connection_with_held_re_auth_reply(
+                pool, read_started, finish_read
+            )
+
+            refresh = asyncio.create_task(pool.re_auth_callback(mock.Mock()))
+            try:
+                await read_started.wait()
+                await pool._lock.acquire()
+                try:
+                    loop = asyncio.get_running_loop()
+                    started = loop.time()
+                    with pytest.raises(redis.ConnectionError, match="No connection"):
+                        await asyncio.wait_for(pool.get_connection(), timeout=5)
+                    elapsed = loop.time() - started
+                finally:
+                    pool._lock.release()
+            finally:
+                finish_read.set()
+                await refresh
+
+            assert 0.08 <= elapsed < 1
+
+    @pytest.mark.fixed_client
     async def test_wait_for_re_auth_counts_against_the_checkout_timeout(self):
         """
         At the limit, the checkout timeout ends the wait for the AUTH reply
