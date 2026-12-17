@@ -3,6 +3,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from redis._parsers import Encoder
+from redis.asyncio.client import PubSub
+from redis.asyncio.multidb.client import PubSub as MultiDBPubSub
 from redis.asyncio.multidb.failure_detector import FailureDetectorAsyncWrapper
 from redis.event import EventDispatcher, OnCommandsFailEvent
 from redis.exceptions import (
@@ -21,6 +24,54 @@ from tests.test_asyncio.test_multidb.conftest import create_weighted_list
 
 @pytest.mark.fixed_client
 class TestDefaultCommandExecutor:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_db", [{"circuit": {"state": CBState.CLOSED}}], indirect=True
+    )
+    async def test_pubsub_reconnect_retry_preserves_subscriptions(
+        self, mock_db, mock_fd, mock_fs, mock_ed
+    ):
+        executor = DefaultCommandExecutor(
+            failure_detectors=[mock_fd],
+            databases=create_weighted_list(mock_db),
+            failover_strategy=mock_fs,
+            event_dispatcher=mock_ed,
+            command_retry=Retry(NoBackoff(), 1),
+            auto_fallback_interval=0,
+        )
+        await executor.set_active_database(mock_db, GeoFailoverReason.MANUAL)
+        client = Mock(command_executor=executor)
+        proxy = MultiDBPubSub(client)
+        connection = Mock(
+            connect=AsyncMock(
+                side_effect=[ConnectionError("transient reconnect"), None]
+            ),
+            disconnect=AsyncMock(),
+        )
+        pool = Mock(
+            get_connection=AsyncMock(return_value=connection), release=AsyncMock()
+        )
+        p = PubSub(pool, encoder=Encoder("utf-8", "strict", False))
+        p.connection = connection
+        channels = {b"foo": Mock()}
+        p.channels = dict(channels)
+        executor.active_pubsub = p
+
+        async def poll(**kwargs):
+            assert p.channels == channels, "reconnect retry lost subscription handlers"
+            raise asyncio.CancelledError
+
+        p.get_message = AsyncMock(side_effect=poll)
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await proxy.run()
+            assert connection.connect.await_count == 2
+            assert p.get_message.await_count == 1
+            assert p.connection is connection
+            assert p.channels == channels
+        finally:
+            await p.aclose()
+
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "mock_db,mock_db1,mock_db2",

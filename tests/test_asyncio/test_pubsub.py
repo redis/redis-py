@@ -32,6 +32,7 @@ from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
 from redis.crc import key_slot
 
+from redis.multidb.exception import TemporaryUnavailableException
 from redis.exceptions import (
     ConnectionError,
     RedisError,
@@ -1721,7 +1722,10 @@ class TestPubSubRun:
         assert not p.subscribed
 
     @pytest.mark.parametrize("handler", [None, "sync", "async"])
-    async def test_run_closes_current_pubsub_after_failover(self, r, pubsub, handler):
+    @pytest.mark.parametrize("unhealthy", [False, True])
+    async def test_run_closes_current_pubsub_after_failover(
+        self, r, pubsub, handler, unhealthy
+    ):
         original = pubsub
         await self._subscribe(original, foo=lambda message: None)
         async with r.pubsub() as replacement:
@@ -1730,12 +1734,22 @@ class TestPubSubRun:
             client.command_executor.active_pubsub = original
 
             async def execute(method, *args, **kwargs):
+                if unhealthy and method == "aclose":
+                    raise TemporaryUnavailableException("no healthy database")
                 active = client.command_executor.active_pubsub
                 return await getattr(active, method)(*args, **kwargs)
+
+            async def run(sleep_time, exception_handler, pubsub):
+                return await original.run(
+                    poll_timeout=sleep_time,
+                    exception_handler=exception_handler,
+                    pubsub=pubsub,
+                )
 
             client.command_executor.execute_pubsub_method = AsyncMock(
                 side_effect=execute
             )
+            client.command_executor.execute_pubsub_run = AsyncMock(side_effect=run)
             proxy = MultiDBPubSub(client)
             read_error = ConnectionError("replacement read failed")
             handler_error = RuntimeError("handler failed")
@@ -1762,7 +1776,7 @@ class TestPubSubRun:
                 mock.patch.object(replacement, "get_message", side_effect=read_error),
             ):
                 with pytest.raises(type(expected)) as exc_info:
-                    await original.run(pubsub=proxy, exception_handler=callback)
+                    await proxy.run(exception_handler=callback)
             assert exc_info.value is expected
             assert replacement.connection is None, (
                 "failed runner retained failover connection"

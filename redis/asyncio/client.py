@@ -2034,7 +2034,9 @@ class PubSub:
         except asyncio.CancelledError:
             raise
         except BaseException:
-            await (self if pubsub is None else pubsub).aclose()
+            # MultiDB owns the outer retry loop and its terminal cleanup.
+            if pubsub is None:
+                await self.aclose()
             raise
 
 
