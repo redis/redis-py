@@ -593,7 +593,7 @@ def test_sentinel_commands_with_strict_redis_client(request):
     assert isinstance(client.sentinel_sentinels("redis-py-test"), list)
     assert isinstance(client.sentinel_slaves("redis-py-test"), list)
 
-    assert isinstance(client.sentinel_ckquorum("redis-py-test"), bool)
+    assert client.sentinel_ckquorum("redis-py-test") is True
 
     client.close()
 
