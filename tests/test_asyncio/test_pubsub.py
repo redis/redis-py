@@ -1733,7 +1733,9 @@ class TestPubSubRun:
                 active = client.command_executor.active_pubsub
                 return await getattr(active, method)(*args, **kwargs)
 
-            client.command_executor.execute_pubsub_method = AsyncMock(side_effect=execute)
+            client.command_executor.execute_pubsub_method = AsyncMock(
+                side_effect=execute
+            )
             proxy = MultiDBPubSub(client)
             read_error = ConnectionError("replacement read failed")
             handler_error = RuntimeError("handler failed")
@@ -1751,7 +1753,9 @@ class TestPubSubRun:
                 await asyncio.sleep(0)
                 sync_handler(error, pubsub)
 
-            callback = {None: None, "sync": sync_handler, "async": async_handler}[handler]
+            callback = {None: None, "sync": sync_handler, "async": async_handler}[
+                handler
+            ]
             expected = read_error if handler is None else handler_error
             with (
                 mock.patch.object(original, "get_message", side_effect=failover),
@@ -1760,7 +1764,9 @@ class TestPubSubRun:
                 with pytest.raises(type(expected)) as exc_info:
                     await original.run(pubsub=proxy, exception_handler=callback)
             assert exc_info.value is expected
-            assert replacement.connection is None, "failed runner retained failover connection"
+            assert replacement.connection is None, (
+                "failed runner retained failover connection"
+            )
             assert not replacement.subscribed
 
     async def test_run_cancellation_preserves_pubsub(self, pubsub):
@@ -2286,8 +2292,7 @@ class TestAsyncPubSubBlockingListen:
     PUBLISH_DELAY = SOCKET_TIMEOUT * 2
 
     async def _make_subscriber(self, create_redis):
-        from redis.asyncio.multidb.client import PubSub as MultiDBPubSub
-from redis.asyncio.retry import Retry
+        from redis.asyncio.retry import Retry
         from redis.backoff import NoBackoff
 
         return await create_redis(
