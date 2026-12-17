@@ -2199,6 +2199,11 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         """Alias for reset(), a standard method name for cleanup"""
         await self.reset()
 
+    @deprecated_function(version="5.0.1", reason="Use aclose() instead", name="close")
+    async def close(self) -> None:
+        """Alias for aclose(), for backwards compatibility"""
+        await self.aclose()
+
     def multi(self):
         """
         Start a transactional block of the pipeline after WATCH commands
@@ -2365,7 +2370,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             [args for args, options in cmds if EMPTY_RESPONSE not in options],
         )
         await connection.send_packed_command(all_cmds)
-        errors = []
+        response_inserts = []
+        first_error = None
         may_yield = len(commands) >= _PIPELINE_YIELD_MIN_COMMANDS
         # An auth error keeps the socket, so every reply up to and including
         # the EXEC is read before it is raised
@@ -2378,7 +2384,7 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         try:
             await self.parse_response(connection, "_")
         except ResponseError as err:
-            errors.append((0, err))
+            first_error = err
         except _AUTH_ERRORS as err:
             auth_error = err
 
@@ -2387,13 +2393,15 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
                 await _yield_in_read_loop(connection)
             if EMPTY_RESPONSE in command[1]:
-                errors.append((i, command[1][EMPTY_RESPONSE]))
+                response_inserts.append((i, command[1][EMPTY_RESPONSE]))
             else:
                 try:
                     await self.parse_response(connection, "_")
                 except ResponseError as err:
                     self.annotate_exception(err, i + 1, command[0])
-                    errors.append((i, err))
+                    response_inserts.append((i, err))
+                    if first_error is None:
+                        first_error = err
                 except _AUTH_ERRORS as err:
                     if auth_error is None:
                         auth_error = err
@@ -2404,8 +2412,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         except ExecAbortError as err:
             if auth_error is not None:
                 raise auth_error from err
-            if errors:
-                raise errors[0][1] from err
+            if first_error is not None:
+                raise first_error from err
             raise
         except _AUTH_ERRORS as err:
             raise auth_error or err
@@ -2418,9 +2426,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         if response is None:
             raise WatchError("Watched variable changed.") from None
 
-        # put any parse errors into the response
-        for i, e in errors:
-            response.insert(i, e)
+        for i, value in response_inserts:
+            response.insert(i, value)
 
         if len(response) != len(commands):
             if self.connection:
