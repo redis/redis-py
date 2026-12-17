@@ -808,7 +808,10 @@ class PubSub:
             pass
 
     def reset(self) -> None:
-        return self._client.command_executor.execute_pubsub_method("reset")
+        # Resource cleanup must not require a healthy database.
+        active = self._client.command_executor.active_pubsub
+        if active is not None:
+            active.reset()
 
     def close(self) -> None:
         self.reset()
