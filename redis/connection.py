@@ -3022,8 +3022,9 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         self._conn.set_re_auth_token(token)
 
     def re_auth(self):
-        # Nothing to send, so don't take the lock
-        if self._conn._re_auth_token is None:
+        # Nothing to send, so don't take the lock. A connection class that does
+        # not track the token as _re_auth_token still gets the call.
+        if getattr(self._conn, "_re_auth_token", self) is None:
             return
         # A cache hit on another connection drains this socket under the pool
         # lock, and the drain reads ordinary replies too, so the AUTH reply

@@ -3807,6 +3807,18 @@ class TestUnitCacheProxyConnectionInvalidations:
         pool_lock.__enter__.assert_not_called()
         conn.re_auth.assert_not_called()
 
+    def test_re_auth_reaches_a_connection_that_does_not_track_the_token(self):
+        """ConnectionInterface does not require the _re_auth_token attribute."""
+        conn = MagicMock()
+        del conn._re_auth_token
+        proxy = redis.connection.CacheProxyConnection(
+            conn, DefaultCache(CacheConfig(max_size=5)), threading.RLock()
+        )
+
+        proxy.re_auth()
+
+        conn.re_auth.assert_called_once_with()
+
     def test_deferred_auth_holds_the_pool_lock(self):
         """
         A cache hit on another connection drains this one under the pool lock,
