@@ -66,6 +66,8 @@ from redis.client import (
     EMPTY_RESPONSE,
     NEVER_DECODE,
     AbstractRedis,
+    _decode_transaction_replies,
+    _transaction_never_decode,
     default_response_callbacks,
 )
 from redis.commands import (
@@ -2407,8 +2409,14 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                         auth_error = err
 
         # parse the EXEC.
+        never_decode = _transaction_never_decode(self.get_connection_kwargs(), commands)
         try:
-            response = await self.parse_response(connection, "_")
+            if never_decode:
+                response = await self.parse_response(
+                    connection, "_", **{NEVER_DECODE: []}
+                )
+            else:
+                response = await self.parse_response(connection, "_")
         except ExecAbortError as err:
             if auth_error is not None:
                 raise auth_error from err
@@ -2435,6 +2443,11 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             raise ResponseError(
                 "Wrong number of response items from pipeline execution"
             ) from None
+
+        if never_decode:
+            response = _decode_transaction_replies(
+                self.get_encoder(), response, commands
+            )
 
         # find any errors in the response and raise if necessary
         if raise_on_error:

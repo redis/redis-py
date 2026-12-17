@@ -6,8 +6,14 @@ from unittest import mock
 import pytest
 from redis import RedisClusterException
 import redis
+from redis._parsers import Encoder
 from redis.backoff import NoBackoff
-from redis.client import Pipeline
+from redis.client import (
+    NEVER_DECODE,
+    Pipeline,
+    _decode_transaction_replies,
+    _transaction_never_decode,
+)
 from redis.observability import recorder
 from redis.observability.config import OTelConfig, MetricGroup
 from redis.observability.metrics import RedisMetricsCollector
@@ -593,6 +599,28 @@ class TestPipeline:
         resp = pipe.execute()
         assert resp == [1, 1, 1, {b"bar": b"foo", b"baz": b"bar", b"foo": b"bar"}]
 
+    @pytest.mark.parametrize("transaction", [True, False])
+    def test_pipeline_never_decode_with_decode_responses(self, decoded_r, transaction):
+        # https://github.com/redis/redis-py/issues/1884
+        decoded_r.set("{k}str", "value")
+        decoded_r.rpush("{k}list", "a", "b")
+        decoded_r.hset("{k}hash", mapping={"f": "v"})
+        with decoded_r.pipeline(transaction=transaction) as pipe:
+            pipe.dump("{k}str")
+            pipe.get("{k}str")
+            pipe.lrange("{k}list", 0, -1)
+            pipe.hmget("{k}hash", ["f", "missing"])
+            pipe.lpush("{k}str", "x")
+            dumped, value, items, fields, error = pipe.execute(raise_on_error=False)
+
+        assert isinstance(dumped, bytes)
+        assert value == "value"
+        assert items == ["a", "b"]
+        assert fields == ["v", None]
+        assert isinstance(error, redis.ResponseError)
+        assert decoded_r.restore("{k}copy", 0, dumped)
+        assert decoded_r.get("{k}copy") == "value"
+
     @pytest.mark.onlycluster
     @skip_if_server_version_lt("8.3.224")
     def test_pipeline_with_msetex(self, r):
@@ -607,6 +635,52 @@ class TestPipeline:
             p_transaction.msetex(
                 {"key1_transaction": "value1", "key2_transaction": "value2"}, ex=10
             )
+
+
+def test_decode_transaction_replies():
+    encoder = Encoder("utf-8", "strict", decode_responses=True)
+    error = redis.ResponseError("WRONGTYPE")
+    response = [
+        b"\xff raw",
+        b"v",
+        [b"a", [b"b", 1]],
+        {b"k": [b"v", 1.5]},
+        b"redis_version:8",
+        error,
+        None,
+    ]
+    commands = [
+        (("DUMP", "k"), {NEVER_DECODE: []}),
+        (("GET", "k"), {}),
+        (("LRANGE", "l", 0, -1), {}),
+        (("FT.SEARCH", "idx", "*"), {NEVER_DECODE: True}),
+        (("INFO", "server"), {NEVER_DECODE: []}),
+        (("LPUSH", "k", "x"), {}),
+        (("GET", "missing"), {}),
+    ]
+    assert _decode_transaction_replies(encoder, response, commands) == [
+        b"\xff raw",
+        "v",
+        ["a", ["b", 1]],
+        {"k": ["v", 1.5]},
+        "redis_version:8",
+        error,
+        None,
+    ]
+
+
+def test_transaction_never_decode_checks_decode_responses_first():
+    def queue():
+        raise AssertionError("queue scanned without decode_responses")
+        yield
+
+    assert not _transaction_never_decode({}, queue())
+    assert not _transaction_never_decode({"decode_responses": False}, queue())
+    commands = [(("GET", "k"), {}), (("DUMP", "k"), {NEVER_DECODE: []})]
+    assert _transaction_never_decode({"decode_responses": True}, commands)
+    assert not _transaction_never_decode({"decode_responses": True}, commands[:1])
+    info = [(("INFO", "server"), {NEVER_DECODE: []})]
+    assert not _transaction_never_decode({"decode_responses": True}, info)
 
 
 @pytest.mark.fixed_client
