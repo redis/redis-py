@@ -663,6 +663,34 @@ class TestBaseSearchFunctionality(AsyncSearchTestsBase):
             assert sug.payload.startswith("pl")
 
     @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
+    async def test_sugadd_is_queued_in_pipeline(self, decoded_r: redis.Redis):
+        p = decoded_r.ft().pipeline()
+        p.hset("doc1", "title", "hello")
+        assert await p.sugadd("ac", Suggestion("hello"), Suggestion("help")) is p
+        assert await decoded_r.ft().suglen("ac") == 0
+        await p.reset()
+        assert await decoded_r.ft().suglen("ac") == 0
+
+        p.hset("doc1", "title", "hello")
+        await p.sugadd("ac", Suggestion("hello"), Suggestion("help"))
+        assert await p.execute() == [1, 1, 2]
+        assert await decoded_r.ft().suglen("ac") == 2
+
+        p = decoded_r.pipeline()
+        assert await p.ft().sugadd("ac", Suggestion("hi")) is p
+        assert await decoded_r.ft().suglen("ac") == 2
+        assert await p.execute() == [3]
+
+        # While WATCHing, before multi(), commands run immediately
+        p = decoded_r.ft().pipeline()
+        await p.watch("ac")
+        assert await p.sugadd("ac", Suggestion("hey"), Suggestion("hm")) == 5
+        assert await decoded_r.ft().suglen("ac") == 5
+        await p.reset()
+
+    @pytest.mark.redismod
     async def test_no_index(self, decoded_r: redis.Redis):
         await decoded_r.ft().create_index(
             (
