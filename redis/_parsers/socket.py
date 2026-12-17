@@ -1,7 +1,7 @@
 import errno
 import io
 import socket
-from io import SEEK_END
+from io import SEEK_CUR, SEEK_END
 from typing import Optional, Union
 
 from ..exceptions import ConnectionError, TimeoutError
@@ -23,6 +23,9 @@ NONBLOCKING_EXCEPTIONS = tuple(NONBLOCKING_EXCEPTION_ERROR_NUMBERS.keys())
 SERVER_CLOSED_CONNECTION_ERROR = "Connection closed by server."
 
 SYM_CRLF = b"\r\n"
+
+# replies longer than this are read from the buffer in one copy
+LARGE_REPLY_LENGTH = 4096
 
 
 class SocketBuffer:
@@ -154,9 +157,20 @@ class SocketBuffer:
         )
 
     def read(self, length: int, timeout: Union[float, object] = SENTINEL) -> bytes:
-        length = length + 2  # make sure to read the \r\n terminator
         buf = self._live_buffer()
         try:
+            if length > LARGE_REPLY_LENGTH:
+                # fill the buffer first and read the reply in one call: reading
+                # it in parts and slicing off the terminator copies it again
+                buffered = self.unread_bytes()
+                if buffered < length + 2:
+                    self._read_from_socket(
+                        length=length + 2 - buffered, timeout=timeout
+                    )
+                data = buf.read(length)
+                buf.seek(2, SEEK_CUR)
+                return data
+            length = length + 2  # make sure to read the \r\n terminator
             # BufferIO will return less than requested if buffer is short
             data = buf.read(length)
             missing = length - len(data)

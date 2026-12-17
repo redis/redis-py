@@ -443,6 +443,34 @@ class TestStreamingCredentialProvider:
         ],
         indirect=True,
     )
+    def test_re_auth_with_a_token_takes_the_username_from_the_oid_claim(
+        self, credential_provider
+    ):
+        """A provider that passes a token to the callback keeps working."""
+        pool = ConnectionPool()
+        free = Mock(spec=Connection, retry=Retry(NoBackoff(), 0), _needs_auth=False)
+        pool._available_connections.append(free)
+        Redis(connection_pool=pool, credential_provider=credential_provider)
+
+        username, token = credential_provider.get_credentials()
+
+        def reauth_done():
+            free.send_command.assert_called_with("AUTH", username, token)
+
+        _wait_until_passes(reauth_done)
+        assert username == "username"
+
+    @pytest.mark.parametrize(
+        "credential_provider",
+        [
+            {
+                "cred_provider_class": EntraIdCredentialsProvider,
+                "cred_provider_kwargs": {"expiration_refresh_ratio": 0.00005},
+                "mock_idp": True,
+            }
+        ],
+        indirect=True,
+    )
     def test_re_auth_partial_connections(self, credential_provider):
         mock_connection = Mock(spec=ConnectionInterface)
         mock_connection.retry = Retry(NoBackoff(), 3)

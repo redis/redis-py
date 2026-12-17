@@ -7,8 +7,12 @@ from abc import ABC, abstractmethod
 from enum import Enum
 from typing import TYPE_CHECKING, Dict, List, Optional, Type, Union
 
-from redis.auth.token import TokenInterface
-from redis.credentials import CredentialProvider, StreamingCredentialProvider
+from redis.credentials import (
+    CredentialProvider,
+    ReAuthCredentialsT,
+    StreamingCredentialProvider,
+    _re_auth_args,
+)
 from redis.exceptions import _AUTH_ERRORS
 from redis.observability.recorder import (
     init_connection_count,
@@ -602,16 +606,12 @@ class RegisterReAuthForSingleConnection(EventListenerInterface):
 
     def _re_auth(self, token):
         with self._event.connection_lock:
-            self._event.connection.send_command(
-                "AUTH", token.try_get("oid"), token.get_value()
-            )
+            self._event.connection.send_command("AUTH", *_re_auth_args(token))
             self._event.connection.read_response()
 
     async def _re_auth_async(self, token):
         async with self._event.connection_lock:
-            await self._event.connection.send_command(
-                "AUTH", token.try_get("oid"), token.get_value()
-            )
+            await self._event.connection.send_command("AUTH", *_re_auth_args(token))
             await self._event.connection.read_response()
 
     def _raise_on_error(self, error: Exception):
@@ -631,7 +631,7 @@ class RegisterReAuthForAsyncClusterNodes(EventListenerInterface):
             event.credential_provider.on_next(self._re_auth)
             event.credential_provider.on_error(self._raise_on_error)
 
-    async def _re_auth(self, token: TokenInterface):
+    async def _re_auth(self, token: ReAuthCredentialsT):
         nodes = self._event.nodes
         first_error = None
         # Iterate a snapshot: a topology refresh can add and remove nodes while
@@ -702,7 +702,7 @@ class RegisterReAuthForPubSub(EventListenerInterface):
             return True
         return pubsub is not None and pubsub.connection is self._connection
 
-    def _re_auth(self, token: TokenInterface):
+    def _re_auth(self, token: ReAuthCredentialsT):
         # The strong reference has to outlive the AUTH, not just the check:
         # dropping the last one inside the lock runs PubSub.__del__ on this
         # thread, and reset() re-enters the RLock and releases the connection
@@ -713,9 +713,7 @@ class RegisterReAuthForPubSub(EventListenerInterface):
                 try:
                     # The send can raise an auth error too: an overdue health
                     # check sends a PING first
-                    self._connection.send_command(
-                        "AUTH", token.try_get("oid"), token.get_value()
-                    )
+                    self._connection.send_command("AUTH", *_re_auth_args(token))
                     self._connection.read_response()
                 except _AUTH_ERRORS:
                     # Closed, not kept as other connections are after an auth
@@ -729,7 +727,7 @@ class RegisterReAuthForPubSub(EventListenerInterface):
 
         self._connection_pool.re_auth_callback(token)
 
-    async def _re_auth_async(self, token: TokenInterface):
+    async def _re_auth_async(self, token: ReAuthCredentialsT):
         # Held for the whole locked block, as in the sync path: dropping the
         # last reference inside it runs PubSub.__del__ on this task, and the
         # connection would be released before AUTH goes out.
@@ -739,9 +737,7 @@ class RegisterReAuthForPubSub(EventListenerInterface):
                 try:
                     # The send can raise an auth error too: an overdue health
                     # check sends a PING first
-                    await self._connection.send_command(
-                        "AUTH", token.try_get("oid"), token.get_value()
-                    )
+                    await self._connection.send_command("AUTH", *_re_auth_args(token))
                     await self._connection.read_response()
                 except _AUTH_ERRORS:
                     # Closed, not kept as other connections are after an auth
