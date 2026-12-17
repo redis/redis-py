@@ -85,7 +85,14 @@ def _socket_is_closed(sock) -> bool:
     # closed socket reports plain POLLIN where POLLRDHUP is unavailable
     # (PyPy). A non-destructive MSG_PEEK settles it: EOF peeks as b"".
     try:
-        return sock.recv(1, socket.MSG_PEEK) == b""
+        # Readiness can go stale before recv. A zero timeout keeps the
+        # peek nonblocking even on gevent sockets that retry on EAGAIN.
+        timeout = sock.gettimeout()
+        sock.settimeout(0)
+        try:
+            return sock.recv(1, socket.MSG_PEEK) == b""
+        finally:
+            sock.settimeout(timeout)
     except NONBLOCKING_EXCEPTIONS:
         # Transient would-block: data may still arrive, keep the connection.
         return False

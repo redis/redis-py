@@ -425,6 +425,30 @@ class TestPipeline:
         assert leased not in pool._in_use_connections
 
     @pytest.mark.onlynoncluster
+    async def test_reset_disconnects_when_unwatch_returns_an_error(self, r):
+        """
+        An error reply to UNWATCH means the WATCH may still be active, so the
+        connection is dropped before it goes back to the pool.
+        """
+        await r.set("a", 0)
+
+        pool = r.connection_pool
+        pipe = r.pipeline()
+        await pipe.watch("a")
+        leased = pipe.connection
+
+        with mock.patch.object(
+            leased, "read_response", side_effect=redis.ResponseError("ERR")
+        ):
+            with pytest.raises(redis.ResponseError):
+                await pipe.reset()
+
+        assert not leased.is_connected
+        assert pipe.watching is False
+        assert pipe.connection is None
+        assert leased not in pool._in_use_connections
+
+    @pytest.mark.onlynoncluster
     async def test_cancelled_watch_transaction_does_not_reconnect_for_unwatch(self, r):
         """
         A cancel mid-read drops the connection, which already clears the
@@ -547,6 +571,21 @@ class TestPipeline:
         async with r.pipeline() as pipe:
             # the zrem is invalid because we don't pass any keys to it
             pipe.set("a", 1).zrem("b").set("b", 2)
+            with pytest.raises(redis.ResponseError) as ex:
+                await pipe.execute()
+
+            assert str(ex.value).startswith(
+                "Command # 2 (ZREM b) of pipeline caused error: "
+            )
+
+            # make sure the pipe was restored to a working state
+            assert await pipe.set("z", "zzz").execute() == [True]
+            assert await r.get("z") == b"zzz"
+
+    @pytest.mark.onlynoncluster
+    async def test_parse_error_raised_after_empty_response(self, r):
+        async with r.pipeline() as pipe:
+            pipe.mget([]).zrem("b").set("b", 2)
             with pytest.raises(redis.ResponseError) as ex:
                 await pipe.execute()
 

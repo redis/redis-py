@@ -69,6 +69,7 @@ from redis.asyncio.connection import (
     Connection,
     ConnectionPoolInterface,
     SSLConnection,
+    async_timeout,
     parse_url,
 )
 from redis.asyncio.lock import Lock
@@ -133,7 +134,7 @@ from redis.commands.metadata import (
     _block_time_seconds,
 )
 from redis.commands.policies import AsyncPolicyResolver, AsyncStaticPolicyResolver
-from redis.connection import _builtin_connect_func
+from redis.connection import _builtin_connect_func, _re_auth_checkout_wait
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
 from redis.credentials import CredentialProvider, ReAuthCredentialsT, _re_auth_args
 from redis.driver_info import DriverInfo, resolve_driver_info
@@ -2551,10 +2552,12 @@ class ClusterNode:
     __slots__ = (
         "_background_tasks",
         "_connections",
+        "_connections_out_for_re_auth",
         "_free",
         "_lock",
         "_event_dispatcher",
         "_latest_re_auth_token",
+        "_re_auth_waiters",
         "_retired",
         "connection_class",
         "connection_kwargs",
@@ -2593,6 +2596,12 @@ class ClusterNode:
 
         self._connections: List[Connection] = []
         self._free: Deque[Connection] = collections.deque(maxlen=self.max_connections)
+        # The free connections re_auth_callback() has out for their AUTH reply.
+        # A command that finds no free connection waits for one of them
+        # instead of opening a connection or raising MaxConnectionsError.
+        self._connections_out_for_re_auth: Set[Connection] = set()
+        # The futures of the commands waiting for one of them, oldest first
+        self._re_auth_waiters: Deque[asyncio.Future] = collections.deque()
         self._background_tasks: Set[asyncio.Task] = set()
         # The token of the latest re_auth_callback, so an older rotation that
         # finishes later does not replace the newer token of a connection
@@ -2673,6 +2682,102 @@ class ClusterNode:
                 return connection
 
             raise MaxConnectionsError()
+
+    async def _wait_for_re_auth_return(self) -> None:
+        """
+        Wait for a free connection while all of them are out for a token
+        rotation's AUTH reply, then let the caller acquire one.
+
+        Each goes back as soon as its own reply is read, so the wait is
+        normally about one round trip. It lasts at most ``socket_timeout``, and
+        never more than one second. After that, the caller acquires a
+        connection as if none were out.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _re_auth_checkout_wait(
+            self.connection_kwargs.get("socket_timeout")
+        )
+        while not self._free and self._connections_out_for_re_auth:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            waiter = loop.create_future()
+            self._re_auth_waiters.append(waiter)
+            try:
+                # Not asyncio.wait_for(): on Python 3.11 it swallows a
+                # cancellation that arrives after the waiter was woken
+                async with async_timeout(remaining):
+                    await waiter
+            except asyncio.TimeoutError:
+                return
+            except asyncio.CancelledError:
+                if waiter.done() and not waiter.cancelled():
+                    # Woken, but cancelled before it ran: pass the wakeup on
+                    self._wake_re_auth_waiter()
+                raise
+            finally:
+                try:
+                    self._re_auth_waiters.remove(waiter)
+                except ValueError:
+                    pass
+
+    def _wake_re_auth_waiter(self, wake_all: bool = False) -> None:
+        # The oldest command still waiting, skipping any that gave up, or
+        # every one of them
+        while self._re_auth_waiters:
+            waiter = self._re_auth_waiters.popleft()
+            if not waiter.done():
+                waiter.set_result(None)
+                if not wake_all:
+                    return
+
+    async def _release_after_re_auth(self, connection: Connection) -> None:
+        """
+        Return a connection that re_auth_callback() had out for its AUTH to
+        the free queue.
+
+        It goes back at once, so a command waiting for it gets it.
+        One marked for reconnect is closed first, without waiting for the
+        close to finish, and connects again on its next use.
+        It goes back also when that close is interrupted, for example
+        cancelled.
+        """
+        try:
+            if connection.should_reconnect() and not self._retired:
+                try:
+                    # Its replies are all read, so there is nothing to wait
+                    # for, and a close without waiting does not suspend
+                    await self.disconnect_if_needed(connection)
+                except Exception:
+                    # Not known to be closed: close it so its next use
+                    # reconnects
+                    connection._force_disconnect()
+        finally:
+            self._return_after_re_auth(connection)
+
+    def _return_after_re_auth(self, connection: Connection) -> None:
+        """
+        Put a connection that re_auth_callback() had out for its AUTH back in
+        the free queue, without suspending, so a rotation interrupted while it
+        cleans up cannot lose one.
+
+        One still marked for reconnect is closed at once, without the close
+        metric that ``disconnect`` records.
+        Only on a retired node is it released, which closes it, because no
+        command acquires it there again.
+        """
+        if connection.should_reconnect() and not self._retired:
+            connection._force_disconnect()
+        self._connections_out_for_re_auth.discard(connection)
+        if self._retired:
+            self.release(connection)
+        else:
+            self._free.append(connection)
+        if not self._connections_out_for_re_auth:
+            # None left out: the waiting commands acquire as if none had been
+            self._wake_re_auth_waiter(wake_all=True)
+        elif self._re_auth_waiters:
+            self._wake_re_auth_waiter()
 
     async def disconnect_if_needed(self, connection: Connection) -> None:
         """
@@ -2774,6 +2879,8 @@ class ClusterNode:
             # It may have been re-marked while its own disconnect was in progress.
             connection.reset_should_reconnect()
         self._free.append(connection)
+        if self._re_auth_waiters:
+            self._wake_re_auth_waiter()
 
     async def _disconnect_and_release(self, connection: Connection) -> None:
         try:
@@ -2791,6 +2898,8 @@ class ClusterNode:
             return
 
         self._free.append(connection)
+        if self._re_auth_waiters:
+            self._wake_re_auth_waiter()
 
     def get_encoder(self) -> Encoder:
         """Return an :class:`Encoder` derived from this node's connection kwargs."""
@@ -2880,6 +2989,8 @@ class ClusterNode:
     async def execute_command(
         self, *args: Any, asking: bool = False, **kwargs: Any
     ) -> Any:
+        if not self._free and self._connections_out_for_re_auth:
+            await self._wait_for_re_auth_return()
         # Acquire connection
         connection = self.acquire_connection()
         try:
@@ -2995,6 +3106,8 @@ class ClusterNode:
         await _himport_exec.prepare_pipeline(self, conn, [cmd.args for cmd in commands])
 
     async def execute_pipeline(self, commands: List["PipelineCommand"]) -> bool:
+        if not self._free and self._connections_out_for_re_auth:
+            await self._wait_for_re_auth_return()
         # Acquire connection
         connection = self.acquire_connection()
         try:
@@ -3053,10 +3166,11 @@ class ClusterNode:
         Send AUTH with ``token`` on every connected free connection, and defer
         it to the next acquire of every in-use one.
 
-        Each free connection is released as soon as its AUTH reply is read, or
-        at once when no AUTH is sent on it. So one marked for reconnect, or
-        returned after the node was retired, is closed as ``release`` closes
-        it.
+        Each free connection goes back to the free queue as soon as its AUTH
+        reply is read, or at once when no AUTH is sent on it. One marked for
+        reconnect is closed first, without waiting for the close to finish.
+        One returned after the node was retired is closed as ``release``
+        closes it.
 
         A free connection whose AUTH fails keeps ``token`` pending, like an
         in-use one. Once a newer rotation starts, this one sends no more AUTH,
@@ -3072,6 +3186,7 @@ class ClusterNode:
         popped = collections.deque(self._free)
         self._free.clear()
         free = set(popped)
+        self._connections_out_for_re_auth.update(popped)
         # Deferred before any await, so an in-use connection released and
         # acquired again meanwhile sends it on that acquire. A connection
         # created meanwhile authenticates with the current token in its
@@ -3092,7 +3207,7 @@ class ClusterNode:
                 if self._latest_re_auth_token is not token:
                     # A rotation that started meanwhile deferred its newer
                     # token to this connection, which sends it on acquire
-                    self.release(popped.popleft())
+                    await self._release_after_re_auth(popped.popleft())
                     continue
                 # This AUTH replaces any deferred one, so the prepare below
                 # does not send that one first
@@ -3103,7 +3218,7 @@ class ClusterNode:
                     # with fresh credentials when it (re)connects on acquire,
                     # and opening a socket or running the handshake here only
                     # to authenticate could raise and stop the token renewal
-                    self.release(popped.popleft())
+                    await self._release_after_re_auth(popped.popleft())
                     continue
                 try:
                     # A connection the server has closed, or a dirty one, is
@@ -3129,7 +3244,7 @@ class ClusterNode:
                     if send_auth:
                         sent.append(popped.popleft())
                         continue
-                self.release(popped.popleft())
+                await self._release_after_re_auth(popped.popleft())
             for conn in sent:
                 try:
                     await conn.retry.call_with_retry(
@@ -3149,7 +3264,7 @@ class ClusterNode:
                 done += 1
                 # Back as soon as its reply is read, so commands to this node
                 # can use it while the other replies are pending
-                self.release(conn)
+                await self._release_after_re_auth(conn)
         except BaseException:
             # Interrupted, for example cancelled: the replies not read yet
             # would be read by the next command on those connections
@@ -3157,12 +3272,13 @@ class ClusterNode:
                 conn._force_disconnect()
             raise
         finally:
-            # Release the connections not released yet, also when a
-            # re-authentication raised
+            # Return the connections not returned yet, also when a
+            # re-authentication raised. Without suspending, so a second
+            # cancellation cannot stop this halfway.
             for conn in sent[done:]:
-                self.release(conn)
+                self._return_after_re_auth(conn)
             for conn in popped:
-                self.release(conn)
+                self._return_after_re_auth(conn)
         if auth_error is not None:
             raise auth_error
         if first_error is not None:
@@ -5176,8 +5292,31 @@ class TransactionStrategy(AbstractStrategy):
             self._transaction_has_keyed_slot = True
         return slot_number
 
+    async def _wait_for_transaction_connection(self) -> ClusterNode | None:
+        """
+        Before ``_get_client_and_connection_for_transaction`` acquires a new
+        connection, wait for one of the node's connections that a token
+        rotation has out for its AUTH reply, as ``ClusterNode.execute_command``
+        does.
+
+        Returns:
+            The node that owns the transaction's slot, for the acquire to use.
+            ``None`` when there is no slot to look up.
+            ``None`` after a wait too: the slot map may have changed
+            meanwhile, so the acquire looks the node up again.
+        """
+        if not self._pipeline_slots:
+            return None
+        node: ClusterNode = self._pipe.cluster_client.nodes_manager.get_node_from_slot(
+            list(self._pipeline_slots)[0], False
+        )
+        if not node._free and node._connections_out_for_re_auth:
+            await node._wait_for_re_auth_return()
+            return None
+        return node
+
     def _get_client_and_connection_for_transaction(
-        self,
+        self, node: ClusterNode | None = None
     ) -> Tuple[ClusterNode, Connection]:
         """
         Find a connection for a pipeline transaction.
@@ -5190,6 +5329,11 @@ class TransactionStrategy(AbstractStrategy):
         ``_transaction_node`` is only updated when a new connection is acquired, so
         it always names the node that owns the held connection, even if the slot
         map changes while the connection is held.
+
+        Args:
+            node: The node that owns the transaction's slot, when the caller
+                looked it up already. Only a new connection is acquired from
+                it.
         """
         if not self._pipeline_slots:
             raise RedisClusterException(
@@ -5197,11 +5341,10 @@ class TransactionStrategy(AbstractStrategy):
             )
 
         if not self._transaction_connection:
-            node: ClusterNode = (
-                self._pipe.cluster_client.nodes_manager.get_node_from_slot(
+            if node is None:
+                node = self._pipe.cluster_client.nodes_manager.get_node_from_slot(
                     list(self._pipeline_slots)[0], False
                 )
-            )
             self._transaction_connection = node.acquire_connection()
             self._transaction_node = node
 
@@ -5338,7 +5481,12 @@ class TransactionStrategy(AbstractStrategy):
             await self._pipe.cluster_client.initialize()
         self._raise_instead_of_retry()
         held_connection = self._transaction_connection
-        redis_node, connection = self._get_client_and_connection_for_transaction()
+        slot_node = None
+        if not held_connection:
+            slot_node = await self._wait_for_transaction_connection()
+        redis_node, connection = self._get_client_and_connection_for_transaction(
+            slot_node
+        )
         # A connection acquired just now holds no WATCH state yet, so it is
         # reconnected if it is marked, dead or dirty. A held one is only
         # disconnected if not watching - disconnecting would lose WATCH state.
@@ -5577,7 +5725,12 @@ class TransactionStrategy(AbstractStrategy):
         self._executing = True
 
         held_connection = self._transaction_connection
-        redis_node, connection = self._get_client_and_connection_for_transaction()
+        slot_node = None
+        if not held_connection:
+            slot_node = await self._wait_for_transaction_connection()
+        redis_node, connection = self._get_client_and_connection_for_transaction(
+            slot_node
+        )
         # A connection acquired just now holds no WATCH state yet, so it is
         # reconnected if it is marked, dead or dirty. A held one is only
         # disconnected if not watching - disconnecting would lose WATCH state.
@@ -5844,7 +5997,10 @@ class _ClusterNodePoolAdapter(ConnectionPoolInterface):
     async def get_connection(
         self, command_name: Optional[str] = None, *keys: Any, **options: Any
     ) -> AbstractConnection:
-        connection = self._node.acquire_connection()
+        node = self._node
+        if not node._free and node._connections_out_for_re_auth:
+            await node._wait_for_re_auth_return()
+        connection = node.acquire_connection()
         try:
             await self._node._prepare_acquired_connection(connection)
             await connection.connect()
