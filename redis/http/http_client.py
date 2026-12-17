@@ -263,18 +263,19 @@ class HttpClient:
                     capath=self.ca_path,
                     cadata=self.ca_data,
                 )
-                # Load client certificate for mTLS if configured
-                if self.client_cert_file:
-                    context.load_cert_chain(
-                        certfile=self.client_cert_file,
-                        keyfile=self.client_key_file,
-                        password=self.client_key_password,
-                    )
             else:
                 # Verification disabled
                 context = ssl.create_default_context()
                 context.check_hostname = False
                 context.verify_mode = ssl.CERT_NONE
+
+            # Load client certificate for mTLS if configured
+            if self.client_cert_file:
+                context.load_cert_chain(
+                    certfile=self.client_cert_file,
+                    keyfile=self.client_key_file,
+                    password=self.client_key_password,
+                )
 
         try:
             return self.retry.call_with_retry(
