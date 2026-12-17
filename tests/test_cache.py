@@ -3794,6 +3794,19 @@ class TestUnitCacheProxyConnectionInvalidations:
 
         assert cache.size == 1
 
+    def test_re_auth_without_a_pending_token_skips_the_pool_lock(self):
+        """Every release calls it, so it must not contend for the lock."""
+        pool_lock = MagicMock()
+        conn = MagicMock(_re_auth_token=None)
+        proxy = redis.connection.CacheProxyConnection(
+            conn, DefaultCache(CacheConfig(max_size=5)), pool_lock
+        )
+
+        proxy.re_auth()
+
+        pool_lock.__enter__.assert_not_called()
+        conn.re_auth.assert_not_called()
+
     def test_deferred_auth_holds_the_pool_lock(self):
         """
         A cache hit on another connection drains this one under the pool lock,

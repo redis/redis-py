@@ -3322,7 +3322,9 @@ class ConnectionPool(
         # while some are out
         self._re_auth_returned = asyncio.Condition(self._lock)
         # The token of the latest re_auth_callback, so an older rotation that
-        # finishes later does not clear the newer token of a connection
+        # finishes later does not clear the newer token of a connection.
+        # While it is None, a checkout skips the deferred AUTH, so it must not go
+        # back to None while a connection has a token pending.
         self._latest_re_auth_token: ReAuthCredentialsT | None = None
         self._background_releases: Set[asyncio.Task] = set()
         self._event_dispatcher = self.connection_kwargs.get("event_dispatcher", None)
@@ -3528,7 +3530,9 @@ class ConnectionPool(
         # We now perform the connection check outside of the lock.
         try:
             await self.ensure_connection(connection)
-            await self._re_auth_on_checkout(connection)
+            # Only a token rotation leaves a token pending on a connection
+            if self._latest_re_auth_token is not None:
+                await self._re_auth_on_checkout(connection)
 
             if is_created:
                 await record_connection_create_time(
@@ -4150,7 +4154,9 @@ class BlockingConnectionPool(ConnectionPool):
         # We now perform the connection check outside of the lock.
         try:
             await self.ensure_connection(connection)
-            await self._re_auth_on_checkout(connection)
+            # Only a token rotation leaves a token pending on a connection
+            if self._latest_re_auth_token is not None:
+                await self._re_auth_on_checkout(connection)
 
             if is_created:
                 await record_connection_create_time(

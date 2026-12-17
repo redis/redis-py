@@ -3107,6 +3107,26 @@ class TestDeferredReAuthOnRelease:
     @pytest.mark.parametrize(
         "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
     )
+    async def test_checkout_skips_re_auth_before_any_rotation(
+        self, pool_class, master_connection_kwargs
+    ):
+        """Without a token rotation, a checkout does not pay for the re-auth step."""
+        pool = pool_class(max_connections=1, **master_connection_kwargs)
+        try:
+            connection = await pool.get_connection()
+            await pool.release(connection)
+
+            with patch.object(connection, "re_auth") as re_auth:
+                assert await pool.get_connection() is connection
+
+            re_auth.assert_not_called()
+        finally:
+            await pool.disconnect(inuse_connections=True)
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
+    )
     async def test_rotation_between_release_auth_and_return(
         self, pool_class, master_connection_kwargs
     ):
@@ -3161,6 +3181,8 @@ class TestDeferredReAuthOnRelease:
             token = mock.Mock()
             token.try_get.return_value = "default"
             token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
             connection.set_re_auth_token(token)
 
             with (
@@ -3199,6 +3221,8 @@ class TestDeferredReAuthOnRelease:
             token = mock.Mock()
             token.try_get.return_value = "default"
             token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
             connection.set_re_auth_token(token)
             auth_sent = asyncio.Event()
 

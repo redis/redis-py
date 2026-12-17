@@ -3022,6 +3022,9 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         self._conn.set_re_auth_token(token)
 
     def re_auth(self):
+        # Nothing to send, so don't take the lock
+        if self._conn._re_auth_token is None:
+            return
         # A cache hit on another connection drains this socket under the pool
         # lock, and the drain reads ordinary replies too, so the AUTH reply
         # must not be in flight outside it
@@ -4440,7 +4443,9 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
         self._fork_lock = threading.RLock()
         self._lock = threading.RLock()
         # The token of the latest re_auth_callback, so an older rotation that
-        # finishes later does not clear the newer token of a connection
+        # finishes later does not clear the newer token of a connection.
+        # While it is None, a checkout skips the deferred AUTH, so it must not go
+        # back to None while a connection has a token pending.
         self._latest_re_auth_token: ReAuthCredentialsT | None = None
 
         # Generate unique pool ID for observability (matches go-redis behavior)
@@ -4717,7 +4722,9 @@ class ConnectionPool(MaintNotificationsAbstractConnectionPool, ConnectionPoolInt
             self.release(connection)
             raise
 
-        self._re_auth_on_checkout(connection)
+        # Only a token rotation leaves a token pending on a connection
+        if self._latest_re_auth_token is not None:
+            self._re_auth_on_checkout(connection)
 
         if is_created:
             record_connection_create_time(
@@ -5492,7 +5499,9 @@ class BlockingConnectionPool(ConnectionPool):
             self.release(connection)
             raise
 
-        self._re_auth_on_checkout(connection)
+        # Only a token rotation leaves a token pending on a connection
+        if self._latest_re_auth_token is not None:
+            self._re_auth_on_checkout(connection)
 
         if is_created:
             record_connection_create_time(

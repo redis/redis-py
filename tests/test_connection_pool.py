@@ -865,6 +865,23 @@ class TestConnectionPool:
     @pytest.mark.parametrize(
         "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
     )
+    def test_checkout_skips_re_auth_before_any_rotation(
+        self, pool_class, master_connection_kwargs
+    ):
+        """Without a token rotation, a checkout does not pay for the re-auth step."""
+        with closing(pool_class(max_connections=1, **master_connection_kwargs)) as pool:
+            connection = pool.get_connection()
+            pool.release(connection)
+
+            with mock.patch.object(connection, "re_auth") as re_auth:
+                assert pool.get_connection() is connection
+
+            re_auth.assert_not_called()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "pool_class", [redis.ConnectionPool, redis.BlockingConnectionPool]
+    )
     def test_rotation_between_release_auth_and_return(
         self, pool_class, master_connection_kwargs
     ):
@@ -915,6 +932,8 @@ class TestConnectionPool:
             token = mock.Mock()
             token.try_get.return_value = "default"
             token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
             connection.set_re_auth_token(token)
 
             with (
@@ -954,6 +973,8 @@ class TestConnectionPool:
             token = mock.Mock()
             token.try_get.return_value = "default"
             token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
             connection.set_re_auth_token(token)
 
             with (
@@ -1635,6 +1656,8 @@ class TestBlockingConnectionPool:
         connection.re_auth = mock.Mock(
             side_effect=[redis.ConnectionError("broken"), None]
         )
+        # As re_auth_callback() does before it sets any token
+        pool._latest_re_auth_token = mock.Mock()
 
         pool.release(connection)
 
@@ -1660,11 +1683,21 @@ class TestBlockingConnectionPool:
             token = mock.Mock()
             token.try_get.return_value = "re-auth-test-no-such-user"
             token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
             connection.set_re_auth_token(token)
 
             # The checkout logs the failure and hands the connection out.
-            assert r.ping() is True
-            assert r.ping() is True
+            with mock.patch.object(
+                connection, "send_command", wraps=connection.send_command
+            ) as send_command:
+                assert r.ping() is True
+                assert r.ping() is True
+
+            # Sent by the checkout, before the command
+            assert send_command.call_args_list[0] == mock.call(
+                "AUTH", "re-auth-test-no-such-user", "token"
+            )
 
     @pytest.mark.fixed_client
     def test_checkout_keeps_a_failed_pending_token_pending(
@@ -1678,10 +1711,12 @@ class TestBlockingConnectionPool:
             token = mock.Mock()
             token.try_get.return_value = "default"
             token.get_value.return_value = "token"
+            # As re_auth_callback() does before it sets any token
+            pool._latest_re_auth_token = token
             connection.set_re_auth_token(token)
 
             with (
-                mock.patch.object(connection, "send_command"),
+                mock.patch.object(connection, "send_command") as send_command,
                 mock.patch.object(
                     connection,
                     "read_response",
@@ -1690,6 +1725,7 @@ class TestBlockingConnectionPool:
             ):
                 assert pool.get_connection() is connection
 
+            send_command.assert_called_once_with("AUTH", "default", "token")
             # The socket is still authenticated with the previous credentials,
             # and the token stays pending for the next checkout to retry.
             assert connection._re_auth_token is token
