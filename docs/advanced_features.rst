@@ -643,3 +643,92 @@ command is received.
    >>> with r.monitor() as m:
    >>>     for command in m.listen():
    >>>         print(command)
+
+
+Token-based authentication
+--------------------------
+
+A streaming credential provider keeps connections authenticated with tokens
+that expire. It supplies the credentials for the handshake of every new
+connection. When the token is renewed, the client sends ``AUTH`` with the new
+credentials on its open connections.
+
+An idle connection is out of the pool until its ``AUTH`` reply arrives. A
+command that finds no other free connection meanwhile waits for one to come
+back. The wait lasts at most ``socket_timeout``, and never more than one
+second. After that, the pool opens a new connection. At ``max_connections``, a ``ConnectionPool``
+raises ``MaxConnectionsError`` instead, and a ``BlockingConnectionPool`` waits
+up to its ``timeout``.
+
+For Microsoft Entra ID, use the ``redis-entraid`` package.
+
+Using your own identity provider
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+``TokenCredentialProvider`` works with any identity provider. You supply two
+things:
+
+- An identity provider: a class with a ``request_token()`` method that returns
+  a token.
+- A credentials mapper: a function that maps a token to the credentials sent
+  to Redis.
+
+.. code:: python
+
+   >>> import redis
+   >>> from redis.auth.idp import IdentityProviderInterface
+   >>> from redis.auth.token import JWToken
+   >>> from redis.auth.token_credential_provider import (
+   ...     TokenCredentialProvider,
+   ...     claim_credentials_mapper,
+   ... )
+   >>> from redis.auth.token_manager import RetryPolicy, TokenManagerConfig
+   >>>
+   >>> class MyIdentityProvider(IdentityProviderInterface):
+   ...     def request_token(self, force_refresh=False):
+   ...         # Request an access token from your identity provider here
+   ...         return JWToken(request_access_token())
+   >>>
+   >>> credential_provider = TokenCredentialProvider(
+   ...     MyIdentityProvider(),
+   ...     # Renew at 70% of the token lifetime, retry a failed request 3 times
+   ...     TokenManagerConfig(0.7, 0, 100, RetryPolicy(3, 100)),
+   ...     claim_credentials_mapper("sub"),
+   ... )
+   >>> r = redis.Redis(credential_provider=credential_provider)
+
+The mapper determines the username, both at login and on every renewal:
+
+- ``claim_credentials_mapper("sub")`` uses the token's ``sub`` claim as the
+  username.
+- To send the token without a username, return it on its own:
+  ``lambda token: (token.get_value(),)``.
+- Any other function that returns ``(password,)`` or ``(username, password)``
+  also works.
+
+``JWToken`` reads the expiry time and the claims from a JWT and requires the
+``PyJWT`` package. For tokens in another format, return a ``SimpleToken`` with
+the expiry time reported by the identity provider.
+
+Raise ``RequestTokenErr`` from ``request_token()`` when a request fails but is
+worth retrying. The retry policy applies only to that error.
+
+A renewal can still fail, for example when every retry fails or the token has
+already expired. The client then keeps the current token and tries the
+renewal again after a pause. The pause is random, up to a limit that doubles
+after each failed renewal, to at most 30 seconds. Each failed renewal is
+logged as a warning. The client keeps trying until a renewal succeeds or the
+provider is stopped.
+
+Call ``credential_provider.stop()`` to stop token renewal when the application
+no longer needs it.
+
+Writing your own streaming credential provider
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For full control, subclass ``StreamingCredentialProvider``. Call the callback
+registered through ``on_next()`` with the new credentials, as ``(password,)``
+or ``(username, password)``. The client sends them to Redis unchanged.
+
+For backward compatibility, a provider can still call the callback with a
+token. The client then uses the token's ``oid`` claim as the username.

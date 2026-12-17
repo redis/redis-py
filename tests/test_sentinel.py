@@ -673,3 +673,41 @@ def test_sentinel_kwargs_are_not_modified():
     sentinel_kwargs = {"socket_timeout": 1}
     Sentinel([("localhost", 26379)], sentinel_kwargs=sentinel_kwargs)
     assert sentinel_kwargs == {"socket_timeout": 1}
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "master_changed", [False, True], ids=["same-master", "new-master"]
+)
+def test_re_auth_disconnects_a_connection_to_a_replaced_master(master_changed):
+    """
+    A master change during the AUTH round trip disconnects only the idle
+    connections, so the one out for its AUTH is disconnected when it goes
+    back, and reconnects to the new master on its next use.
+    """
+    pool = SentinelConnectionPool("mymaster", mock.MagicMock())
+    pool.proxy.master_address = ("master-a", 6379)
+    connection = mock.Mock(
+        spec=redis.connection.Connection,
+        pid=os.getpid(),
+        host="master-a",
+        port=6379,
+        retry=Retry(ExponentialBackoff(), 0),
+        _needs_auth=False,
+        **{"should_reconnect.return_value": False},
+    )
+    pool._available_connections.append(connection)
+
+    def read_auth_response():
+        if master_changed:
+            # What get_master_address() does on a master change
+            pool.proxy.master_address = ("master-b", 6379)
+            pool.disconnect(inuse_connections=False)
+        return b"OK"
+
+    connection.read_response.side_effect = read_auth_response
+
+    pool.re_auth_callback(mock.Mock())
+
+    assert connection.disconnect.call_count == (1 if master_changed else 0)
+    assert pool._available_connections == [connection]

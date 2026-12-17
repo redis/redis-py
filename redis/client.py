@@ -2138,30 +2138,39 @@ class Pipeline(Redis):
     def reset(self) -> None:
         self.command_stack = []
         self.scripts = set()
-        # make sure to reset the connection state in the event that we were
-        # watching something. A dropped connection has already lost its
-        # WATCHes, so skip the UNWATCH instead of reconnecting to send it.
-        if self.watching and self.connection and self.connection.is_connected:
-            try:
-                # call this manually since our unwatch or
-                # immediate_execute_command methods can call reset()
-                self.connection.send_command("UNWATCH")
-                self.connection.read_response()
-            except ConnectionError:
-                # disconnect will also remove any previous WATCHes
-                self.connection.disconnect()
-        # clean up the other instance attributes
-        self.watching = False
-        self.explicit_transaction = False
+        try:
+            # make sure to reset the connection state in the event that we were
+            # watching something. A dropped connection has already lost its
+            # WATCHes, so skip the UNWATCH instead of reconnecting to send it.
+            if self.watching and self.connection and self.connection.is_connected:
+                try:
+                    # call this manually since our unwatch or
+                    # immediate_execute_command methods can call reset()
+                    self.connection.send_command("UNWATCH")
+                    self.connection.read_response()
+                except ConnectionError:
+                    # disconnect will also remove any previous WATCHes
+                    self.connection.disconnect()
+                except BaseException:
+                    # Anything else (an error reply, or an interrupt mid read)
+                    # may leave the WATCH in place or a reply unread, so
+                    # disconnect before the connection goes back to the pool,
+                    # then let it raise.
+                    self.connection.disconnect()
+                    raise
+        finally:
+            self.watching = False
+            self.explicit_transaction = False
 
-        # we can safely return the connection to the pool here since we're
-        # sure we're no longer WATCHing anything. Drop self.connection before
-        # releasing it: release() can raise, for example from a listener, and
-        # a pipeline still holding the reference would release the same
-        # connection again, which BlockingConnectionPool cannot detect.
-        if self.connection:
-            connection, self.connection = self.connection, None
-            self.connection_pool.release(connection)
+            # we can safely return the connection to the pool here since we're
+            # sure we're no longer WATCHing anything. Drop self.connection
+            # before releasing it: release() can raise, for example from a
+            # listener, and a pipeline still holding the reference would
+            # release the same connection again, which BlockingConnectionPool
+            # cannot detect.
+            if self.connection:
+                connection, self.connection = self.connection, None
+                self.connection_pool.release(connection)
 
     def close(self) -> None:
         """Close the pipeline"""
@@ -2324,7 +2333,8 @@ class Pipeline(Redis):
             [args for args, options in cmds if EMPTY_RESPONSE not in options]
         )
         connection.send_packed_command(all_cmds)
-        errors = []
+        response_inserts = []
+        first_error = None
         # An auth error keeps the socket, so every reply up to and including
         # the EXEC is read before it is raised
         auth_error = None
@@ -2336,20 +2346,22 @@ class Pipeline(Redis):
         try:
             self.parse_response(connection, "_")
         except ResponseError as e:
-            errors.append((0, e))
+            first_error = e
         except _AUTH_ERRORS as e:
             auth_error = e
 
         # and all the other commands
         for i, command in enumerate(commands):
             if EMPTY_RESPONSE in command[1]:
-                errors.append((i, command[1][EMPTY_RESPONSE]))
+                response_inserts.append((i, command[1][EMPTY_RESPONSE]))
             else:
                 try:
                     self.parse_response(connection, "_")
                 except ResponseError as e:
                     self.annotate_exception(e, i + 1, command[0])
-                    errors.append((i, e))
+                    response_inserts.append((i, e))
+                    if first_error is None:
+                        first_error = e
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
@@ -2360,8 +2372,8 @@ class Pipeline(Redis):
         except ExecAbortError:
             if auth_error is not None:
                 raise auth_error
-            if errors:
-                raise errors[0][1]
+            if first_error is not None:
+                raise first_error
             raise
         except _AUTH_ERRORS as e:
             raise auth_error or e
@@ -2374,9 +2386,8 @@ class Pipeline(Redis):
         if response is None:
             raise WatchError("Watched variable changed.")
 
-        # put any parse errors into the response
-        for i, e in errors:
-            response.insert(i, e)
+        for i, value in response_inserts:
+            response.insert(i, value)
 
         if len(response) != len(commands):
             self.connection.disconnect()

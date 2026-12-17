@@ -2303,6 +2303,8 @@ class TestBlockTime:
             (("BZPOPMAX", "z", 4), 4),
             (("BLMPOP", 2, 2, "a", "b", "LEFT", "COUNT", 7), 2),
             (("BZMPOP", 0.5, 1, "z", "MIN"), 0.5),
+            (("BZMOVE", "src", "dst", "MIN", 3, "COUNT", 2), 3),
+            (("bzmove", b"src", b"dst", b"MAX", b"1.5"), 1.5),
             (("XREAD", "COUNT", 1, b"BLOCK", "2000", "STREAMS", "s", "$"), 2),
             (("xread", b"block", b"500", b"STREAMS", b"s", b"$"), 0.5),
             (("XREAD", "block", 0, "STREAMS", "s", "$"), 0),
