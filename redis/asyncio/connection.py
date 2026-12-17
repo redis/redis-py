@@ -84,6 +84,7 @@ from redis.connection import (
     _BUILTIN_CONNECT_FUNC_ATTR,
     HiredisRespSerializer,
     _is_not_auth_error,
+    _normalize_memoryview,
 )
 from redis.credentials import (
     CredentialProvider,
@@ -1884,12 +1885,11 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         for arg in map(self.encoder.encode, args):
             # to avoid large string mallocs, chunk the command into the
             # output list if we're sending large values or memoryviews
+            is_memoryview = isinstance(arg, memoryview)
+            if is_memoryview:
+                arg = _normalize_memoryview(arg)
             arg_length = len(arg)
-            if (
-                len(buff) > buffer_cutoff
-                or arg_length > buffer_cutoff
-                or isinstance(arg, memoryview)
-            ):
+            if len(buff) > buffer_cutoff or arg_length > buffer_cutoff or is_memoryview:
                 output.append(b"%s$%d\r\n" % (buff, arg_length))
                 output.append(arg)
                 buff = SYM_CRLF
