@@ -570,13 +570,18 @@ def extract_expire_flags(
 ) -> List[EncodableT]:
     exp_options: list[EncodableT] = []
     if ex is not None:
-        exp_options.append("EX")
         if isinstance(ex, datetime.timedelta):
-            exp_options.append(int(ex.total_seconds()))
+            if ex.microseconds:
+                # EX only takes whole seconds, so a sub-second timedelta
+                # would be truncated (500 ms became EX 0, which the server
+                # rejects). Send it as PX instead, like the px branch.
+                exp_options.extend(["PX", _timedelta_to_ms(ex)])
+            else:
+                exp_options.extend(["EX", ex.days * 86400 + ex.seconds])
         elif isinstance(ex, int):
-            exp_options.append(ex)
+            exp_options.extend(["EX", ex])
         elif isinstance(ex, str) and ex.isdecimal():
-            exp_options.append(int(ex))
+            exp_options.extend(["EX", int(ex)])
         else:
             raise DataError("ex must be datetime.timedelta, int, or a digit string")
     elif px is not None:
@@ -590,9 +595,14 @@ def extract_expire_flags(
         else:
             raise DataError("px must be datetime.timedelta, int, or a digit string")
     elif exat is not None:
-        if isinstance(exat, datetime.datetime):
-            exat = int(exat.timestamp())
-        exp_options.extend(["EXAT", exat])
+        if isinstance(exat, datetime.datetime) and exat.microsecond:
+            # Same sub-second truncation as ex above: keep the fractional
+            # part by sending PXAT instead of EXAT.
+            exp_options.extend(["PXAT", _datetime_to_unix_ms(exat)])
+        else:
+            if isinstance(exat, datetime.datetime):
+                exat = int(exat.timestamp())
+            exp_options.extend(["EXAT", exat])
     elif pxat is not None:
         if isinstance(pxat, datetime.datetime):
             pxat = _datetime_to_unix_ms(pxat)
