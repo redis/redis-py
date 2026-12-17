@@ -164,9 +164,21 @@ MultiDbConfig
 
 .. code-block:: python
 
+    from redis.asyncio.multidb.healthcheck import PingHealthCheck
     from redis.multidb.config import (
-        MultiDbConfig, DatabaseConfig,
-        DEFAULT_HEALTH_CHECK_INTERVAL, DEFAULT_GRACE_PERIOD
+        DEFAULT_FAILOVER_ATTEMPTS,
+        DEFAULT_FAILOVER_DELAY,
+        DEFAULT_FAILURES_DETECTION_WINDOW,
+        DEFAULT_FAILURE_RATE_THRESHOLD,
+        DEFAULT_GRACE_PERIOD,
+        DEFAULT_HEALTH_CHECK_DELAY,
+        DEFAULT_HEALTH_CHECK_INTERVAL,
+        DEFAULT_HEALTH_CHECK_POLICY,
+        DEFAULT_HEALTH_CHECK_PROBES,
+        DEFAULT_HEALTH_CHECK_TIMEOUT,
+        DEFAULT_MIN_NUM_FAILURES,
+        DatabaseConfig,
+        MultiDbConfig,
     )
     from redis.retry import Retry
     from redis.backoff import ExponentialWithJitterBackoff
@@ -196,21 +208,21 @@ MultiDbConfig
 
         # Health checks
         # Optional: builds the health checks of a database that has none of its own
-        health_checks_factory: Callable[[DatabaseConfig], list[HealthCheck]] | None = None
-        health_check_interval: float = DEFAULT_HEALTH_CHECK_INTERVAL # seconds
-        health_check_probes: int = DEFAULT_HEALTH_CHECK_PROBES
-        health_check_delay: float = DEFAULT_HEALTH_CHECK_DELAY # seconds
-        health_check_timeout: float = DEFAULT_HEALTH_CHECK_TIMEOUT # seconds
-        health_check_policy: HealthCheckPolicies = DEFAULT_HEALTH_CHECK_POLICY,
+        health_checks_factory=None,
+        health_check_interval=DEFAULT_HEALTH_CHECK_INTERVAL,  # seconds
+        health_check_probes=DEFAULT_HEALTH_CHECK_PROBES,
+        health_check_delay=DEFAULT_HEALTH_CHECK_DELAY,  # seconds
+        health_check_timeout=DEFAULT_HEALTH_CHECK_TIMEOUT,  # seconds
+        health_check_policy=DEFAULT_HEALTH_CHECK_POLICY,
 
         # Failure detector
-        min_num_failures: int = DEFAULT_MIN_NUM_FAILURES
-        failure_rate_threshold: float = DEFAULT_FAILURE_RATE_THRESHOLD
-        failures_detection_window: float = DEFAULT_FAILURES_DETECTION_WINDOW # seconds
+        min_num_failures=DEFAULT_MIN_NUM_FAILURES,
+        failure_rate_threshold=DEFAULT_FAILURE_RATE_THRESHOLD,
+        failures_detection_window=DEFAULT_FAILURES_DETECTION_WINDOW,  # seconds
 
         # Failover behavior
-        failover_attempts: int = DEFAULT_FAILOVER_ATTEMPTS
-        failover_delay: float = DEFAULT_FAILOVER_DELAY # seconds
+        failover_attempts=DEFAULT_FAILOVER_ATTEMPTS,
+        failover_delay=DEFAULT_FAILOVER_DELAY,  # seconds
     )
 
 Notes:

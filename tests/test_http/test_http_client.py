@@ -1,9 +1,11 @@
-import json
 import gzip
+import json
+import ssl
 from io import BytesIO
 from typing import Any, Dict
+from unittest.mock import MagicMock
 from urllib.error import HTTPError
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -370,3 +372,88 @@ class TestHttpClient:
         assert headers.get("accept") == "application/json"
         assert "gzip" in headers.get("accept-encoding", "").lower()
         assert "user-agent" in headers
+
+    @pytest.mark.parametrize("verify_tls", [True, False])
+    def test_https_loads_client_cert_chain_regardless_of_verify_tls(
+        self, monkeypatch: pytest.MonkeyPatch, verify_tls: bool
+    ) -> None:
+        base_url = "https://cluster.internal:9443/"
+        fake_ctx = MagicMock(spec=ssl.SSLContext)
+        fake_ctx.check_hostname = True
+        fake_ctx.verify_mode = ssl.CERT_REQUIRED
+        create_ctx_calls = []
+
+        def fake_create_default_context(**kwargs):
+            create_ctx_calls.append(kwargs)
+            return fake_ctx
+
+        captured_context = {}
+
+        def fake_urlopen(request, *, timeout=None, context=None):
+            captured_context["context"] = context
+            return FakeResponse(
+                status=200,
+                headers={"Content-Type": "application/json"},
+                url=request.full_url,
+                content=b'{"ok": true}',
+            )
+
+        monkeypatch.setattr(
+            "redis.http.http_client.ssl.create_default_context",
+            fake_create_default_context,
+        )
+        monkeypatch.setattr("redis.http.http_client.urlopen", fake_urlopen)
+
+        client = HttpClient(
+            base_url=base_url,
+            verify_tls=verify_tls,
+            ca_file="/tmp/ca.pem",
+            client_cert_file="/tmp/client.crt",
+            client_key_file="/tmp/client.key",
+            client_key_password="secret",
+        )
+        assert client.get("v1/bdbs") == {"ok": True}
+
+        assert captured_context["context"] is fake_ctx
+        fake_ctx.load_cert_chain.assert_called_once_with(
+            certfile="/tmp/client.crt",
+            keyfile="/tmp/client.key",
+            password="secret",
+        )
+        if verify_tls:
+            assert create_ctx_calls == [
+                {"cafile": "/tmp/ca.pem", "capath": None, "cadata": None}
+            ]
+            assert fake_ctx.check_hostname is True
+            assert fake_ctx.verify_mode == ssl.CERT_REQUIRED
+        else:
+            assert create_ctx_calls == [{}]
+            assert fake_ctx.check_hostname is False
+            assert fake_ctx.verify_mode == ssl.CERT_NONE
+
+    @pytest.mark.parametrize("verify_tls", [True, False])
+    def test_https_skips_load_cert_chain_when_no_client_cert_configured(
+        self, monkeypatch: pytest.MonkeyPatch, verify_tls: bool
+    ) -> None:
+        fake_ctx = MagicMock(spec=ssl.SSLContext)
+
+        monkeypatch.setattr(
+            "redis.http.http_client.ssl.create_default_context",
+            lambda **kwargs: fake_ctx,
+        )
+        monkeypatch.setattr(
+            "redis.http.http_client.urlopen",
+            lambda request, *, timeout=None, context=None: FakeResponse(
+                status=200,
+                headers={"Content-Type": "application/json"},
+                url=request.full_url,
+                content=b'{"ok": true}',
+            ),
+        )
+
+        client = HttpClient(
+            base_url="https://cluster.internal:9443/",
+            verify_tls=verify_tls,
+        )
+        assert client.get("v1/bdbs") == {"ok": True}
+        fake_ctx.load_cert_chain.assert_not_called()
