@@ -130,10 +130,7 @@ class _JSONBase(JSONCommands):
             return obj
 
         try:
-            x = self.__decoder__.decode(obj)
-            if x is None:
-                raise TypeError
-            return x
+            return self.__decoder__.decode(obj)
         except TypeError:
             try:
                 return self.__decoder__.decode(obj.decode())
