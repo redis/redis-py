@@ -1,15 +1,25 @@
+import asyncio
+import io
 import socket
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from redis._parsers import Encoder, _HiredisParser, _RESP2Parser, _RESP3Parser
+from redis._parsers import (
+    Encoder,
+    _AsyncRESP2Parser,
+    _AsyncRESP3Parser,
+    _HiredisParser,
+    _RESP2Parser,
+    _RESP3Parser,
+)
 from redis._parsers.base import BaseParser
 from redis.backoff import NoBackoff
 from redis.client import Redis
 from redis.exceptions import (
     AuthenticationError,
     ExternalAuthProviderError,
+    InvalidResponse,
     ResponseError,
 )
 from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -357,8 +367,6 @@ class TestConnectionErrorRepliesLeaveTheSocketInSync:
     @pytest.mark.parametrize("parser_and_server", _PYTHON_PARSERS, indirect=True)
     @pytest.mark.parametrize("payload", [b"$-2\r\n", b"$-7\r\n", b"*-2\r\n"])
     def test_negative_length_raises_invalid_response(self, parser_and_server, payload):
-        from redis.exceptions import InvalidResponse
-
         parser, server = parser_and_server
         server.sendall(payload)
         with pytest.raises(InvalidResponse):
@@ -381,19 +389,12 @@ class TestConnectionErrorRepliesLeaveTheSocketInSync:
     def test_resp3_negative_length_frames_raise_invalid_response(
         self, parser_and_server, payload
     ):
-        from redis.exceptions import InvalidResponse
-
         parser, server = parser_and_server
         server.sendall(payload)
         with pytest.raises(InvalidResponse):
             parser.read_response()
 
     def test_async_parsers_negative_length_and_resp3_nulls(self):
-        import asyncio
-        import io
-        from redis._parsers import _AsyncRESP2Parser, _AsyncRESP3Parser
-        from redis.exceptions import InvalidResponse
-
         class _FakeStreamReader:
             def __init__(self, data: bytes):
                 self._buf = io.BytesIO(data)
