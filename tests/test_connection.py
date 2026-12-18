@@ -1551,6 +1551,11 @@ class _IntSubclass(int):
     pass
 
 
+class _StrSubclass(str):
+    def encode(self, *args, **kwargs):
+        return b"custom"
+
+
 class _StrEncoder(Encoder):
     def encode(self, value):
         if isinstance(value, str):
@@ -1569,6 +1574,7 @@ class _StrEncoder(Encoder):
         (b"SET", b"key", b"\x00\xff\r\n"),
         ("HSET", "h", "i", 2**100, "f", 3.14159265359, "nan", float("nan")),
         ("SET", "key", _IntSubclass(5)),
+        ("SET", "key", _StrSubclass("value")),
         ("SET", "key", bytearray(b"value")),
         ("CLIENT SETNAME", "name"),
         (b"CONFIG GET", b"maxmemory"),

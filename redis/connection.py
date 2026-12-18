@@ -228,6 +228,11 @@ def _re_auth_checkout_wait(socket_timeout: float | None) -> float:
     return min(socket_timeout, _RE_AUTH_CHECKOUT_MAX_WAIT_SECONDS)
 
 
+# hiredis encodes exactly these types like the default Encoder; subclasses
+# may override encode() or __repr__(), so they take the Python path
+_HIREDIS_PACKED_TYPES = frozenset((str, bytes, int, float))
+
+
 def _encodes_like_hiredis(encode) -> bool:
     """
     Whether ``encode`` produces the same bytes as ``hiredis.pack_command``:
@@ -265,14 +270,14 @@ class HiredisRespSerializer:
 
     def pack(self, *args: List):
         """Pack a series of arguments into the Redis protocol"""
-        if memoryview in map(type, args):
-            if self._fallback is not None:
-                return self._fallback(*args)
-        elif self._packs_natively and not _is_split_command(args[0]):
-            try:
-                return [hiredis.pack_command(args)]
-            except TypeError:
-                pass
+        if (
+            self._packs_natively
+            and _HIREDIS_PACKED_TYPES.issuperset(map(type, args))
+            and not _is_split_command(args[0])
+        ):
+            return [hiredis.pack_command(args)]
+        if self._fallback is not None and memoryview in map(type, args):
+            return self._fallback(*args)
         output = []
 
         if isinstance(args[0], str):
