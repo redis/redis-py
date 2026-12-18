@@ -78,6 +78,14 @@ def _parse_int(value: bytes, raw: bytes) -> int:
         raise InvalidResponse(f"Protocol Error: {raw!r}") from None
 
 
+def _parse_non_negative_int(value: bytes, raw: bytes) -> int:
+    """Parse a non-negative RESP length field; negative values are protocol errors."""
+    parsed = _parse_int(value, raw)
+    if parsed < 0:
+        raise InvalidResponse(f"Protocol Error: {raw!r}")
+    return parsed
+
+
 def _parse_float(value: bytes, raw: bytes) -> float:
     try:
         return float(value)
