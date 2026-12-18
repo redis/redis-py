@@ -329,7 +329,10 @@ class AggregateRequest:
         if count:
             args += ["COUNT", str(count)]
         if max_idle:
-            args += ["MAXIDLE", str(max_idle * 1000)]
+            # MAXIDLE is an integer number of milliseconds; max_idle is
+            # in seconds, so convert and round to the nearest millisecond
+            # instead of sending a float such as "1500.0".
+            args += ["MAXIDLE", str(round(max_idle * 1000))]
         self._cursor = args
         return self
 

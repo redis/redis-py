@@ -1203,6 +1203,21 @@ class TestBaseSearchFunctionality(SearchTestsBase):
 
         assert ["PREFIX", 2, "hset:", "henry"] == definition.args
 
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "max_idle,expected",
+        [(2, "2000"), (2.0, "2000"), (1.5, "1500"), (1.001, "1001")],
+    )
+    def test_aggregate_cursor_max_idle_is_integer_milliseconds(
+        self, max_idle, expected
+    ):
+        # MAXIDLE takes an integer number of milliseconds, while
+        # cursor(max_idle=...) is in seconds: a float must not leak
+        # into the command as e.g. "1500.0".
+        args = aggregations.AggregateRequest("*").cursor(max_idle=max_idle).build_args()
+
+        assert args[args.index("MAXIDLE") + 1] == expected
+
     @pytest.mark.redismod
     @pytest.mark.onlynoncluster
     @skip_if_redis_enterprise()
