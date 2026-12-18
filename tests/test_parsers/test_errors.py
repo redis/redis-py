@@ -353,3 +353,23 @@ class TestConnectionErrorRepliesLeaveTheSocketInSync:
         parser._read_response = read_reply
         server.sendall(b"+PONG\r\n")
         assert parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_server", _PYTHON_PARSERS, indirect=True)
+    @pytest.mark.parametrize("payload", [b"$-2\r\n", b"$-7\r\n", b"*-2\r\n"])
+    def test_negative_length_raises_invalid_response(self, parser_and_server, payload):
+        from redis.exceptions import InvalidResponse
+
+        parser, server = parser_and_server
+        server.sendall(payload)
+        with pytest.raises(InvalidResponse):
+            parser.read_response()
+
+    @pytest.mark.parametrize(
+        "parser_and_server", [_RESP3Parser], indirect=True
+    )
+    def test_resp3_null_bulk_and_array_do_not_desync(self, parser_and_server):
+        parser, server = parser_and_server
+        server.sendall(b"$-1\r\n*-1\r\n+OK\r\n")
+        assert parser.read_response() is None
+        assert parser.read_response() is None
+        assert parser.read_response() == b"OK"
