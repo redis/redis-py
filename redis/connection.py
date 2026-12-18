@@ -3575,6 +3575,7 @@ URL_QUERY_ARGUMENT_PARSERS = {
     "is_master": to_bool,
     "protocol": int,
     "legacy_responses": to_bool,
+    "decode_responses": to_bool,
 }
 
 
