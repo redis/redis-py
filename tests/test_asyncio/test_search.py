@@ -1,5 +1,6 @@
 import bz2
 import csv
+import math
 import os
 import asyncio
 from io import TextIOWrapper
@@ -3115,6 +3116,75 @@ class TestSearchWithVamana(AsyncSearchTestsBase):
                     ),
                 )
             )
+
+    @pytest.mark.redismod
+    @pytest.mark.fixed_client
+    @skip_ifmodversion_lt("8.0.0", "search")
+    @pytest.mark.parametrize("decode_responses", [True, False])
+    async def test_async_info_unified_resp2_matches_resp3(
+        self, create_redis, stack_url, decode_responses
+    ):
+        def _normalize_nan(obj):
+            if isinstance(obj, float) and math.isnan(obj):
+                return "nan"
+            if isinstance(obj, dict):
+                return {k: _normalize_nan(v) for k, v in obj.items()}
+            if isinstance(obj, list):
+                return [_normalize_nan(v) for v in obj]
+            return obj
+
+        def _assert_same_types(a, b, path=""):
+            assert type(a) is type(b), (
+                f"type mismatch at {path}: {type(a).__name__} vs {type(b).__name__}"
+            )
+            if isinstance(a, dict):
+                assert set(a) == set(b)
+                for k in a:
+                    _assert_same_types(a[k], b[k], f"{path}.{k}" if path else k)
+            elif isinstance(a, list):
+                assert len(a) == len(b)
+                for i, (x, y) in enumerate(zip(a, b)):
+                    _assert_same_types(x, y, f"{path}[{i}]")
+
+        r2 = await create_redis(
+            url=stack_url,
+            protocol=2,
+            legacy_responses=False,
+            decode_responses=decode_responses,
+        )
+        r3 = await create_redis(
+            url=stack_url,
+            protocol=3,
+            legacy_responses=False,
+            decode_responses=decode_responses,
+        )
+        await r3.flushdb()
+        await r3.ft("idx").create_index(
+            [TextField("title", weight=2.0), TagField("tag", separator="1")]
+        )
+        wait_client = (
+            r3
+            if decode_responses
+            else await create_redis(url=stack_url, decode_responses=True)
+        )
+        await self.waitForIndex(wait_client, "idx")
+
+        info2 = await r2.ft("idx").info()
+        info3 = await r3.ft("idx").info()
+        for volatile in ("number_of_uses", "total_indexing_time"):
+            info2.pop(volatile, None)
+            info3.pop(volatile, None)
+
+        assert _normalize_nan(info2) == _normalize_nan(info3)
+        _assert_same_types(info2, info3)
+        assert isinstance(info2["index_definition"], dict)
+        assert info2["index_definition"]["prefixes"] == [""]
+        assert info2["index_definition"]["default_score"] == 1.0
+        assert isinstance(info2["Index Errors"], dict)
+        assert isinstance(info2["gc_stats"], dict)
+        assert math.isnan(info2["gc_stats"]["average_cycle_time_ms"])
+        assert info2["percent_indexed"] == 1.0
+        assert isinstance(info2["percent_indexed"], float)
 
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.1.224")
