@@ -5727,6 +5727,13 @@ class TestRedisCommands:
         assert await r.lrange("sorted_values", 0, -1) == [b"1", b"2", b"3"]
 
     @pytest.mark.onlynoncluster
+    async def test_sort_store_with_groups(self, r: redis.Redis):
+        await r.rpush("a", "2", "1")
+        count = await r.sort("a", get=["#", "#"], groups=True, store="sorted_values")
+        assert count == 4
+        assert await r.lrange("sorted_values", 0, -1) == [b"1", b"1", b"2", b"2"]
+
+    @pytest.mark.onlynoncluster
     async def test_sort_all_options(self, r: redis.Redis):
         await r.set("user:1:username", "zeus")
         await r.set("user:2:username", "titan")
