@@ -7022,6 +7022,13 @@ class TestRedisCommands:
         assert r.lrange("sorted_values", 0, -1) == [b"1", b"2", b"3"]
 
     @pytest.mark.onlynoncluster
+    def test_sort_store_with_groups(self, r):
+        r.rpush("a", "2", "1")
+        count = r.sort("a", get=["#", "#"], groups=True, store="sorted_values")
+        assert count == 4
+        assert r.lrange("sorted_values", 0, -1) == [b"1", b"1", b"2", b"2"]
+
+    @pytest.mark.onlynoncluster
     def test_sort_all_options(self, r):
         r["user:1:username"] = "zeus"
         r["user:2:username"] = "titan"
