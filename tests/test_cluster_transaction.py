@@ -9,7 +9,7 @@ import redis
 from redis import CrossSlotTransactionError, ConnectionPool, RedisClusterException
 from redis.backoff import NoBackoff
 from redis.client import Redis
-from redis.cluster import PRIMARY, ClusterNode, RedisCluster
+from redis.cluster import PRIMARY, ClusterNode, RedisCluster, TransactionStrategy
 from redis.connection import AbstractConnection
 from redis.observability import recorder
 from redis.observability.config import OTelConfig, MetricGroup
@@ -1195,8 +1195,6 @@ def test_transaction_strategy_reset_disconnects_and_releases_on_unwatch_error():
     disconnect the connection, release it back to the pool, and clear
     the transaction state.
     """
-    from redis.cluster import TransactionStrategy
-
     strategy = TransactionStrategy(Mock())
     connection = Mock()
     connection.is_connected = True
@@ -1215,6 +1213,31 @@ def test_transaction_strategy_reset_disconnects_and_releases_on_unwatch_error():
 
     connection.disconnect.assert_called_once()
     pool.release.assert_called_once_with(connection)
+    assert strategy._transaction_connection is None
+    assert strategy._transaction_node is None
+    assert strategy._watching is False
+    assert strategy._watch_acknowledged is False
+    assert strategy._explicit_transaction is False
+
+
+def test_transaction_strategy_reset_clears_state_when_release_raises():
+    """State cleanup must still run if releasing the connection raises."""
+    strategy = TransactionStrategy(Mock())
+    connection = Mock()
+    connection.is_connected = True
+    pool = Mock()
+    pool.release.side_effect = redis.ConnectionError("listener failed")
+    node = Mock()
+    node.redis_connection.connection_pool = pool
+    strategy._transaction_connection = connection
+    strategy._transaction_node = node
+    strategy._watching = True
+    strategy._watch_acknowledged = True
+    strategy._explicit_transaction = True
+
+    with pytest.raises(redis.ConnectionError):
+        strategy.reset()
+
     assert strategy._transaction_connection is None
     assert strategy._transaction_node is None
     assert strategy._watching is False

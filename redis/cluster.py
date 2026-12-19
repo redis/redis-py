@@ -8190,20 +8190,21 @@ class TransactionStrategy(AbstractStrategy):
                         self._transaction_connection.disconnect()
                     raise
         finally:
-            # we can safely return the connection to the pool here since we're
-            # sure we're no longer WATCHing anything
-            if self._transaction_connection:
-                self._release_transaction_connection()
-
-            # clean up the other instance attributes
-            self._transaction_node = None
-            self._watching = False
-            self._watch_acknowledged = False
-            self._explicit_transaction = False
-            self._pipeline_slots = set()
-            self._transaction_has_keyed_slot = False
-            self._executing = False
-            self._retrying = None
+            try:
+                # we can safely return the connection to the pool here since
+                # we're sure we're no longer WATCHing anything
+                if self._transaction_connection:
+                    self._release_transaction_connection()
+            finally:
+                # clean up the other instance attributes even if release raises
+                self._transaction_node = None
+                self._watching = False
+                self._watch_acknowledged = False
+                self._explicit_transaction = False
+                self._pipeline_slots = set()
+                self._transaction_has_keyed_slot = False
+                self._executing = False
+                self._retrying = None
 
     def send_cluster_commands(
         self, stack, raise_on_error=True, allow_redirections=True

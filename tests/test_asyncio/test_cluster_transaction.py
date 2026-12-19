@@ -8,7 +8,7 @@ import pytest
 import redis
 from redis import CrossSlotTransactionError, RedisClusterException
 from redis.asyncio import RedisCluster, Connection
-from redis.asyncio.cluster import ClusterNode, NodesManager
+from redis.asyncio.cluster import ClusterNode, NodesManager, TransactionStrategy
 from redis.asyncio.connection import AbstractConnection
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
@@ -781,8 +781,6 @@ async def test_transaction_strategy_reset_disconnects_on_unwatch_error():
     An error reply to UNWATCH may leave WATCH active, so reset() must
     disconnect the connection before returning it to the node pool.
     """
-    from redis.asyncio.cluster import TransactionStrategy
-
     strategy = TransactionStrategy(Mock())
     connection = Mock()
     connection.is_connected = True
