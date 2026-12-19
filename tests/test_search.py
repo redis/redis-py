@@ -3850,6 +3850,15 @@ class TestDifferentFieldTypesSearch(SearchTestsBase):
             "SEPARATOR": ";",
             "flags": ["CASESENSITIVE", "SORTABLE", "UNF"],
         }  # fmt: skip
+        assert normalize(
+            [b"identifier", b"t", b"attribute", b"t", b"type", b"TEXT", b"WEIGHT", b"2.5"]
+        ) == {
+            "identifier": "t",
+            "attribute": "t",
+            "type": "TEXT",
+            "WEIGHT": 2.5,
+            "flags": [],
+        }  # fmt: skip
 
     @pytest.mark.redismod
     @skip_ifmodversion_lt("2.4.3", "search")
