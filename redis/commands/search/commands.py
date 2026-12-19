@@ -403,7 +403,7 @@ class SearchCommands:
         RESP2 format: ``[identifier, name, attribute, alias, type, TEXT,
         WEIGHT, 1, SORTABLE, NOSTEM]``.
         RESP3 format: ``{"identifier": name, "attribute": alias, "type":
-        "TEXT", "WEIGHT": "1", "flags": ["SORTABLE", "NOSTEM"]}``.
+        "TEXT", "WEIGHT": 1.0, "flags": ["SORTABLE", "NOSTEM"]}``.
 
         A key is followed by a value if it is lowercase or listed in
         ``_INFO_ATTR_PAIR_KEYS``; any other key is a flag.
@@ -419,7 +419,9 @@ class SearchCommands:
                 and (key.islower() or key in pair_keys)
                 and i + 1 < len(attr_list)
             ):
-                result[key] = str_if_bytes(attr_list[i + 1])
+                value = str_if_bytes(attr_list[i + 1])
+                # RESP3 sends the weight as a double.
+                result[key] = float(value) if key == "WEIGHT" else value
                 i += 2
             else:
                 flags.append(key)
