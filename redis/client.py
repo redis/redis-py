@@ -780,7 +780,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         lock_class: Union[None, Any] = None,
         thread_local: bool = True,
         raise_on_release_error: bool = True,
-    ):
+    ) -> Lock:
         """
         Return a new Lock object using key ``name`` that mimics
         the behavior of threading.Lock.
