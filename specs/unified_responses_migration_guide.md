@@ -97,7 +97,7 @@ the parser does not otherwise normalize structural keys or values.
 | TimeSeries | `TS.MGET` | Sorted list of dicts | Dict keyed by series |
 | TimeSeries | `TS.MRANGE`, `TS.MREVRANGE` | Dict/list without metadata slot | Dict values include `[labels, metadata, samples]` |
 | TimeSeries | `TS.QUERYINDEX` | Numeric-looking keys can be coerced | Keys are preserved |
-| RediSearch | `FT.INFO` | Attribute flat sublists | Attribute dicts with `flags` |
+| RediSearch | `FT.INFO` | Attribute and nested map flat lists; string doubles | Attribute dicts with `flags`, nested dicts, decoded strings, and `float` doubles (e.g. `index_definition["default_score"]` is `1.0`) |
 | RediSearch | `FT.CONFIG GET` | Bytes keys/values | String keys/values |
 | RediSearch | `FT.SEARCH` | `Result` without unified warnings surface | `Result` with `warnings` |
 | RediSearch | `FT.AGGREGATE` | `AggregateResult` without unified total/warnings surface | `AggregateResult` with `total` and `warnings` |

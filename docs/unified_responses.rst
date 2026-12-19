@@ -302,9 +302,14 @@ RediSearch Commands
      - RESP2 legacy example
      - Unified example
    * - ``FT.INFO``
-     - Attribute sublists become structured dictionaries.
-     - ``[["identifier", "title", "SORTABLE"]]``
-     - ``[{"identifier": "title", "flags": ["SORTABLE"]}]``
+     - Attribute sublists and nested maps (including ``index_definition``,
+       ``Index Errors``, ``gc_stats``, ``cursor_stats``, ``dialect_stats``,
+       and ``field statistics`` entries) become structured dicts; nested
+       keys and strings are decoded to ``str``; RESP2 bulk-string doubles
+       (such as ``percent_indexed``, ``default_score``, ``gc_stats`` values,
+       and ``WEIGHT``) become ``float``.
+     - ``index_definition: ["key_type", "HASH", "default_score", "1"]``
+     - ``index_definition: {"key_type": "HASH", "default_score": 1.0}``
    * - ``FT.CONFIG GET``
      - Keys and values are strings.
      - ``{b"TIMEOUT": b"500"}``
