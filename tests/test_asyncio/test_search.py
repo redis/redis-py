@@ -1793,8 +1793,24 @@ class TestAggregations(AsyncSearchTestsBase):
             assert res["total_results"] == 3
         else:
             assert res.rows == []
-            expected_total = 3 if int(get_protocol_version(decoded_r)) == 3 else 0
-            assert res.total == expected_total
+            assert res.total == 3
+
+    @pytest.mark.redismod
+    async def test_aggregate_total(self, decoded_r: redis.Redis):
+        await decoded_r.ft().create_index((TextField("t"),))
+        for i in range(3):
+            await decoded_r.hset(f"doc{i}", mapping={"t": "hello"})
+        await self.waitForIndex(decoded_r, "idx")
+
+        if expects_resp2_shape(decoded_r) or expects_unified_shape(decoded_r):
+            res = await decoded_r.ft().aggregate(aggregations.AggregateRequest("hello"))
+            assert res.total == 3
+
+            req = aggregations.AggregateRequest("hello").cursor(2)
+            res = await decoded_r.ft().aggregate(req)
+            assert res.total == 2
+            res = await decoded_r.ft().aggregate(res.cursor)
+            assert res.total == 1
 
     @pytest.mark.redismod
     @pytest.mark.onlynoncluster

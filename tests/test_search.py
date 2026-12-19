@@ -2432,8 +2432,7 @@ class TestAggregations(SearchTestsBase):
             assert res["total_results"] == 3
         else:
             assert res.rows == []
-            expected_total = 3 if int(get_protocol_version(client)) == 3 else 0
-            assert res.total == expected_total
+            assert res.total == 3
 
     @pytest.mark.redismod
     @pytest.mark.onlynoncluster
@@ -3072,6 +3071,23 @@ class TestAggregations(SearchTestsBase):
                 "t1": "hello",
                 "t2": "world",
             }
+
+    @pytest.mark.redismod
+    def test_aggregate_total(self, client):
+        client.ft().create_index((TextField("t"),))
+        for i in range(3):
+            client.hset(f"doc{i}", mapping={"t": "hello"})
+        self.waitForIndex(client, getattr(client.ft(), "index_name", "idx"))
+
+        if expects_resp2_shape(client) or expects_unified_shape(client):
+            res = client.ft().aggregate(aggregations.AggregateRequest("hello"))
+            assert res.total == 3
+
+            req = aggregations.AggregateRequest("hello").cursor(2)
+            res = client.ft().aggregate(req)
+            assert res.total == 2
+            res = client.ft().aggregate(res.cursor)
+            assert res.total == 1
 
     @pytest.mark.redismod
     def test_aggregations_apply(self, client):
