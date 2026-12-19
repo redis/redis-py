@@ -2147,7 +2147,7 @@ class RedisCluster(
         lock_class=None,
         thread_local=True,
         raise_on_release_error: bool = True,
-    ):
+    ) -> Lock:
         """
         Return a new Lock object using key ``name`` that mimics
         the behavior of threading.Lock.
