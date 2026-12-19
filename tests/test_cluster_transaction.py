@@ -1187,3 +1187,36 @@ def test_external_auth_provider_error_keeps_the_held_connection(r):
         )
         assert strategy._transaction_connection is connection
         assert connection.is_connected
+
+
+def test_transaction_strategy_reset_disconnects_and_releases_on_unwatch_error():
+    """
+    An error reply to UNWATCH may leave WATCH active, so reset() must
+    disconnect the connection, release it back to the pool, and clear
+    the transaction state.
+    """
+    from redis.cluster import TransactionStrategy
+
+    strategy = TransactionStrategy(Mock())
+    connection = Mock()
+    connection.is_connected = True
+    connection.read_response.side_effect = ResponseError("NOPERM")
+    pool = Mock()
+    node = Mock()
+    node.redis_connection.connection_pool = pool
+    strategy._transaction_connection = connection
+    strategy._transaction_node = node
+    strategy._watching = True
+    strategy._watch_acknowledged = True
+    strategy._explicit_transaction = True
+
+    with pytest.raises(ResponseError):
+        strategy.reset()
+
+    connection.disconnect.assert_called_once()
+    pool.release.assert_called_once_with(connection)
+    assert strategy._transaction_connection is None
+    assert strategy._transaction_node is None
+    assert strategy._watching is False
+    assert strategy._watch_acknowledged is False
+    assert strategy._explicit_transaction is False
