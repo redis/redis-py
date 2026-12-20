@@ -221,6 +221,10 @@ Core Commands
      - Flat stats become nested dictionaries.
      - ``[b"running_script", None, b"engines", [b"LUA", [...]]]``
      - ``{b"running_script": None, b"engines": {b"LUA": {...}}}``
+   * - ``ARINFO`` with ``FULL``
+     - The slice averages are floats.
+     - ``{"avg-dense-fill": b"0.5", ...}``
+     - ``{"avg-dense-fill": 0.5, ...}``
    * - ``INCREX`` with ``BYFLOAT``
      - The new value and the increment are floats.
      - ``[b"1.75", b"0.25"]``
