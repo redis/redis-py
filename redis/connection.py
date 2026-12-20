@@ -3624,12 +3624,21 @@ def parse_url(url):
             kwargs["port"] = int(url.port)
 
         # If there's a path argument, use it as the db argument if a
-        # querystring value wasn't specified
+        # querystring value wasn't specified. Strip only the slashes around
+        # the db number: removing every slash would turn a malformed path
+        # such as "/1/2" into db 12, silently connecting to a database the
+        # URL never named. An unparseable path is an error, as
+        # "?db=not-an-int" already is, rather than a silent fall back to
+        # the default database.
         if url.path and "db" not in kwargs:
-            try:
-                kwargs["db"] = int(unquote(url.path).replace("/", ""))
-            except (AttributeError, ValueError):
-                pass
+            db = unquote(url.path).strip("/")
+            if db:
+                try:
+                    kwargs["db"] = int(db)
+                except ValueError:
+                    raise ValueError(
+                        "Invalid value for 'db' in connection URL."
+                    ) from None
 
         if url.scheme == "rediss":
             kwargs["connection_class"] = SSLConnection
