@@ -4482,6 +4482,32 @@ def test_parse_url_invalid_db_keeps_stable_message():
 
 
 @pytest.mark.fixed_client
+@pytest.mark.parametrize("path", ("/1/2", "/0/extra", "/abc"))
+def test_parse_url_invalid_path_db_raises(path):
+    # A malformed path must not be silently turned into another database
+    # ("/1/2" used to become db 12) or into the default database.
+    with pytest.raises(ValueError) as exc_info:
+        parse_url(f"redis://localhost:6379{path}")
+    assert str(exc_info.value) == "Invalid value for 'db' in connection URL."
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    ("url", "expected_db"),
+    (
+        ("redis://localhost:6379/2", 2),
+        ("redis://localhost:6379/2/", 2),
+        ("redis://localhost:6379/", None),
+        ("redis://localhost:6379", None),
+        # A querystring db wins over the path, so the path is not parsed.
+        ("redis://localhost:6379/abc?db=3", 3),
+    ),
+)
+def test_parse_url_path_db(url, expected_db):
+    assert parse_url(url).get("db") == expected_db
+
+
+@pytest.mark.fixed_client
 @pytest.mark.parametrize(
     ("url", "expected_port"),
     (
