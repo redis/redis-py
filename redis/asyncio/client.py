@@ -734,36 +734,17 @@ class Redis(
         a Lua-based lock). So, it's unlikely you'll need this parameter, unless
         you have created your own custom lock class.
 
-        ``thread_local`` indicates whether the lock token is placed in
-        thread-local storage. By default, the token is placed in thread local
-        storage so that a thread only sees its token, not a token set by
-        another thread. Consider the following timeline:
-
-            time: 0, thread-1 acquires `my-lock`, with a timeout of 5 seconds.
-                     thread-1 sets the token to "abc"
-            time: 1, thread-2 blocks trying to acquire `my-lock` using the
-                     Lock instance.
-            time: 5, thread-1 has not yet completed. redis expires the lock
-                     key.
-            time: 5, thread-2 acquired `my-lock` now that it's available.
-                     thread-2 sets the token to "xyz"
-            time: 6, thread-1 finishes its work and calls release(). if the
-                     token is *not* stored in thread local storage, then
-                     thread-1 would see the token value as "xyz" and would be
-                     able to successfully release the thread-2's lock.
+        By default (``thread_local=True``), each asyncio task has its own
+        lock token. If one task's lease expires and another acquires the
+        same Lock instance, the first task cannot release the new lease.
+        Set ``thread_local=False`` only to deliberately share the token,
+        for example when one task acquires and another releases the lock.
 
         ``raise_on_release_error`` indicates whether to raise an exception when
         the lock is no longer owned when exiting the context manager. By default,
         this is True, meaning an exception will be raised. If False, the warning
         will be logged and the exception will be suppressed.
-
-        In some use cases it's necessary to disable thread local storage. For
-        example, if you have code where one thread acquires a lock and passes
-        that lock instance to a worker thread to release later. If thread
-        local storage isn't disabled in this case, the worker thread won't see
-        the token set by the thread that acquired the lock. Our assumption
-        is that these cases aren't common and as such default to using
-        thread local storage."""
+        """
         if lock_class is None:
             lock_class = Lock
         return lock_class(

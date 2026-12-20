@@ -38,5 +38,18 @@ makes a separate database transaction atomic with the Redis lock. If a resource
 must reject writes from an expired owner, enforce that at the resource, for
 example with fencing tokens.
 
+Sharing a lock between asyncio tasks
+===================================
+
+By default, each task using the same ``redis.asyncio`` lock instance keeps
+its own token, even when the tasks run on one thread. A child task does not
+inherit its parent's ownership. Acquire, renew and release the lock in the
+same task. For example, use ``asyncio.timeout()`` around ``await lock.acquire()``
+if you need a deadline without scheduling acquisition in a separate task.
+
+If you intentionally hand off the lock to another task, set
+``thread_local=False``. All tasks then share the latest token. Coordinate
+the handoff so a previous owner cannot release a newer lease.
+
 .. automodule:: redis.lock
     :members:
