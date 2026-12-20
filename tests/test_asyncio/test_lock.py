@@ -261,8 +261,25 @@ class TestLock:
         # even though we errored, the token is still cleared
         assert lock.local.token is None
 
+    async def test_default_lock_wait_for_acquire_releases_in_caller(self, r):
+        lock = self.get_lock(r, "foo")
+        assert await asyncio.wait_for(lock.acquire(), 1)
+        await lock.release()
+        assert not await lock.locked()
+
+        lock = self.get_lock(r, "foo")
+        # Python 3.11 wait_for() acquires in a helper task. Drive that path
+        # so the default remains releasable on later versions too.
+        assert await asyncio.wait_for(asyncio.create_task(lock.acquire()), 1)
+        await lock.release()
+        assert not await lock.locked()
+
+    async def test_task_local_rejects_thread_local_false(self, r):
+        with pytest.raises(ValueError, match="task_local=True cannot be combined"):
+            self.get_lock(r, "foo", thread_local=False, task_local=True)
+
     async def test_expired_task_cannot_release_new_owners_lock(self, r):
-        lock = self.get_lock(r, "foo", timeout=30)
+        lock = self.get_lock(r, "foo", timeout=30, task_local=True)
         acquired = asyncio.Event()
         replaced = asyncio.Event()
 
@@ -292,7 +309,7 @@ class TestLock:
         await lock.release()
 
     async def test_child_task_does_not_inherit_lock_ownership(self, r):
-        lock = self.get_lock(r, "foo", timeout=30)
+        lock = self.get_lock(r, "foo", timeout=30, task_local=True)
 
         async def child():
             assert not await lock.owned()
@@ -321,7 +338,8 @@ class TestLock:
         """
         release() must only clear the token if it is still ours.
 
-        With thread_local=False a shared Lock can have another token stored between
+        threading.local() is shared by every task on one event loop, so a Lock
+        shared between tasks can have another acquirer's token stored between
         do_release() and the clear. Clearing unconditionally leaves that new
         owner holding a lock it cannot release.
         """

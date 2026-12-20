@@ -41,11 +41,16 @@ example with fencing tokens.
 Sharing a lock between asyncio tasks
 ===================================
 
-By default, each task using the same ``redis.asyncio`` lock instance keeps
-its own token, even when the tasks run on one thread. A child task does not
-inherit its parent's ownership. Acquire, renew and release the lock in the
-same task. For example, use ``asyncio.timeout()`` around ``await lock.acquire()``
-if you need a deadline without scheduling acquisition in a separate task.
+By default, ``redis.asyncio`` locks store the token in thread-local storage,
+the same as the synchronous lock. Tasks that share a thread also share that
+token. A caller can therefore release a lock acquired inside
+``asyncio.wait_for()``, including on Python 3.11 where ``wait_for()`` runs
+the acquire in a helper task.
+
+To isolate ownership per asyncio task, pass ``task_local=True``. Each task
+then keeps its own token, even on one thread. A child task does not inherit
+its parent's ownership. Acquire, renew and release the lock in the same
+task. ``task_local=True`` cannot be combined with ``thread_local=False``.
 
 If you intentionally hand off the lock to another task, set
 ``thread_local=False``. All tasks then share the latest token. Coordinate

@@ -126,6 +126,7 @@ class Lock:
         blocking_timeout: Optional[Number] = None,
         thread_local: bool = True,
         raise_on_release_error: bool = True,
+        task_local: bool = False,
     ):
         """
         Create a new Lock instance named ``name`` using the Redis client
@@ -151,16 +152,43 @@ class Lock:
         continue trying forever. ``blocking_timeout`` can be specified as a
         float or integer, both representing the number of seconds to wait.
 
-        By default (``thread_local=True``), each asyncio task has its own
-        lock token. If one task's lease expires and another acquires the
-        same Lock instance, the first task cannot release the new lease.
-        Set ``thread_local=False`` only to deliberately share the token,
-        for example when one task acquires and another releases the lock.
+        ``thread_local`` indicates whether the lock token is placed in
+        thread-local storage. By default, the token is placed in thread local
+        storage so that a thread only sees its token, not a token set by
+        another thread. Consider the following timeline:
+
+            time: 0, thread-1 acquires `my-lock`, with a timeout of 5 seconds.
+                     thread-1 sets the token to "abc"
+            time: 1, thread-2 blocks trying to acquire `my-lock` using the
+                     Lock instance.
+            time: 5, thread-1 has not yet completed. redis expires the lock
+                     key.
+            time: 5, thread-2 acquired `my-lock` now that it's available.
+                     thread-2 sets the token to "xyz"
+            time: 6, thread-1 finishes its work and calls release(). if the
+                     token is *not* stored in thread local storage, then
+                     thread-1 would see the token value as "xyz" and would be
+                     able to successfully release the thread-2's lock.
 
         ``raise_on_release_error`` indicates whether to raise an exception when
         the lock is no longer owned when exiting the context manager. By default,
         this is True, meaning an exception will be raised. If False, the warning
         will be logged and the exception will be suppressed.
+
+        In some use cases it's necessary to disable thread local storage. For
+        example, if you have code where one thread acquires a lock and passes
+        that lock instance to a worker thread to release later. If thread
+        local storage isn't disabled in this case, the worker thread won't see
+        the token set by the thread that acquired the lock. Our assumption
+        is that these cases aren't common and as such default to using
+        thread local storage.
+
+        ``task_local`` isolates the lock token per asyncio task. The default is
+        False, which keeps thread-local ownership: tasks on the same thread
+        share the token, so a caller can release a lock acquired inside
+        ``asyncio.wait_for()``. Set ``task_local=True`` to give each task its
+        own token. Child tasks do not inherit ownership. ``task_local=True``
+        cannot be combined with ``thread_local=False``.
         """
         self.redis = redis
         self.name = name
@@ -169,7 +197,16 @@ class Lock:
         self.blocking = blocking
         self.blocking_timeout = blocking_timeout
         self.thread_local = bool(thread_local)
-        self.local = _TaskLocal() if self.thread_local else SimpleNamespace(token=None)
+        self.task_local = bool(task_local)
+        if self.task_local and not self.thread_local:
+            raise ValueError(
+                "task_local=True cannot be combined with thread_local=False"
+            )
+        if self.task_local:
+            self.local = _TaskLocal()
+        else:
+            self.local = threading.local() if self.thread_local else SimpleNamespace()
+            self.local.token = None
         self.raise_on_release_error = raise_on_release_error
         self.register_scripts()
 
@@ -305,8 +342,10 @@ class Lock:
         try:
             await self.do_release(expected_token)
         except LockNotOwnedError:
-            # With thread_local=False another task can acquire this lock
-            # while the release script is in flight.
+            # Lock doesn't exist in Redis, so clear the token, but only if it is still
+            # ours. threading.local() is shared by every task on one event loop, so a
+            # Lock shared between tasks may already hold another acquirer's token;
+            # overwriting it would leave the new owner unable to release.
             if self.local.token == expected_token:
                 self.local.token = None
             raise
