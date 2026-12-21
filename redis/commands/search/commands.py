@@ -142,7 +142,7 @@ class SearchCommands:
             PROFILE_CMD: self._parse_profile_resp3,
             SPELLCHECK_CMD: self._parse_spellcheck_resp3,
             CONFIG_CMD: self._parse_config_get_resp3_to_legacy,
-            SYNDUMP_CMD: self._parse_syndump_resp3,
+            SYNDUMP_CMD: self._parse_syndump_resp3_to_legacy,
             ALIAS_LIST_CMD: self._parse_aliaslist,
         }
         # Search pipelines historically returned raw wire responses in
@@ -185,6 +185,7 @@ class SearchCommands:
         )
         self._RESP3_UNIFIED_MODULE_CALLBACKS[INFO_CMD] = self._parse_info_resp3
         self._RESP3_UNIFIED_MODULE_CALLBACKS[CONFIG_CMD] = self._parse_config_get_resp3
+        self._RESP3_UNIFIED_MODULE_CALLBACKS[SYNDUMP_CMD] = self._parse_syndump_resp3
         self._RESP3_UNIFIED_MODULE_CALLBACKS[PROFILE_CMD] = (
             self._parse_profile_resp3_unified
         )
@@ -1004,6 +1005,10 @@ class SearchCommands:
 
     def _parse_config_get_resp3_to_legacy(self, res, **kwargs):
         """Parse RESP3 FT.CONFIG GET back to the RESP2 legacy dict shape."""
+        return dict(res) if res else {}
+
+    def _parse_syndump_resp3_to_legacy(self, res, **kwargs):
+        """Parse RESP3 FT.SYNDUMP back to the RESP2 legacy dict shape."""
         return dict(res) if res else {}
 
     def _parse_syndump_resp3(self, res, **kwargs):

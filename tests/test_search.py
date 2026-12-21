@@ -7031,6 +7031,21 @@ class TestSearchResp3BytesKeys(SearchTestsBase):
         assert suggestions[0]["suggestion"] == b"important"
         assert suggestions[0]["score"] == b"0.5"
 
+    @pytest.mark.redismod
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("protocol", _SEARCH_BYTES_PROTOCOLS)
+    def test_syndump_resp3_bytes_keys(self, request, stack_url, protocol):
+        client = _make_bytes_search_client(request, stack_url, protocol)
+        client.ft().create_index((TextField("title"),))
+        client.ft().synupdate("id1", False, "boy", "child")
+
+        res = client.ft().syndump()
+
+        # The default-RESP3 case used to decode the terms and group ids to
+        # ``str``, while ``protocol=2`` keeps them as ``bytes`` with
+        # ``decode_responses=False``.
+        assert res == {b"boy": [b"id1"], b"child": [b"id1"]}
+
 
 def _queue_parsed_commands(ft):
     """Queue the search commands whose replies are parsed by the client."""
