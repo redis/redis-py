@@ -333,7 +333,27 @@ class Lock:
                 # No command can have mutated the key while waiting for a
                 # connection or the single-connection client's lock.
                 _cancel_lock_task(set_task)
-                await _wait_for_lock_task(set_task)
+                if not await _wait_for_lock_task(set_task):
+                    _cancel_lock_task(set_task)
+                    logger.warning(
+                        "Lock SET NX outcome unknown after cancellation; "
+                        "consider configuring a lock expiry"
+                    )
+                    raise
+                if not set_task.cancelled():
+                    error = set_task.exception()
+                    if error is not None:
+                        logger.warning(
+                            "Lock SET NX failed after cancellation", exc_info=error
+                        )
+                    elif set_task.result():
+                        # The cancellation was swallowed before dispatch, for
+                        # example asyncio.wait_for() on Python 3.11 returns an
+                        # already completed read during pool checkout. SET NX
+                        # ran and succeeded, so the lock is ours: complete the
+                        # acquisition instead of raising while holding it.
+                        self.local.token = token
+                        return True
                 raise
 
             if not await _wait_for_lock_task(set_task):

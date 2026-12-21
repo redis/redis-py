@@ -540,6 +540,52 @@ class TestLockAcquireCancellation:
             finally:
                 task.cancel()
 
+    async def test_swallowed_checkout_cancel_completes_acquisition(self, monkeypatch):
+        """
+        Python 3.11's asyncio.wait_for() can swallow a cancellation when its
+        inner read has already completed (handle_pending_push_notifications()
+        during pool checkout). If SET NX still runs and succeeds, acquire()
+        must keep the lock and record the token instead of raising while
+        holding it.
+        """
+        checkout_started = asyncio.Event()
+        released = []
+
+        async def set_lock(name, token, **kwargs):
+            checkout_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # Mirror Python 3.11 wait_for(): the completed read wins and
+                # the cancellation is swallowed, so checkout continues.
+                pass
+            _mark_lock_set_dispatch(("SET", name, token))
+            return True
+
+        async with Redis() as client:
+            monkeypatch.setattr(client, "set", set_lock)
+            lock = client.lock("lock")
+
+            async def release(token):
+                released.append(token)
+
+            monkeypatch.setattr(lock, "do_release", release)
+            task = asyncio.create_task(lock.acquire(token=b"tok"))
+            try:
+                await asyncio.wait_for(checkout_started.wait(), 1)
+                task.cancel()
+                assert await asyncio.wait_for(task, 1) is True
+                assert lock.local.token == b"tok"
+                assert released == []
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.wait([task], timeout=1)
+
+            await lock.release()
+            assert lock.local.token is None
+            assert released == [b"tok"]
+
     @pytest.mark.parametrize("blocked", ["reply", "release"])
     async def test_pending_command_is_bounded(self, monkeypatch, blocked):
         pending = asyncio.Event()
