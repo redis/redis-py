@@ -4,7 +4,9 @@ from typing import Any, Awaitable, Dict, List, Optional, Set, Union
 
 from redis._parsers.helpers import _score_to_resp2_reply, pairs_to_dict
 from redis.asyncio.client import Pipeline as AsyncioPipeline
+from redis.asyncio.cluster import ClusterPipeline as AsyncClusterPipeline
 from redis.client import NEVER_DECODE, Pipeline
+from redis.cluster import ClusterPipeline
 from redis.commands.search.hybrid_query import (
     CombineResultsMethod,
     HybridCursorQuery,
@@ -84,7 +86,7 @@ WITHPAYLOADS = "WITHPAYLOADS"
 
 
 # ``execute_command`` returns the pipeline itself when a command is queued.
-_PIPELINE_TYPES = (Pipeline, AsyncioPipeline)
+_PIPELINE_TYPES = (Pipeline, AsyncioPipeline, ClusterPipeline, AsyncClusterPipeline)
 
 
 class SearchCommands:
@@ -1397,7 +1399,7 @@ class SearchCommands:
 
         res = self.execute_command(SEARCH_CMD, *args, **options)
 
-        if isinstance(res, Pipeline):
+        if isinstance(res, _PIPELINE_TYPES):
             return res
 
         return self._parse_results(
@@ -1485,7 +1487,7 @@ class SearchCommands:
 
         res = self.execute_command(*pieces, **options)
 
-        if isinstance(res, Pipeline):
+        if isinstance(res, _PIPELINE_TYPES):
             return res
 
         return self._parse_results(HYBRID_CMD, res, **options)
@@ -1800,7 +1802,7 @@ class SearchCommands:
         For more information see `FT.ALIASLIST <https://redis.io/commands/ft.aliaslist>`_.
         """  # noqa
         res = self.execute_command(ALIAS_LIST_CMD, self.index_name)
-        if isinstance(res, Pipeline):
+        if isinstance(res, _PIPELINE_TYPES):
             return res
         return self._parse_results(ALIAS_LIST_CMD, res)
 
@@ -1942,6 +1944,13 @@ class SearchCommands:
 
 
 class AsyncSearchCommands(SearchCommands):
+    async def _execute_search_command(self, *args, **kwargs):
+        result = self.execute_command(*args, **kwargs)
+        # Awaiting a cluster pipeline initializes it and clears queued commands.
+        if isinstance(result, AsyncClusterPipeline):
+            return result
+        return await result
+
     def syndump(self):
         """
         Dumps the contents of a synonym group.
@@ -1958,7 +1967,7 @@ class AsyncSearchCommands(SearchCommands):
         return self._syndump()
 
     async def _syndump(self):
-        res = await self.execute_command(SYNDUMP_CMD, self.index_name)
+        res = await self._execute_search_command(SYNDUMP_CMD, self.index_name)
         return self._parse_results(SYNDUMP_CMD, res)
 
     def profile(
@@ -2010,7 +2019,7 @@ class AsyncSearchCommands(SearchCommands):
         st = time.monotonic()
         cmd = self._mk_profile_args(query, limited, query_params)
 
-        res = await self.execute_command(*cmd)
+        res = await self._execute_search_command(*cmd)
 
         return self._parse_results(
             PROFILE_CMD, res, query=query, duration=(time.monotonic() - st) * 1000.0
@@ -2024,7 +2033,7 @@ class AsyncSearchCommands(SearchCommands):
         For more information see `FT.INFO <https://redis.io/commands/ft.info>`_.
         """
 
-        res = await self.execute_command(INFO_CMD, self.index_name)
+        res = await self._execute_search_command(INFO_CMD, self.index_name)
         if isinstance(res, _PIPELINE_TYPES):
             return res
         return self._parse_results(INFO_CMD, res)
@@ -2041,7 +2050,7 @@ class AsyncSearchCommands(SearchCommands):
 
         For more information see `FT.ALIASLIST <https://redis.io/commands/ft.aliaslist>`_.
         """  # noqa
-        res = await self.execute_command(ALIAS_LIST_CMD, self.index_name)
+        res = await self._execute_search_command(ALIAS_LIST_CMD, self.index_name)
         if isinstance(res, _PIPELINE_TYPES):
             return res
         return self._parse_results(ALIAS_LIST_CMD, res)
@@ -2073,7 +2082,7 @@ class AsyncSearchCommands(SearchCommands):
             options["query"] = query
             options["duration"] = 0
 
-        res = await self.execute_command(SEARCH_CMD, *args, **options)
+        res = await self._execute_search_command(SEARCH_CMD, *args, **options)
 
         if isinstance(res, _PIPELINE_TYPES):
             return res
@@ -2161,7 +2170,7 @@ class AsyncSearchCommands(SearchCommands):
         options[NEVER_DECODE] = True
         options["query"] = query
 
-        res = await self.execute_command(*pieces, **options)
+        res = await self._execute_search_command(*pieces, **options)
 
         if isinstance(res, _PIPELINE_TYPES):
             return res
@@ -2199,7 +2208,7 @@ class AsyncSearchCommands(SearchCommands):
         if isinstance(self, Pipeline):
             options["query"] = query
             options["has_cursor"] = has_cursor
-        raw = await self.execute_command(*cmd, **options)
+        raw = await self._execute_search_command(*cmd, **options)
         if isinstance(raw, _PIPELINE_TYPES):
             return raw
         return self._parse_results(
@@ -2230,7 +2239,7 @@ class AsyncSearchCommands(SearchCommands):
         if exclude:
             cmd.extend(["TERMS", "EXCLUDE", exclude])
 
-        res = await self.execute_command(*cmd)
+        res = await self._execute_search_command(*cmd)
 
         if isinstance(res, _PIPELINE_TYPES):
             return res
@@ -2251,7 +2260,7 @@ class AsyncSearchCommands(SearchCommands):
         For more information see `FT.CONFIG SET <https://redis.io/commands/ft.config-set>`_.
         """  # noqa
         cmd = [CONFIG_CMD, "SET", option, value]
-        raw = await self.execute_command(*cmd)
+        raw = await self._execute_search_command(*cmd)
         if isinstance(raw, _PIPELINE_TYPES):
             return raw
         return raw == "OK"
@@ -2271,7 +2280,7 @@ class AsyncSearchCommands(SearchCommands):
         """  # noqa
         cmd = [CONFIG_CMD, "GET", option]
         res = {}
-        res = await self.execute_command(*cmd)
+        res = await self._execute_search_command(*cmd)
         if isinstance(res, _PIPELINE_TYPES):
             return res
         return self._parse_results(CONFIG_CMD, res)
@@ -2368,7 +2377,7 @@ class AsyncSearchCommands(SearchCommands):
         if with_payloads:
             args.append(WITHPAYLOADS)
 
-        ret = await self.execute_command(*args)
+        ret = await self._execute_search_command(*args)
         if isinstance(ret, _PIPELINE_TYPES):
             return ret
         results = []

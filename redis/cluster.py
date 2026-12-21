@@ -2118,7 +2118,11 @@ class RedisCluster(
         if shard_hint:
             raise RedisClusterException("shard_hint is deprecated in cluster mode")
 
-        return ClusterPipeline(
+        return self._make_pipeline(ClusterPipeline, transaction)
+
+    def _make_pipeline(self, pipeline_class, transaction):
+        """Share cluster routing and retry settings with module pipelines."""
+        return pipeline_class(
             nodes_manager=self.nodes_manager,
             commands_parser=self.commands_parser,
             startup_nodes=self.nodes_manager.startup_nodes,
