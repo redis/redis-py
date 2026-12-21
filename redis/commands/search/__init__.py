@@ -96,7 +96,6 @@ class Search(SearchCommands):
         self.client = client
         self.index_name = index_name
         self.execute_command = client.execute_command
-        self._pipeline = client.pipeline
         self._init_module_callbacks()
 
     def pipeline(self, transaction=True, shard_hint=None):

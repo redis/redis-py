@@ -73,6 +73,8 @@ from redis.commands.metadata import (
     ResponsePolicy,
 )
 from redis.commands.policies import AsyncStaticPolicyResolver
+from redis.commands.search.aggregation import AggregateRequest
+from redis.commands.search.query import Query
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
 from redis.credentials import StreamingCredentialProvider
 from redis.event import (
@@ -11912,6 +11914,27 @@ class TestClusterConnectionErrorHandling:
 @pytest.mark.onlycluster
 class TestClusterPipeline:
     """Tests for the ClusterPipeline class."""
+
+    async def test_search_commands_are_queued(self, r: RedisCluster) -> None:
+        pipe = r.pipeline()
+        pipe.set("a", 1)
+        ft = pipe.ft("idx")
+        # ``profile`` and ``syndump`` queue synchronously on pipelines. Awaiting the
+        # pipeline they return would empty its queue.
+        queued = [
+            await ft.search(Query("foo")),
+            await ft.info(),
+            await ft.aliaslist(),
+            await ft.aggregate(AggregateRequest("*")),
+            ft.profile(Query("foo")),
+            await ft.spellcheck("foo"),
+            await ft.config_get("TIMEOUT"),
+            await ft.config_set("TIMEOUT", "100"),
+            ft.syndump(),
+            await ft.sugget("ac", "he"),
+        ]
+        assert all(res is pipe for res in queued)
+        assert len(pipe) == len(queued) + 1
 
     @pytest.mark.parametrize("dynamic_startup_nodes", [False, True])
     @pytest.mark.parametrize("use_default_node", [False, True])

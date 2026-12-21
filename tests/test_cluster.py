@@ -58,6 +58,8 @@ from redis.commands.metadata import (
     StaticMetadataResolver,
 )
 from redis.commands.policies import DynamicPolicyResolver, StaticPolicyResolver
+from redis.commands.search.aggregation import AggregateRequest
+from redis.commands.search.query import Query
 from redis.connection import (
     BlockingConnectionPool,
     Connection,
@@ -9972,6 +9974,25 @@ class TestClusterPipeline:
     """
     Tests for the ClusterPipeline class
     """
+
+    def test_search_commands_are_queued(self, r):
+        pipe = r.pipeline()
+        pipe.set("a", 1)
+        ft = pipe.ft("idx")
+        queued = [
+            ft.search(Query("foo")),
+            ft.info(),
+            ft.aliaslist(),
+            ft.aggregate(AggregateRequest("*")),
+            ft.profile(Query("foo")),
+            ft.spellcheck("foo"),
+            ft.config_get("TIMEOUT"),
+            ft.config_set("TIMEOUT", "100"),
+            ft.syndump(),
+            ft.sugget("ac", "he"),
+        ]
+        assert all(res is pipe for res in queued)
+        assert len(pipe) == len(queued) + 1
 
     def test_blocked_methods(self, r):
         """
