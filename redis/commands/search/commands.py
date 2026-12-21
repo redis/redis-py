@@ -192,6 +192,53 @@ class SearchCommands:
             self._parse_hybrid_search_resp3_unified
         )
 
+    def _get_pipeline_callbacks(self):
+        """Return the module callbacks for the pipeline that runs the commands."""
+        # Pipeline post-processing matches the pre-migration behavior:
+        # legacy mode returns raw pipeline responses like v8.0.0b1.  The
+        # default connection now uses RESP3 on the wire, so it gets a small
+        # adapter for the old raw RESP2 pipeline shape; explicit RESP3 keeps
+        # the previous native shape, with HYBRID's experimental normalizer.
+        # Only ``legacy_responses=False`` registers the unified parsers that
+        # post-process every response.
+        protocol = get_protocol_version(self.client)
+        if get_legacy_responses(self.client):
+            if protocol is None:
+                cmd_callbacks = self._RESP3_TO_RESP2_LEGACY_PIPELINE_CALLBACKS
+            elif check_protocol_version(protocol, 3):
+                cmd_callbacks = self._RESP3_MODULE_CALLBACKS
+            else:
+                cmd_callbacks = self._RESP2_LEGACY_PIPELINE_CALLBACKS
+        else:
+            if check_protocol_version(protocol, 3):
+                cmd_callbacks = self._RESP3_UNIFIED_MODULE_CALLBACKS
+            else:
+                cmd_callbacks = self._RESP2_UNIFIED_MODULE_CALLBACKS
+        cmd_callbacks = dict(cmd_callbacks)
+        # ``FT.CURSOR`` shares the AGGREGATE parser but isn't in the maps.
+        agg_cb = cmd_callbacks.get(AGGREGATE_CMD)
+        if agg_cb is not None:
+            cmd_callbacks[CURSOR_CMD] = agg_cb
+        return cmd_callbacks
+
+    def _register_pipeline_callbacks(self, pipe):
+        """Register the module callbacks on a core pipeline (``pipe.ft()``)."""
+
+        def skip_without_query(callback):
+            # A raw ``pipe.execute_command("FT.SEARCH", ...)`` has no ``query``.
+            def parse(res, **kwargs):
+                return callback(res, **kwargs) if "query" in kwargs else res
+
+            return parse
+
+        # Copy the callbacks first: the pipeline shares the dict of its client.
+        callbacks = dict(pipe.response_callbacks)
+        for cmd, cb in self._get_pipeline_callbacks().items():
+            if cmd in self._QUERY_REQUIRED_CMDS:
+                cb = skip_without_query(cb)
+            callbacks[cmd] = cb
+        pipe.response_callbacks = callbacks
+
     def _parse_results(self, cmd, res, **kwargs):
         if cmd in self._QUERY_REQUIRED_CMDS and "query" not in kwargs:
             return res
@@ -1391,7 +1438,7 @@ class SearchCommands:
         # embeddings), so always request raw bytes from the wire and let the
         # search-layer parsers decode per-field.  Mirrors ``hybrid_search``.
         options = {NEVER_DECODE: True}
-        if isinstance(self, Pipeline):
+        if isinstance(self.client, _PIPELINE_TYPES):
             options["query"] = query
             options["duration"] = 0
 
@@ -1533,7 +1580,7 @@ class SearchCommands:
         cmd += self.get_params_args(query_params)
 
         options = {}
-        if isinstance(self, Pipeline):
+        if isinstance(self.client, _PIPELINE_TYPES):
             options["query"] = query
             options["has_cursor"] = has_cursor
         raw = self.execute_command(*cmd, **options)
@@ -1616,7 +1663,7 @@ class SearchCommands:
         cmd = self._mk_profile_args(query, limited, query_params)
 
         options = {}
-        if isinstance(self, Pipeline):
+        if isinstance(self.client, _PIPELINE_TYPES):
             options["query"] = query
             options["duration"] = 0
         res = self.execute_command(*cmd, **options)
@@ -2069,7 +2116,7 @@ class AsyncSearchCommands(SearchCommands):
         # embeddings), so always request raw bytes from the wire and let the
         # search-layer parsers decode per-field.  Mirrors ``hybrid_search``.
         options = {NEVER_DECODE: True}
-        if isinstance(self, Pipeline):
+        if isinstance(self.client, _PIPELINE_TYPES):
             options["query"] = query
             options["duration"] = 0
 
@@ -2196,7 +2243,7 @@ class AsyncSearchCommands(SearchCommands):
         cmd += self.get_params_args(query_params)
 
         options = {}
-        if isinstance(self, Pipeline):
+        if isinstance(self.client, _PIPELINE_TYPES):
             options["query"] = query
             options["has_cursor"] = has_cursor
         raw = await self.execute_command(*cmd, **options)
