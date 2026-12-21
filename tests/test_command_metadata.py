@@ -2309,6 +2309,12 @@ class TestBlockTime:
             (("xread", b"block", b"500", b"STREAMS", b"s", b"$"), 0.5),
             (("XREAD", "block", 0, "STREAMS", "s", "$"), 0),
             (("XREADGROUP", "GROUP", "g", "c", "BLOCK", 1500, "STREAMS", "s"), 1.5),
+            (("TS.READ", "ts", "$", "BLOCK", 2000, 1), 2),
+            (
+                ("ts.read", b"ts", b"0", b"MAX_COUNT", b"10", b"block", b"500", b"5"),
+                0.5,
+            ),
+            (("TS.READ", "BLOCK", "$", "BLOCK", 0, 1), 0),
             (("WAIT", 1, 1500), 1.5),
             (("WAITAOF", 0, 1, 250), 0.25),
         ],
@@ -2337,6 +2343,10 @@ class TestBlockTime:
             ("XREAD", "BLOCK"),
             # Group and consumer names are not options, even when they read BLOCK.
             ("XREADGROUP", "GROUP", "BLOCK", "5", "STREAMS", "s", ">"),
+            # TS.READ blocks only with BLOCK, and its key is not an option.
+            ("TS.READ", "ts", "$"),
+            ("TS.READ", "ts", 0, "MAX_COUNT", 10),
+            ("TS.READ", "BLOCK", 5),
         ],
     )
     def test_no_block_time(self, args):

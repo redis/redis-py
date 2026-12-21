@@ -220,8 +220,8 @@ subcommands under their space-joined name (``"memory usage"``), which is the for
 # the client must not give up on the reply after ``socket_timeout`` alone (#2807).
 #
 # The position indexes the arguments after the command name, so -1 is the last one.
-# None stands for the value that follows the ``BLOCK`` token, which XREAD and XREADGROUP
-# carry only when they block.
+# None stands for the value that follows the ``BLOCK`` token, which XREAD, XREADGROUP
+# and TS.READ carry only when they block.
 #
 # The table is static and keyed by command name rather than hung off the ``is_blocking``
 # records above: those come from ``COMMAND INFO``, which is not always fetched, and no
@@ -241,6 +241,8 @@ _BLOCK_TIME_SPECS: dict[str, tuple[int | None, float]] = {
     "BZMPOP": (0, 1.0),
     "XREAD": (None, 0.001),
     "XREADGROUP": (None, 0.001),
+    # TS.READ key timestamp [BLOCK milliseconds min_count] [MAX_COUNT count]
+    "TS.READ": (None, 0.001),
     "WAIT": (-1, 0.001),
     "WAITAOF": (-1, 0.001),
 }
@@ -257,6 +259,14 @@ _BLOCK_TIME_ARGUMENTS: Mapping[str, tuple[int | None, float]] = MappingProxyType
         for name, spec in _BLOCK_TIME_SPECS.items()
         for spelling in (name, name.lower())
     }
+)
+
+
+# How many arguments come before the options of a command whose block time follows a
+# ``BLOCK`` token. TS.READ starts with a key and a timestamp, and a key named ``BLOCK``
+# must not be taken for the option.
+_BLOCK_OPTION_OFFSETS: Mapping[str, int] = MappingProxyType(
+    {spelling: 2 for spelling in ("TS.READ", "ts.read")}
 )
 
 
@@ -290,7 +300,7 @@ def _block_time_seconds(args: tuple) -> float | None:
         # Scan the options up to STREAMS, past XREADGROUP's group and consumer
         # names, so a name that reads ``BLOCK`` is not taken for the option.
         value = None
-        index = 1
+        index = 1 + _BLOCK_OPTION_OFFSETS.get(args[0], 0)
         while index < len(args) - 1:
             token = _upper_token(args[index])
             if token == "STREAMS":
