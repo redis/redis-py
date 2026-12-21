@@ -37,16 +37,23 @@ def _search_pipeline(client):
     return client.ft().pipeline(transaction=False)
 
 
-async def _run(is_async, reply, queue, make_pipeline=_core_pipeline, **kwargs):
-    """Queue one command on a pipeline and return its result."""
+def _mock_client(is_async, replies, **kwargs):
+    """Return a client whose connection reads ``replies`` in order."""
     client = (AsyncRedis if is_async else Redis)(**kwargs)
     mock_type = AsyncMock if is_async else MagicMock
     conn = MagicMock(_resp2_fallback=False)
     conn.retry.call_with_retry = lambda do, *args, **kwargs: do()
+    conn.send_command = mock_type()
     conn.send_packed_command = mock_type()
-    conn.read_response = mock_type(return_value=reply)
+    conn.read_response = mock_type(side_effect=replies)
     client.connection_pool.get_connection = mock_type(return_value=conn)
     client.connection_pool.release = mock_type()
+    return client
+
+
+async def _run(is_async, reply, queue, make_pipeline=_core_pipeline, **kwargs):
+    """Queue one command on a pipeline and return its result."""
+    client = _mock_client(is_async, [reply], **kwargs)
     client_callbacks = dict(client.response_callbacks)
 
     pipe = make_pipeline(client)
@@ -103,13 +110,76 @@ class TestSearchOnCorePipeline:
         assert result.rows == [[b"title", b"hello"]]
 
     @pytest.mark.parametrize("legacy_responses", [True, False])
+    @pytest.mark.parametrize(
+        "protocol, reply", [(2, RESP2_REPLY), (3, RESP3_REPLY), (None, RESP3_REPLY)]
+    )
+    async def test_watched_search_is_parsed_once(
+        self, is_async, protocol, reply, legacy_responses
+    ):
+        """Commands between WATCH and MULTI run at once, not in ``execute()``."""
+        kwargs = {} if protocol is None else {"protocol": protocol}
+        client = _mock_client(
+            is_async,
+            [b"OK", reply, b"OK"],
+            legacy_responses=legacy_responses,
+            **kwargs,
+        )
+        pipe = client.pipeline()
+        if is_async:
+            async with pipe:
+                await pipe.watch("key")
+                result = await _search(pipe)
+        else:
+            with pipe:
+                pipe.watch("key")
+                result = _search(pipe)
+
+        if protocol == 3 and legacy_responses:
+            assert result["total_results"] == 1
+            assert result["results"][0]["id"] == "doc:1"
+        else:
+            assert isinstance(result, Result)
+            assert result.total == 1
+            assert result.docs[0].title == "hello"
+
+    async def test_core_callbacks_stay_case_insensitive(self, is_async):
+        def queue(pipe):
+            pipe.ft()
+            return pipe.execute_command("set", "key", "value")
+
+        assert await _run(is_async, b"OK", queue) is True
+
+    @pytest.mark.parametrize("make_pipeline", [_core_pipeline, _search_pipeline])
+    @pytest.mark.parametrize("protocol", [2, 3])
+    @pytest.mark.filterwarnings("ignore:Call to deprecated config_set")
+    async def test_config_set_reply_is_not_parsed_as_config_get(
+        self, is_async, protocol, make_pipeline
+    ):
+        def queue(pipe):
+            search = pipe if make_pipeline is _search_pipeline else pipe.ft()
+            return search.config_set("TIMEOUT", "100")
+
+        result = await _run(
+            is_async,
+            b"OK",
+            queue,
+            make_pipeline,
+            protocol=protocol,
+            legacy_responses=False,
+        )
+        assert result == b"OK"
+
+    @pytest.mark.parametrize(
+        "command", [("FT.SEARCH", "idx", "hello"), ("FT.INFO", "idx")]
+    )
+    @pytest.mark.parametrize("legacy_responses", [True, False])
     @pytest.mark.parametrize("protocol, reply", [(2, RESP2_REPLY), (3, RESP3_REPLY)])
     async def test_raw_command_stays_raw(
-        self, is_async, protocol, reply, legacy_responses
+        self, is_async, protocol, reply, legacy_responses, command
     ):
         def queue(pipe):
             pipe.ft()
-            return pipe.execute_command("FT.SEARCH", "idx", "hello")
+            return pipe.execute_command(*command)
 
         result = await _run(
             is_async,

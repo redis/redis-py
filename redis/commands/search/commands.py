@@ -86,6 +86,9 @@ WITHPAYLOADS = "WITHPAYLOADS"
 # ``execute_command`` returns the pipeline itself when a command is queued.
 _PIPELINE_TYPES = (Pipeline, AsyncioPipeline)
 
+# Marks the commands that ``pipeline().ft()`` queued on a core pipeline.
+_QUEUED_BY_MODULE = "_queued_by_search_module"
+
 
 class SearchCommands:
     """Search commands."""
@@ -222,21 +225,33 @@ class SearchCommands:
         return cmd_callbacks
 
     def _register_pipeline_callbacks(self, pipe):
-        """Register the module callbacks on a core pipeline (``pipe.ft()``)."""
+        """Register the module callbacks on a core pipeline (``pipe.ft()``).
 
-        def skip_without_query(callback):
-            # A raw ``pipe.execute_command("FT.SEARCH", ...)`` has no ``query``.
-            def parse(res, **kwargs):
-                return callback(res, **kwargs) if "query" in kwargs else res
+        A callback only parses the reply of a command that this module queued.
+        A command between WATCH and MULTI runs at once, so its own method parses
+        the reply. A raw ``pipe.execute_command("FT.SEARCH", ...)`` stays raw.
+        """
+
+        def execute_command(*args, **options):
+            if pipe.explicit_transaction or not pipe.watching:
+                options[_QUEUED_BY_MODULE] = True
+            return pipe.execute_command(*args, **options)
+
+        def queued_only(cmd, callback):
+            def parse(res, **options):
+                if not options.pop(_QUEUED_BY_MODULE, False):
+                    return res
+                if cmd in self._QUERY_REQUIRED_CMDS and "query" not in options:
+                    return res
+                return callback(res, **options)
 
             return parse
 
+        self.execute_command = execute_command
         # Copy the callbacks first: the pipeline shares the dict of its client.
-        callbacks = dict(pipe.response_callbacks)
+        callbacks = pipe.response_callbacks.copy()
         for cmd, cb in self._get_pipeline_callbacks().items():
-            if cmd in self._QUERY_REQUIRED_CMDS:
-                cb = skip_without_query(cb)
-            callbacks[cmd] = cb
+            callbacks[cmd] = queued_only(cmd, cb)
         pipe.response_callbacks = callbacks
 
     def _parse_results(self, cmd, res, **kwargs):
@@ -551,6 +566,9 @@ class SearchCommands:
     def _parse_config_get_unified(self, res, **kwargs):
         if not res:
             return {}
+        if not isinstance(res, list):
+            # FT.CONFIG SET shares this pipeline callback and replies with OK.
+            return res
         return {str_if_bytes(kvs[0]): str_if_bytes(kvs[1]) for kvs in res}
 
     def _parse_syndump_unified(self, res, **kwargs):
@@ -1047,6 +1065,9 @@ class SearchCommands:
         """Parse RESP3 FT.CONFIG GET response, normalising bytes to strings."""
         if not res:
             return {}
+        if not isinstance(res, dict):
+            # FT.CONFIG SET shares this pipeline callback and replies with OK.
+            return res
         return {str_if_bytes(k): str_if_bytes(v) for k, v in res.items()}
 
     def _parse_config_get_resp3_to_legacy(self, res, **kwargs):
