@@ -185,6 +185,40 @@ class TestEventDispatcher:
         await dispatcher.dispatch_async(_Evt())
         assert later_calls == 1
 
+    def test_register_listeners_preserves_order_and_identity(self):
+        class _Evt:
+            pass
+
+        calls = []
+
+        class UnhashableListener(EventListenerInterface):
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+
+            def __eq__(self, other: object) -> bool:
+                return isinstance(other, UnhashableListener) and self.tag == other.tag
+
+            def listen(self, event: object) -> None:
+                calls.append(self.tag)
+
+        first = UnhashableListener("first")
+        second = UnhashableListener("second")
+        same_tag = UnhashableListener("first")
+
+        dispatcher = EventDispatcher()
+        source_list = [first]
+        dispatcher.register_listeners({_Evt: source_list})
+
+        # Mutating caller's list must not mutate dispatcher internals.
+        source_list.append(UnhashableListener("leaked"))
+
+        # Registering again must accept unhashable listeners, preserve order,
+        # deduplicate by identity, and not drop distinct objects equal under __eq__.
+        dispatcher.register_listeners({_Evt: [first, second, same_tag]})
+        dispatcher.dispatch(_Evt())
+
+        assert calls == ["first", "second", "first"]
+
 
 @pytest.mark.fixed_client
 class TestRegisterReAuthForPooledConnections:

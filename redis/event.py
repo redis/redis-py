@@ -199,16 +199,14 @@ class EventDispatcher(EventDispatcherInterface):
         ],
     ):
         with self._lock:
-            for event_type in mappings:
-                if event_type in self._event_listeners_mapping:
-                    self._event_listeners_mapping[event_type] = list(
-                        set(
-                            self._event_listeners_mapping[event_type]
-                            + mappings[event_type]
-                        )
-                    )
-                else:
-                    self._event_listeners_mapping[event_type] = mappings[event_type]
+            for event_type, listeners in mappings.items():
+                current = list(self._event_listeners_mapping.get(event_type, ()))
+                for listener in listeners:
+                    # Deduplicate by identity to match unregister_listeners and
+                    # avoid requiring hashable listeners or relying on __eq__.
+                    if all(existing is not listener for existing in current):
+                        current.append(listener)
+                self._event_listeners_mapping[event_type] = current
 
     def unregister_listeners(
         self,
