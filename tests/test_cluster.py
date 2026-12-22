@@ -1486,6 +1486,18 @@ class TestRedisClusterObjMocked:
         assert connection.ssl_validate_ocsp_stapled is True
         assert connection.ssl_ocsp_expected_cert == "expected-cert"
 
+    def test_health_check_interval_reaches_node_connections(self):
+        """
+        The option used to be dropped by cleanup_kwargs without an error, so
+        the connections of the nodes never ran a health check
+        """
+        cluster = get_mocked_redis_client(
+            host=default_host, port=default_port, health_check_interval=30
+        )
+        node = cluster.get_node(host=default_host, port=default_port)
+        connection = node.redis_connection.connection_pool.make_connection()
+        assert connection.health_check_interval == 30
+
     def test_host_port_startup_node(self):
         """
         Test that it is possible to use host & port arguments as startup node
