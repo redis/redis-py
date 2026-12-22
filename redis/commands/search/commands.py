@@ -125,7 +125,7 @@ class _PipelineCallbacks(CaseInsensitiveDict):
             parser_options = options.pop(_QUEUED_BY_MODULE, None)
             if module_callback is not None and parser_options is not None:
                 return module_callback(res, **options, **parser_options)
-            return callback(res, **options) if callback else res
+            return callback(res, **options) if callback is not None else res
 
         return parse
 

@@ -274,6 +274,41 @@ class TestSearchOnCorePipeline:
 
         assert await _run(is_async, [], queue, legacy_responses=False) == "parsed"
 
+    @pytest.mark.parametrize("set_after", [False, True], ids=["before", "after"])
+    async def test_falsy_callback_is_invoked(self, is_async, set_after):
+        class FalsyCallback:
+            def __len__(self):
+                return 0
+
+            def __call__(self, res):
+                return "parsed"
+
+        callback = FalsyCallback()
+        if set_after:
+
+            def queue(pipe):
+                queued = pipe.ft().info()
+                pipe.set_response_callback("FT.INFO", callback)
+                return queued
+
+            callbacks = None
+        else:
+
+            def queue(pipe):
+                pipe.ft()
+                return pipe.execute_command("FT.INFO", "idx")
+
+            callbacks = {"FT.INFO": callback}
+
+        result = await _run(
+            is_async,
+            [],
+            queue,
+            callbacks=callbacks,
+            legacy_responses=False,
+        )
+        assert result == "parsed"
+
     async def test_repeated_ft_calls_do_not_nest_callbacks(self, is_async):
         def queue(pipe):
             for _ in range(sys.getrecursionlimit()):
