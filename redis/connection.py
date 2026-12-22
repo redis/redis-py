@@ -2419,6 +2419,41 @@ def _is_reset_command(args) -> bool:
     return len(args) == 1 and _cache_owned_command(args) == "RESET"
 
 
+def _hello_protocol(args) -> int | None:
+    """
+    The protocol version a ``HELLO`` command in ``args`` switches to.
+
+    Matches the spellings ``pack_command`` accepts, like
+    ``_cache_owned_command``: ``"HELLO 3"`` as one argument or
+    ``"HELLO"``, ``3`` as two, in any case, padded with whitespace or
+    not. ``None`` for any other command, and for a ``HELLO`` whose
+    version the server would reject.
+    """
+    command = args[0]
+    if isinstance(command, (bytearray, memoryview)):
+        command = bytes(command)
+    if not isinstance(command, (str, bytes)):
+        return None
+    words = str_if_bytes(command).upper().split()
+    if not words or words[0] != "HELLO":
+        return None
+    if len(words) > 1:
+        version = words[1]
+    elif len(args) > 1:
+        version = args[1]
+        if isinstance(version, (bytearray, memoryview)):
+            version = bytes(version)
+        if isinstance(version, bytes):
+            version = str_if_bytes(version)
+    else:
+        return None
+    if version in (2, "2"):
+        return 2
+    if version in (3, "3"):
+        return 3
+    return None
+
+
 _IMMUTABLE_TYPES = (bytes, str, int, float, bool, type(None))
 
 

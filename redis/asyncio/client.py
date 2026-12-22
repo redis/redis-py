@@ -76,7 +76,7 @@ from redis.commands import (
 )
 from redis.commands.helpers import parse_pubsub_subscriptions, pubsub_subscription_args
 from redis.commands.metadata import _BLOCK_TIME_ARGUMENTS, _block_time_seconds
-from redis.connection import _is_reset_command
+from redis.connection import _hello_protocol, _is_reset_command
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
 from redis.driver_info import DriverInfo, resolve_driver_info
 from redis.event import (
@@ -1123,9 +1123,17 @@ class Redis(
         command_name: Union[str, bytes],
         *,
         _block_time: float | None = None,
+        _resp2_wire: bool | None = None,
         **options,
     ):
-        """Parses a response from the Redis server"""
+        """Parses a response from the Redis server
+
+        ``_resp2_wire`` says which wire protocol this reply arrived in when
+        it differs from the connection's negotiated one, as it does for a
+        command queued after ``RESET`` in a pipeline. ``None`` follows the
+        connection, ``True`` selects the RESP2 response callback and
+        ``False`` the configured one.
+        """
         try:
             if NEVER_DECODE in options:
                 response = await connection.read_response(disable_decoding=True)
@@ -1149,9 +1157,12 @@ class Redis(
         # Remove keys entry, it needs only for cache.
         options.pop("keys", None)
 
-        if connection._resp2_fallback:
+        if _resp2_wire or (_resp2_wire is None and connection._resp2_fallback):
             callback = _get_response_callback(
-                self.response_callbacks, command_name, connection
+                self.response_callbacks,
+                command_name,
+                connection,
+                resp2_wire=bool(_resp2_wire),
             )
         else:
             callback = self.response_callbacks.get(command_name)
@@ -2453,21 +2464,29 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         if raise_on_error:
             self.raise_first_error(commands, response)
 
-        # We have to run response callbacks manually
+        # We have to run response callbacks manually. A RESET that
+        # succeeded inside the transaction switched the connection to
+        # RESP2, so the replies after it in the EXEC array are
+        # RESP2-shaped and take the RESP2 callbacks, until a HELLO 3
+        # switches the wire protocol back.
         data = []
+        resp2_wire = None
         for i, (r, cmd) in enumerate(zip(response, commands)):
             if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
                 await asyncio.sleep(0)
+            args, options = cmd
             if not isinstance(r, Exception):
-                args, options = cmd
                 command_name = args[0]
 
                 # Remove keys entry, it needs only for cache.
                 options.pop("keys", None)
 
-                if connection._resp2_fallback:
+                if resp2_wire or (resp2_wire is None and connection._resp2_fallback):
                     callback = _get_response_callback(
-                        self.response_callbacks, command_name, connection
+                        self.response_callbacks,
+                        command_name,
+                        connection,
+                        resp2_wire=bool(resp2_wire),
                     )
                 else:
                     callback = self.response_callbacks.get(command_name)
@@ -2475,6 +2494,11 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                     r = callback(r, **options)
                     if inspect.isawaitable(r):
                         r = await r
+                if EMPTY_RESPONSE not in options:
+                    if _is_reset_command(args):
+                        resp2_wire = True
+                    elif resp2_wire and _hello_protocol(args) == 3:
+                        resp2_wire = False
             data.append(r)
         return data
 
@@ -2509,19 +2533,33 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         # An auth error keeps the socket, so the rest of the batch is read
         # before it is raised
         auth_error = None
+        # A RESET that succeeds inside the batch switches the connection
+        # to RESP2, so the replies after it are RESP2-shaped and take the
+        # RESP2 callbacks, until a HELLO 3 switches the wire protocol
+        # back. The re-handshake after the batch restores the configured
+        # protocol for the next use of the connection.
+        resp2_wire = None
         try:
             for i, (args, options) in enumerate(commands):
                 if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
                     await asyncio.sleep(0)
+                empty_response = EMPTY_RESPONSE in options
                 try:
-                    response.append(
-                        await self.parse_response(connection, args[0], **options)
+                    result = await self.parse_response(
+                        connection, args[0], _resp2_wire=resp2_wire, **options
                     )
                 except ResponseError as e:
                     response.append(e)
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
+                else:
+                    response.append(result)
+                    if not empty_response:
+                        if _is_reset_command(args):
+                            resp2_wire = True
+                        elif resp2_wire and _hello_protocol(args) == 3:
+                            resp2_wire = False
         except BaseException:
             # A response callback raised, or the task was cancelled at the yield,
             # so the replies of the rest of the batch are still on the socket.

@@ -3014,6 +3014,136 @@ class TestResetRehandshake:
         assert sent[-1] == ("SELECT", 2)
         assert pool._available_connections == [conn]
 
+    @pytest.mark.parametrize(
+        "protocol,legacy_responses,reset_reply",
+        [
+            (3, False, "RESET"),
+            (3, True, b"RESET"),
+            (None, False, "RESET"),
+            (None, True, "RESET"),
+        ],
+    )
+    async def test_pipeline_replies_after_reset_use_resp2_callbacks(
+        self, protocol, legacy_responses, reset_reply
+    ):
+        # RESET switches the connection to RESP2, so the HGETALL replies
+        # after it in the same batch arrive as flat lists even though the
+        # client's callback table is the RESP3 one. They must still come
+        # back as dicts, in unified mode exactly as on RESP3.
+        replies = iter(
+            [
+                {b"field": b"before"},
+                b"RESET",
+                [b"field", b"after"],
+                [b"field", b"again"],
+                {b"proto": 3},
+                b"OK",
+                b"OK",
+                b"OK",
+            ]
+        )
+        client, conn, pool, sent = self._client(
+            replies=replies,
+            db=2,
+            protocol=protocol,
+            legacy_responses=legacy_responses,
+        )
+        conn.send_packed_command = mock.AsyncMock()
+
+        pipe = client.pipeline(transaction=False)
+        pipe.hgetall("key")
+        pipe.execute_command("RESET")
+        pipe.hgetall("key")
+        pipe.hgetall("key")
+
+        assert await pipe.execute() == [
+            {b"field": b"before"},
+            reset_reply,
+            {b"field": b"after"},
+            {b"field": b"again"},
+        ]
+        assert pool._available_connections == [conn]
+
+    async def test_transaction_replies_after_reset_use_resp2_callbacks(self):
+        replies = iter(
+            [
+                b"OK",
+                b"QUEUED",
+                b"QUEUED",
+                b"QUEUED",
+                [b"RESET", [b"field", b"after"], [b"field", b"again"]],
+                {b"proto": 3},
+                b"OK",
+                b"OK",
+                b"OK",
+            ]
+        )
+        client, conn, pool, sent = self._client(
+            replies=replies, db=2, protocol=3, legacy_responses=False
+        )
+        conn.send_packed_command = mock.AsyncMock()
+
+        pipe = client.pipeline(transaction=True)
+        pipe.execute_command("RESET")
+        pipe.hgetall("key")
+        pipe.hgetall("key")
+
+        assert await pipe.execute() == [
+            "RESET",
+            {b"field": b"after"},
+            {b"field": b"again"},
+        ]
+
+    async def test_pipeline_hello3_after_reset_restores_resp3_callbacks(self):
+        replies = iter(
+            [
+                b"RESET",
+                [b"field", b"resp2"],
+                {b"proto": 3},
+                {b"field": b"resp3"},
+                {b"proto": 3},
+                b"OK",
+                b"OK",
+                b"OK",
+            ]
+        )
+        client, conn, pool, sent = self._client(
+            replies=replies, db=2, protocol=3, legacy_responses=False
+        )
+        conn.send_packed_command = mock.AsyncMock()
+
+        pipe = client.pipeline(transaction=False)
+        pipe.execute_command("RESET")
+        pipe.hgetall("key")
+        pipe.execute_command("HELLO", 3)
+        pipe.hgetall("key")
+
+        assert await pipe.execute() == [
+            "RESET",
+            {b"field": b"resp2"},
+            {b"proto": 3},
+            {b"field": b"resp3"},
+        ]
+
+    async def test_pipeline_failed_reset_keeps_resp3_callbacks(self):
+        error = ResponseError("ERR unknown command 'RESET'")
+        client, conn, pool, sent = self._client(
+            db=2, protocol=3, legacy_responses=False
+        )
+        conn.read_response = mock.AsyncMock(side_effect=[error, {b"field": b"value"}])
+        conn.send_packed_command = mock.AsyncMock()
+
+        pipe = client.pipeline(transaction=False)
+        pipe.execute_command("RESET")
+        pipe.hgetall("key")
+
+        assert await pipe.execute(raise_on_error=False) == [
+            error,
+            {b"field": b"value"},
+        ]
+        # Nothing was reset, so no re-handshake ran
+        assert sent == []
+
     async def test_handshake_failure_after_reset_is_not_silently_reusable(self):
         client, conn, pool, sent = self._client(db=2, protocol=3)
         conn.retry = Retry(NoBackoff(), 0)

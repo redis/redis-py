@@ -59,6 +59,7 @@ from redis.connection import (
     ConnectionPool,
     SSLConnection,
     UnixDomainSocketConnection,
+    _hello_protocol,
     _is_reset_command,
 )
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
@@ -1098,8 +1099,17 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 if not self.connection:
                     pool.release(conn)
 
-    def parse_response(self, connection, command_name, *, _block_time=None, **options):
-        """Parses a response from the Redis server"""
+    def parse_response(
+        self, connection, command_name, *, _block_time=None, _resp2_wire=None, **options
+    ):
+        """Parses a response from the Redis server
+
+        ``_resp2_wire`` says which wire protocol this reply arrived in when
+        it differs from the connection's negotiated one, as it does for a
+        command queued after ``RESET`` in a pipeline. ``None`` follows the
+        connection, ``True`` selects the RESP2 response callback and
+        ``False`` the configured one.
+        """
         try:
             if NEVER_DECODE in options:
                 response = connection.read_response(disable_decoding=True)
@@ -1123,9 +1133,12 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         # Remove keys entry, it needs only for cache.
         options.pop("keys", None)
 
-        if connection._resp2_fallback:
+        if _resp2_wire or (_resp2_wire is None and connection._resp2_fallback):
             callback = _get_response_callback(
-                self.response_callbacks, command_name, connection
+                self.response_callbacks,
+                command_name,
+                connection,
+                resp2_wire=bool(_resp2_wire),
             )
         else:
             callback = self.response_callbacks.get(command_name)
@@ -2412,22 +2425,35 @@ class Pipeline(Redis):
         if raise_on_error:
             self.raise_first_error(commands, response)
 
-        # We have to run response callbacks manually
+        # We have to run response callbacks manually. A RESET that
+        # succeeded inside the transaction switched the connection to
+        # RESP2, so the replies after it in the EXEC array are
+        # RESP2-shaped and take the RESP2 callbacks, until a HELLO 3
+        # switches the wire protocol back.
         data = []
+        resp2_wire = None
         for r, cmd in zip(response, commands):
+            args, options = cmd
             if not isinstance(r, Exception):
-                args, options = cmd
                 # Remove keys entry, it needs only for cache.
                 options.pop("keys", None)
                 command_name = args[0]
-                if connection._resp2_fallback:
+                if resp2_wire or (resp2_wire is None and connection._resp2_fallback):
                     callback = _get_response_callback(
-                        self.response_callbacks, command_name, connection
+                        self.response_callbacks,
+                        command_name,
+                        connection,
+                        resp2_wire=bool(resp2_wire),
                     )
                 else:
                     callback = self.response_callbacks.get(command_name)
                 if callback is not None:
                     r = callback(r, **options)
+                if EMPTY_RESPONSE not in options:
+                    if _is_reset_command(args):
+                        resp2_wire = True
+                    elif resp2_wire and _hello_protocol(args) == 3:
+                        resp2_wire = False
             data.append(r)
 
         return data
@@ -2456,17 +2482,31 @@ class Pipeline(Redis):
         # An auth error keeps the socket, so the rest of the batch is read
         # before it is raised
         auth_error = None
+        # A RESET that succeeds inside the batch switches the connection
+        # to RESP2, so the replies after it are RESP2-shaped and take the
+        # RESP2 callbacks, until a HELLO 3 switches the wire protocol
+        # back. The re-handshake after the batch restores the configured
+        # protocol for the next use of the connection.
+        resp2_wire = None
         try:
             for args, options in commands:
+                empty_response = EMPTY_RESPONSE in options
                 try:
-                    responses.append(
-                        self.parse_response(connection, args[0], **options)
+                    response = self.parse_response(
+                        connection, args[0], _resp2_wire=resp2_wire, **options
                     )
                 except ResponseError as e:
                     responses.append(e)
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
+                else:
+                    responses.append(response)
+                    if not empty_response:
+                        if _is_reset_command(args):
+                            resp2_wire = True
+                        elif resp2_wire and _hello_protocol(args) == 3:
+                            resp2_wire = False
         except BaseException:
             # A response callback raised, so the replies of the rest of the batch
             # are still on the socket. Drop the connection rather than hand them to
