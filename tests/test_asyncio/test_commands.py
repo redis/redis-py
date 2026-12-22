@@ -3456,6 +3456,20 @@ class TestRedisCommands:
         ):
             assert field in info
 
+    @pytest.mark.fixed_client
+    @skip_if_server_version_lt("8.7.2")
+    @pytest.mark.parametrize("protocol", [2, 3])
+    async def test_arinfo_full_unified_responses(self, create_redis, protocol):
+        r = await create_redis(protocol=protocol, legacy_responses=False)
+        await r.delete("a")
+        await r.armset("a", {0: "x", 1: "y", 5000: "z"})
+        info = await r.arinfo("a", full=True)
+        assert info["count"] == 3
+        assert type(info["count"]) is int
+        assert info["avg-sparse-size"] > 0
+        for field in ("avg-dense-size", "avg-dense-fill", "avg-sparse-size"):
+            assert type(info[field]) is float
+
     @skip_if_server_version_lt("8.7.2")
     async def test_arinfo_missing_key_raises(self, r: redis.Redis):
         with pytest.raises(redis.ResponseError):

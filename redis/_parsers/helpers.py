@@ -902,6 +902,24 @@ def parse_arinfo(response, **options):
     return {str_if_bytes(k): v for k, v in response.items()}
 
 
+def parse_arinfo_unified(response, **options):
+    """RESP2-wire ARINFO -> unified ``dict``.
+
+    With ``FULL`` the RESP2 reply holds the slice averages, such as
+    ``avg-dense-fill``, as bulk strings, while RESP3 sends doubles. Convert
+    them to ``float`` so both wires give the same values; the integer
+    replies, and any string that isn't a number, are left as they are.
+    """
+    info = parse_arinfo(response, **options)
+    for key, value in info.items():
+        if isinstance(value, (bytes, str)):
+            try:
+                info[key] = float(value)
+            except ValueError:
+                pass
+    return info
+
+
 def parse_xinfo_stream(response, **options):
     if isinstance(response, list):
         data = pairs_to_dict(response, decode_keys=True)

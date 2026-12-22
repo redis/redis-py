@@ -4279,6 +4279,20 @@ class TestRedisCommands:
         ):
             assert field in info
 
+    @pytest.mark.fixed_client
+    @skip_if_server_version_lt("8.7.2")
+    @pytest.mark.parametrize("protocol", [2, 3])
+    def test_arinfo_full_unified_responses(self, request, protocol):
+        r = _get_client(redis.Redis, request, protocol=protocol, legacy_responses=False)
+        r.delete("a")
+        r.armset("a", {0: "x", 1: "y", 5000: "z"})
+        info = r.arinfo("a", full=True)
+        assert info["count"] == 3
+        assert type(info["count"]) is int
+        assert info["avg-sparse-size"] > 0
+        for field in ("avg-dense-size", "avg-dense-fill", "avg-sparse-size"):
+            assert type(info[field]) is float
+
     @skip_if_server_version_lt("8.7.2")
     def test_arinfo_missing_key_raises(self, r):
         with pytest.raises(redis.ResponseError):
