@@ -706,6 +706,7 @@ class Redis(
         lock_class: Optional[Type[Lock]] = None,
         thread_local: bool = True,
         raise_on_release_error: bool = True,
+        task_local: bool = False,
     ) -> Lock:
         """
         Return a new Lock object using key ``name`` that mimics
@@ -763,7 +764,15 @@ class Redis(
         local storage isn't disabled in this case, the worker thread won't see
         the token set by the thread that acquired the lock. Our assumption
         is that these cases aren't common and as such default to using
-        thread local storage."""
+        thread local storage.
+
+        ``task_local`` isolates the lock token per asyncio task. The default is
+        False, which keeps thread-local ownership: tasks on the same thread
+        share the token, so a caller can release a lock acquired inside
+        ``asyncio.wait_for()``. Set ``task_local=True`` to give each task its
+        own token. Child tasks do not inherit ownership. ``task_local=True``
+        cannot be combined with ``thread_local=False``.
+        """
         if lock_class is None:
             lock_class = Lock
         return lock_class(
@@ -775,6 +784,7 @@ class Redis(
             blocking_timeout=blocking_timeout,
             thread_local=thread_local,
             raise_on_release_error=raise_on_release_error,
+            task_local=task_local,
         )
 
     def pubsub(self, **kwargs) -> "PubSub":

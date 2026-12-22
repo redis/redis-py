@@ -261,7 +261,80 @@ class TestLock:
         # even though we errored, the token is still cleared
         assert lock.local.token is None
 
-    async def test_release_does_not_clear_another_acquirers_token(self, r, monkeypatch):
+    async def test_default_lock_wait_for_acquire_releases_in_caller(self, r):
+        lock = self.get_lock(r, "foo")
+        assert await asyncio.wait_for(lock.acquire(), 1)
+        await lock.release()
+        assert not await lock.locked()
+
+        lock = self.get_lock(r, "foo")
+        # Python 3.11 wait_for() acquires in a helper task. Drive that path
+        # so the default remains releasable on later versions too.
+        assert await asyncio.wait_for(asyncio.create_task(lock.acquire()), 1)
+        await lock.release()
+        assert not await lock.locked()
+
+    async def test_task_local_rejects_thread_local_false(self, r):
+        with pytest.raises(ValueError, match="task_local=True cannot be combined"):
+            self.get_lock(r, "foo", thread_local=False, task_local=True)
+
+    async def test_expired_task_cannot_release_new_owners_lock(self, r):
+        lock = self.get_lock(r, "foo", timeout=30, task_local=True)
+        acquired = asyncio.Event()
+        replaced = asyncio.Event()
+
+        async def first_owner():
+            assert await lock.acquire(blocking=False)
+            acquired.set()
+            await replaced.wait()
+            assert not await lock.owned()
+            with pytest.raises(LockNotOwnedError):
+                await lock.extend(10)
+            with pytest.raises(LockNotOwnedError):
+                await lock.reacquire()
+            with pytest.raises(LockNotOwnedError):
+                await lock.release()
+            assert lock.local.token is None
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(first_owner())
+            await acquired.wait()
+            # Expire the first lease deterministically, without a timing race.
+            assert await r.pexpire("foo", 0)
+            assert await lock.acquire(blocking=False)
+            assert await lock.extend(10)
+            replaced.set()
+
+        assert await lock.owned()
+        await lock.release()
+
+    async def test_child_task_does_not_inherit_lock_ownership(self, r):
+        lock = self.get_lock(r, "foo", timeout=30, task_local=True)
+
+        async def child():
+            assert not await lock.owned()
+            with pytest.raises(LockError):
+                await lock.extend(10)
+            with pytest.raises(LockError):
+                await lock.reacquire()
+            with pytest.raises(LockError):
+                await lock.release()
+
+        async with lock:
+            await asyncio.create_task(child())
+            assert await lock.owned()
+
+    async def test_explicit_cross_task_release(self, r):
+        lock = self.get_lock(r, "foo", thread_local=False)
+        assert await lock.acquire(blocking=False)
+        await asyncio.create_task(lock.release())
+        assert lock.local.token is None
+        assert not await lock.locked()
+
+    @pytest.mark.parametrize("thread_local", [True, False])
+    async def test_release_does_not_clear_another_acquirers_token(
+        self, r, monkeypatch, thread_local
+    ):
         """
         release() must only clear the token if it is still ours.
 
@@ -270,7 +343,7 @@ class TestLock:
         do_release() and the clear. Clearing unconditionally leaves that new
         owner holding a lock it cannot release.
         """
-        lock = self.get_lock(r, "foo")
+        lock = self.get_lock(r, "foo", thread_local=thread_local)
         await lock.acquire(blocking=False)
 
         async def steal(expected_token):

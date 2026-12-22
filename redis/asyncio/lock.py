@@ -2,8 +2,10 @@ import asyncio
 import logging
 import threading
 import uuid
+from asyncio import Task, current_task
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Awaitable, Literal, Optional, Union
+from weakref import WeakKeyDictionary
 
 from redis.exceptions import LockError, LockNotOwnedError
 from redis.typing import Number
@@ -12,6 +14,36 @@ if TYPE_CHECKING:
     from redis.asyncio import Redis, RedisCluster
 
 logger = logging.getLogger(__name__)
+
+
+class _TaskLocal(threading.local):
+    """Isolate tokens without keeping tasks alive after they exit."""
+
+    def __init__(self) -> None:
+        self._tokens: WeakKeyDictionary[Task | threading.Thread, bytes] = (
+            WeakKeyDictionary()
+        )
+
+    @staticmethod
+    def _owner() -> Task | threading.Thread:
+        # Preserve thread-local access outside a running task.
+        try:
+            task = current_task()
+        except RuntimeError:
+            task = None
+        return task if task is not None else threading.current_thread()
+
+    @property
+    def token(self) -> bytes | None:
+        return self._tokens.get(self._owner())
+
+    @token.setter
+    def token(self, value: bytes | None) -> None:
+        owner = self._owner()
+        if value is None:
+            self._tokens.pop(owner, None)
+        else:
+            self._tokens[owner] = value
 
 
 class Lock:
@@ -94,6 +126,7 @@ class Lock:
         blocking_timeout: Optional[Number] = None,
         thread_local: bool = True,
         raise_on_release_error: bool = True,
+        task_local: bool = False,
     ):
         """
         Create a new Lock instance named ``name`` using the Redis client
@@ -149,6 +182,13 @@ class Lock:
         the token set by the thread that acquired the lock. Our assumption
         is that these cases aren't common and as such default to using
         thread local storage.
+
+        ``task_local`` isolates the lock token per asyncio task. The default is
+        False, which keeps thread-local ownership: tasks on the same thread
+        share the token, so a caller can release a lock acquired inside
+        ``asyncio.wait_for()``. Set ``task_local=True`` to give each task its
+        own token. Child tasks do not inherit ownership. ``task_local=True``
+        cannot be combined with ``thread_local=False``.
         """
         self.redis = redis
         self.name = name
@@ -157,9 +197,17 @@ class Lock:
         self.blocking = blocking
         self.blocking_timeout = blocking_timeout
         self.thread_local = bool(thread_local)
-        self.local = threading.local() if self.thread_local else SimpleNamespace()
+        self.task_local = bool(task_local)
+        if self.task_local and not self.thread_local:
+            raise ValueError(
+                "task_local=True cannot be combined with thread_local=False"
+            )
+        if self.task_local:
+            self.local = _TaskLocal()
+        else:
+            self.local = threading.local() if self.thread_local else SimpleNamespace()
+            self.local.token = None
         self.raise_on_release_error = raise_on_release_error
-        self.local.token = None
         self.register_scripts()
 
     def register_scripts(self):
