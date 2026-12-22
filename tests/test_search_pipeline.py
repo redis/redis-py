@@ -51,9 +51,13 @@ def _mock_client(is_async, replies, **kwargs):
     return client
 
 
-async def _run(is_async, reply, queue, make_pipeline=_core_pipeline, **kwargs):
+async def _run(
+    is_async, reply, queue, make_pipeline=_core_pipeline, callbacks=None, **kwargs
+):
     """Queue one command on a pipeline and return its result."""
     client = _mock_client(is_async, [reply], **kwargs)
+    for command, callback in (callbacks or {}).items():
+        client.set_response_callback(command, callback)
     client_callbacks = dict(client.response_callbacks)
 
     pipe = make_pipeline(client)
@@ -189,3 +193,27 @@ class TestSearchOnCorePipeline:
             legacy_responses=legacy_responses,
         )
         assert result == reply
+
+    async def test_raw_command_uses_the_callback_of_the_user(self, is_async):
+        def queue(pipe):
+            pipe.ft()
+            pipe.ft()
+            return pipe.execute_command("FT.INFO", "idx")
+
+        result = await _run(
+            is_async,
+            [],
+            queue,
+            callbacks={"FT.INFO": lambda res: "parsed"},
+            legacy_responses=False,
+        )
+        assert result == "parsed"
+
+    async def test_callback_of_the_user_gets_no_internal_option(self, is_async):
+        result = await _run(
+            is_async,
+            b"",
+            lambda pipe: pipe.ft().explain(Query("hello")),
+            callbacks={"FT.EXPLAIN": lambda res: "parsed"},
+        )
+        assert result == "parsed"

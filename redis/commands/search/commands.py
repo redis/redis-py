@@ -229,18 +229,21 @@ class SearchCommands:
 
         A callback only parses the reply of a command that this module queued.
         A command between WATCH and MULTI runs at once, so its own method parses
-        the reply. A raw ``pipe.execute_command("FT.SEARCH", ...)`` stays raw.
+        the reply. The reply of a raw ``pipe.execute_command("FT.SEARCH", ...)``
+        still goes to the callback that the user set, if any.
         """
+        module_callbacks = self._get_pipeline_callbacks()
 
         def execute_command(*args, **options):
-            if pipe.explicit_transaction or not pipe.watching:
+            queued = pipe.explicit_transaction or not pipe.watching
+            if queued and args[0] in module_callbacks:
                 options[_QUEUED_BY_MODULE] = True
             return pipe.execute_command(*args, **options)
 
-        def queued_only(cmd, callback):
+        def queued_only(cmd, callback, user_callback):
             def parse(res, **options):
                 if not options.pop(_QUEUED_BY_MODULE, False):
-                    return res
+                    return user_callback(res, **options) if user_callback else res
                 if cmd in self._QUERY_REQUIRED_CMDS and "query" not in options:
                     return res
                 return callback(res, **options)
@@ -250,8 +253,8 @@ class SearchCommands:
         self.execute_command = execute_command
         # Copy the callbacks first: the pipeline shares the dict of its client.
         callbacks = pipe.response_callbacks.copy()
-        for cmd, cb in self._get_pipeline_callbacks().items():
-            callbacks[cmd] = queued_only(cmd, cb)
+        for cmd, cb in module_callbacks.items():
+            callbacks[cmd] = queued_only(cmd, cb, callbacks.get(cmd))
         pipe.response_callbacks = callbacks
 
     def _parse_results(self, cmd, res, **kwargs):
