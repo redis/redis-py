@@ -546,6 +546,8 @@ class SearchCommands:
         query = kwargs.get("query")
         field_encodings = getattr(query, "_return_fields_decode_as", None)
         res = {str_if_bytes(k): v for k, v in res.items()}
+        if "format" in res and self.client.get_encoder().decode_responses:
+            res["format"] = str_if_bytes(res["format"])
         if "results" in res:
             results = []
             for item in res["results"]:
