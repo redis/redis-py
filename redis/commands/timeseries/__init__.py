@@ -196,17 +196,27 @@ class TimeSeries(_TimeSeriesBase):
 class AsyncTimeSeries(_TimeSeriesBase):
     _is_async_client: Literal[True] = True
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(self, transaction=None, shard_hint=None):
         """Creates an asyncio pipeline for the TimeSeries module, that can be
         used for executing TimeSeries commands and core commands.
+
+        Standalone clients default to a transactional pipeline. Cluster
+        clients default to a non-transactional pipeline, matching
+        ``RedisCluster.pipeline()`` and the sync TimeSeries cluster helper.
+        Pass ``transaction=True`` or ``transaction=False`` to override
+        either default.
         """
         if isinstance(self.client, AsyncRedisCluster):
-            p = AsyncClusterPipeline(self.client, transaction)
+            # Cluster pipelines are non-transactional unless requested.
+            # ``None`` means the caller omitted the argument.
+            p = AsyncClusterPipeline(
+                self.client, False if transaction is None else transaction
+            )
         else:
             p = AsyncPipeline(
                 connection_pool=self.client.connection_pool,
                 response_callbacks=self._MODULE_CALLBACKS,
-                transaction=transaction,
+                transaction=True if transaction is None else transaction,
                 shard_hint=shard_hint,
             )
         return p

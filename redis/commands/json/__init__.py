@@ -308,17 +308,27 @@ class JSON(_JSONBase):
 class AsyncJSON(_JSONBase):
     _is_async_client: Literal[True] = True
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(self, transaction=None, shard_hint=None):
         """Creates an asyncio pipeline for the JSON module, that can be used for
         executing JSON commands, as well as classic core commands.
+
+        Standalone clients default to a transactional pipeline. Cluster
+        clients default to a non-transactional pipeline, matching
+        ``RedisCluster.pipeline()`` and the sync JSON cluster helper.
+        Pass ``transaction=True`` or ``transaction=False`` to override
+        either default.
         """
         if isinstance(self.client, AsyncRedisCluster):
-            p = AsyncClusterPipeline(self.client, transaction)
+            # Cluster pipelines are non-transactional unless requested.
+            # ``None`` means the caller omitted the argument.
+            p = AsyncClusterPipeline(
+                self.client, False if transaction is None else transaction
+            )
         else:
             p = AsyncPipeline(
                 connection_pool=self.client.connection_pool,
                 response_callbacks=dict(self.client.response_callbacks),
-                transaction=transaction,
+                transaction=True if transaction is None else transaction,
                 shard_hint=shard_hint,
             )
         p._encode = self._encode

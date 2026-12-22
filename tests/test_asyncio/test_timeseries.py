@@ -5,6 +5,7 @@ import pytest_asyncio
 import redis.asyncio as redis
 from redis.asyncio.cluster import RedisCluster
 from redis.commands.timeseries import AsyncClusterPipeline, AsyncPipeline
+from redis.exceptions import CrossSlotTransactionError
 from redis.utils import SENTINEL
 from tests.conftest import (
     assert_resp_response,
@@ -2107,6 +2108,9 @@ async def test_ts_pipeline_on_standalone_client():
     pipe = r.ts().pipeline()
     try:
         assert isinstance(pipe, AsyncPipeline)
+        # Standalone pipelines stay transactional when ``transaction`` is omitted.
+        assert pipe.is_transaction is True
+        assert r.ts().pipeline(transaction=False).is_transaction is False
     finally:
         await r.aclose()
 
@@ -2121,6 +2125,10 @@ async def test_ts_pipeline_on_cluster_client():
         pipe = rc.ts().pipeline()
         assert isinstance(pipe, AsyncClusterPipeline)
         assert pipe.cluster_client is rc
+        # Cluster module pipelines default to non-transactional, matching sync.
+        assert not pipe._transaction
+        assert rc.ts().pipeline(transaction=False)._transaction is False
+        assert rc.ts().pipeline(transaction=True)._transaction is True
         wrapped = rc.pipeline().ts()
         assert wrapped is not None
     finally:
@@ -2146,5 +2154,18 @@ async def test_ts_cluster_pipeline_executes(request):
         assert added == 1
         assert got[1] == 1.5
         await rc.delete("ts-cluster-pipe")
+
+        # Default cluster batches may span hash slots. An explicit
+        # transaction still rejects a cross-slot batch.
+        pipe = rc.ts().pipeline()
+        pipe.create("ts-slot-a")
+        pipe.create("ts-slot-b")
+        assert await pipe.execute() == [True, True]
+        tx = rc.ts().pipeline(transaction=True)
+        tx.create("ts-slot-a")
+        tx.create("ts-slot-b")
+        with pytest.raises(CrossSlotTransactionError):
+            await tx.execute()
+        await rc.delete("ts-slot-a", "ts-slot-b")
     finally:
         await rc.aclose()

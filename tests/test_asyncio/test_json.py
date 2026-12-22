@@ -1237,6 +1237,9 @@ async def test_json_pipeline_on_standalone_client():
     pipe = r.json().pipeline()
     try:
         assert isinstance(pipe, AsyncPipeline)
+        # Standalone pipelines stay transactional when ``transaction`` is omitted.
+        assert pipe.is_transaction is True
+        assert r.json().pipeline(transaction=False).is_transaction is False
     finally:
         await r.aclose()
 
@@ -1251,6 +1254,10 @@ async def test_json_pipeline_on_cluster_client():
         pipe = rc.json().pipeline()
         assert isinstance(pipe, AsyncClusterPipeline)
         assert pipe.cluster_client is rc
+        # Cluster module pipelines default to non-transactional, matching sync.
+        assert not pipe._transaction
+        assert rc.json().pipeline(transaction=False)._transaction is False
+        assert rc.json().pipeline(transaction=True)._transaction is True
         # The documented workaround still returns a JSON-aware pipeline.
         wrapped = rc.pipeline().json()
         assert wrapped is not None
@@ -1274,5 +1281,18 @@ async def test_json_cluster_pipeline_executes(request):
         pipe.delete("json-cluster-pipe")
         assert await pipe.execute() == [True, {"hello": "world"}, 1]
         assert await rc.get("json-cluster-pipe") is None
+
+        # Default cluster batches may span hash slots. An explicit
+        # transaction still rejects a cross-slot batch.
+        pipe = rc.json().pipeline()
+        pipe.set("json-slot-a", Path.root_path(), 1)
+        pipe.set("json-slot-b", Path.root_path(), 2)
+        assert await pipe.execute() == [True, True]
+        tx = rc.json().pipeline(transaction=True)
+        tx.set("json-slot-a", Path.root_path(), 1)
+        tx.set("json-slot-b", Path.root_path(), 2)
+        with pytest.raises(exceptions.CrossSlotTransactionError):
+            await tx.execute()
+        await rc.delete("json-slot-a", "json-slot-b")
     finally:
         await rc.aclose()
