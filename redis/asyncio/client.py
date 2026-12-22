@@ -225,15 +225,20 @@ class Redis(
             )
             # RESET dropped the server side of the session back to its defaults,
             # so the handshake has to be put back before this connection is reused.
-            await conn.on_connect()
+            try:
+                await conn.on_connect()
+            except BaseException:
+                # A handshake that did not finish leaves a socket that reads as
+                # connected, so the next command would skip AUTH and SELECT. Mark
+                # it before the disconnect below, which a cancellation can cut
+                # short, and drop it instead of handing it back to the pool.
+                conn._needs_auth = True
+                await conn.disconnect(nowait=True)
+                raise
             return result
         finally:
             try:
-                if (
-                    self.single_connection_client
-                    and conn
-                    and conn.should_reconnect()
-                ):
+                if self.single_connection_client and conn and conn.should_reconnect():
                     await conn.disconnect()
                     await conn.connect()
             finally:

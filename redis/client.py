@@ -271,7 +271,15 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             )
             # RESET dropped the server side of the session back to its defaults,
             # so the handshake has to be put back before this connection is reused.
-            conn.on_connect()
+            try:
+                conn.on_connect()
+            except BaseException:
+                # A handshake that did not finish leaves a socket that reads as
+                # connected, so the next command would skip AUTH and SELECT. Drop
+                # it instead of handing it back to the pool.
+                conn._needs_auth = True
+                conn.disconnect()
+                raise
             return result
         finally:
             try:
