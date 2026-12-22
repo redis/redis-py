@@ -1073,12 +1073,10 @@ class TimeSeriesCommands:
 
         .. warning::
             A blocking call keeps the connection parked for up to
-            `block_milliseconds`. The client's `socket_timeout` still applies: with
-            the default (5 seconds) a longer block raises `TimeoutError` before the
-            server replies. When using `block_milliseconds`, configure the client
-            with a `socket_timeout` larger than the block window (or `None`), as with
-            other blocking commands. This command must not be retried automatically
-            after an empty or partial reply.
+            `block_milliseconds`. As with other blocking commands, the reply is
+            read with the block time plus the client's `socket_timeout`, and
+            `block_milliseconds=0` waits without a deadline. This command must not
+            be retried automatically after an empty or partial reply.
         """
         params: list[EncodableT] = [key, timestamp]
         self._append_block(params, block_milliseconds, block_min_count)
