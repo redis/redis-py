@@ -1412,6 +1412,23 @@ class TestBaseSearchFunctionality(AsyncSearchTestsBase):
             "offspring": ["id1"],
         }
 
+    @pytest.mark.redismod
+    async def test_syndump_decode_responses_false(self, create_redis, stack_url):
+        # Pin only ``decode_responses`` and let the harness supply the
+        # protocol x legacy combinations.
+        client = await create_redis(decode_responses=False, url=stack_url)
+        await client.ft().create_index((TextField("title"),))
+        await client.ft().synupdate("id1", False, "boy", "child")
+
+        res = await client.ft().syndump()
+
+        if expects_unified_shape(client):
+            assert res == {"boy": ["id1"], "child": ["id1"]}
+        else:
+            # Legacy responses keep the terms and group ids as ``bytes`` on
+            # every protocol, matching ``protocol=2``.
+            assert res == {b"boy": [b"id1"], b"child": [b"id1"]}
+
 
 class TestSearchLanguages(AsyncSearchTestsBase):
     """Functional coverage for indexing and searching text in languages other
