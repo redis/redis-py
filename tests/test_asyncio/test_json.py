@@ -50,6 +50,19 @@ async def test_json_get_jset(decoded_r: redis.Redis):
 
 
 @pytest.mark.redismod
+@pytest.mark.parametrize("decode_responses", [True, False])
+async def test_json_get_null(create_redis, stack_url, decode_responses):
+    r = await create_redis(decode_responses=decode_responses, url=stack_url)
+    doc = {"empty": None, "text": "null"}
+    assert await r.json().set("doc", Path.root_path(), doc)
+    assert await r.json().get("doc") == doc
+    assert await r.json().get("doc", ".empty") is None
+    assert await r.json().get("doc", ".text") == "null"
+    assert await r.json().mget(["doc", "missing"], ".empty") == [None, None]
+    assert await r.json().mget(["doc", "missing"], ".text") == ["null", None]
+
+
+@pytest.mark.redismod
 @skip_if_server_version_lt("8.7.0")
 async def test_json_set_fpha(decoded_r: redis.Redis):
     """Test JSON.SET with FPHA (FP Homogeneous Array) argument."""
@@ -945,7 +958,7 @@ async def test_arrpop_dollar(decoded_r: redis.Redis):
         },
     )
     # Test multi (all paths are updated, but return result of last path)
-    assert await decoded_r.json().arrpop("doc1", "..a", "1") == "null"
+    assert await decoded_r.json().arrpop("doc1", "..a", "1") is None
     res = [{"a": [], "nested1": {"a": ["hello", "world"]}, "nested2": {"a": 31}}]
     assert await decoded_r.json().get("doc1", "$") == res
 
