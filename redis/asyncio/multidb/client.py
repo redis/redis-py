@@ -722,7 +722,10 @@ class PubSub:
         await self.aclose()
 
     async def aclose(self):
-        return await self._client.command_executor.execute_pubsub_method("aclose")
+        # Resource cleanup must not require a healthy database.
+        active = self._client.command_executor.active_pubsub
+        if active is not None:
+            await active.aclose()
 
     @property
     def subscribed(self) -> bool:
@@ -853,6 +856,16 @@ class PubSub:
             >>> task.cancel()
             >>> await task
         """
-        return await self._client.command_executor.execute_pubsub_run(
-            sleep_time=poll_timeout, exception_handler=exception_handler, pubsub=self
-        )
+        try:
+            return await self._client.command_executor.execute_pubsub_run(
+                sleep_time=poll_timeout,
+                exception_handler=exception_handler,
+                pubsub=self,
+            )
+        except asyncio.CancelledError:
+            raise
+        except BaseException:
+            # Keep subscriptions intact across executor retries. Only a terminal
+            # failure closes the current PubSub, including after a failover.
+            await self.aclose()
+            raise

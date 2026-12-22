@@ -932,7 +932,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         # state: the fieldset must be PREPAREd on this connection first, and any
         # fieldset discarded since this connection last reconciled must be dropped.
         # Handling it here (rather than in himport_set) lets himport_set reuse the
-        # full execute_command machinery — retry, disconnect-on-error, pooling — so
+        # full execute_command machinery â€” retry, disconnect-on-error, pooling â€” so
         # a failed HIMPORT SET disconnects the connection like any other command.
         # This per-command branch in the hot dispatch path is deliberate and has no
         # cleaner alternative: this is the only seam where the concrete borrowed
@@ -2042,21 +2042,23 @@ class PubSubWorkerThread(threading.Thread):
     def run(self) -> None:
         pubsub = self.pubsub
         sleep_time = self.sleep_time
-        while self._running.is_set():
-            try:
-                if not self.sharded_pubsub:
-                    pubsub.get_message(
-                        ignore_subscribe_messages=True, timeout=sleep_time
-                    )
-                else:
-                    pubsub.get_sharded_message(
-                        ignore_subscribe_messages=True, timeout=sleep_time
-                    )
-            except BaseException as e:
-                if self.exception_handler is None:
-                    raise
-                self.exception_handler(e, pubsub, self)
-        pubsub.close()
+        try:
+            while self._running.is_set():
+                try:
+                    if not self.sharded_pubsub:
+                        pubsub.get_message(
+                            ignore_subscribe_messages=True, timeout=sleep_time
+                        )
+                    else:
+                        pubsub.get_sharded_message(
+                            ignore_subscribe_messages=True, timeout=sleep_time
+                        )
+                except BaseException as e:
+                    if self.exception_handler is None:
+                        raise
+                    self.exception_handler(e, pubsub, self)
+        finally:
+            pubsub.close()
 
     def stop(self, timeout: Optional[float] = None) -> None:
         """Wait for the worker to finish after clearing the running flag.

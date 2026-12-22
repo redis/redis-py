@@ -31,6 +31,8 @@ from redis.exceptions import (
 from redis.observability import recorder
 from redis.observability.config import OTelConfig, MetricGroup
 from redis.observability.metrics import RedisMetricsCollector
+from redis.multidb.client import PubSub as MultiDBPubSub
+from redis.multidb.exception import TemporaryUnavailableException
 from redis.retry import Retry
 from redis.utils import str_if_bytes
 
@@ -2053,6 +2055,85 @@ class TestPubSubTimeouts:
 
 
 class TestPubSubWorkerThread:
+    @pytest.mark.onlynoncluster
+    @pytest.mark.parametrize("handler_raises", [False, True])
+    def test_worker_closes_multidb_pubsub_without_healthy_database(
+        self, r, handler_raises
+    ):
+        p = r.pubsub()
+        p.subscribe(foo=lambda message: None)
+        assert wait_for_message(p) is not None
+        client = mock.MagicMock()
+        client.command_executor.active_pubsub = p
+        proxy = MultiDBPubSub(client)
+        read_error = ConnectionError("last database failed")
+        handler_error = RuntimeError("handler failed")
+
+        def execute(method, *args, **kwargs):
+            if method == "get_message":
+                raise read_error
+            raise TemporaryUnavailableException("no healthy database")
+
+        def handler(error, pubsub, worker):
+            assert error is read_error
+            assert pubsub is proxy
+            raise handler_error
+
+        client.command_executor.execute_pubsub_method.side_effect = execute
+        worker = redis.client.PubSubWorkerThread(
+            proxy, sleep_time=0, exception_handler=handler if handler_raises else None
+        )
+        expected = handler_error if handler_raises else read_error
+        try:
+            with pytest.raises(type(expected)) as exc_info:
+                worker.run()
+            assert exc_info.value is expected
+            assert p.connection is None, (
+                "unhealthy worker retained its PubSub connection"
+            )
+            assert not p.subscribed
+        finally:
+            p.close()
+
+    @pytest.mark.parametrize("sharded_pubsub", [False, True])
+    @pytest.mark.parametrize("handler_raises", [False, True])
+    def test_worker_closes_pubsub_after_error(self, r, sharded_pubsub, handler_raises):
+        if sharded_pubsub and not isinstance(r, redis.RedisCluster):
+            pytest.skip("Sharded PubSub worker requires a cluster")
+        p = r.pubsub()
+        getter = "get_sharded_message" if sharded_pubsub else "get_message"
+        read_error = ConnectionError("read failed")
+        handler_error = RuntimeError("handler failed")
+
+        def exception_handler(error, pubsub, worker):
+            assert error is read_error
+            assert pubsub is p
+            raise handler_error
+
+        try:
+            if sharded_pubsub:
+                p.ssubscribe(**{"foo": lambda message: None})
+            else:
+                p.subscribe(**{"foo": lambda message: None})
+            assert wait_for_message(p, func=getattr(p, getter)) is not None
+            worker = redis.client.PubSubWorkerThread(
+                p,
+                sleep_time=0,
+                sharded_pubsub=sharded_pubsub,
+                exception_handler=exception_handler if handler_raises else None,
+            )
+            expected = handler_error if handler_raises else read_error
+            with mock.patch.object(p, getter, side_effect=read_error):
+                with pytest.raises(type(expected)) as exc_info:
+                    worker.run()
+            assert exc_info.value is expected
+            assert p.connection is None, "failed worker retained its PubSub connection"
+            assert not p.subscribed
+            if sharded_pubsub:
+                assert not p.node_pubsub_mapping
+        finally:
+            p.close()
+
     @pytest.mark.skipif(
         platform.python_implementation() == "PyPy", reason="Pypy threading issue"
     )
