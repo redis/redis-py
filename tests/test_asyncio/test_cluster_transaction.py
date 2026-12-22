@@ -803,3 +803,28 @@ async def test_transaction_strategy_reset_disconnects_on_unwatch_error():
     node.release.assert_called_once_with(connection)
     assert strategy._transaction_connection is None
     assert strategy._watching is False
+
+
+async def test_transaction_strategy_reset_disconnects_and_releases_on_cancellation():
+    """A cancelled UNWATCH read must propagate and release the connection."""
+    strategy = TransactionStrategy(Mock())
+    connection = Mock()
+    connection.is_connected = True
+    connection.send_command = mock.AsyncMock()
+    connection.read_response = mock.AsyncMock(side_effect=asyncio.CancelledError())
+    connection.disconnect = mock.AsyncMock()
+    node = Mock()
+    node.release = Mock()
+    node.disconnect_if_needed = mock.AsyncMock()
+    strategy._transaction_connection = connection
+    strategy._transaction_node = node
+    strategy._watching = True
+
+    with pytest.raises(asyncio.CancelledError):
+        await strategy.reset()
+
+    connection.disconnect.assert_awaited_once()
+    node.release.assert_called_once_with(connection)
+    assert strategy._transaction_connection is None
+    assert strategy._transaction_node is None
+    assert strategy._watching is False
