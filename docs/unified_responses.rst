@@ -182,7 +182,8 @@ Core Commands
      - ``[b"flags", [b"on"], b"redirect", -1]``
      - ``{"flags": ["on"], "redirect": -1}``
    * - ``COMMAND``
-     - Flags and ACL categories are sets of strings.
+     - Flags and ACL categories are sets of strings. Key specifications,
+       including those of subcommands, are dicts.
      - ``{"get": {"flags": [b"readonly"]}}``
      - ``{"get": {"flags": {"readonly"}, "acl_categories": {...}}}``
    * - ``ACL GETUSER``
