@@ -219,6 +219,52 @@ class TestSearchOnCorePipeline:
         )
         assert result == "parsed"
 
+    @pytest.mark.parametrize("watch", [False, True])
+    async def test_callback_of_the_user_gets_no_parser_option(self, is_async, watch):
+        """RESP2 legacy mode has no module callback for ``FT.SEARCH``."""
+        replies = [b"OK", RESP2_REPLY, b"OK"] if watch else [RESP2_REPLY]
+        client = _mock_client(is_async, replies, protocol=2)
+        seen = []
+
+        def callback(res):
+            seen.append(res)
+            return res
+
+        client.set_response_callback("FT.SEARCH", callback)
+        pipe = client.pipeline(transaction=False)
+        if is_async:
+            async with pipe:
+                if watch:
+                    await pipe.watch("key")
+                await _search(pipe)
+                await pipe.execute()
+        else:
+            with pipe:
+                if watch:
+                    pipe.watch("key")
+                _search(pipe)
+                pipe.execute()
+        assert seen == [RESP2_REPLY]
+
+    @pytest.mark.parametrize("legacy_responses", [True, False])
+    @pytest.mark.parametrize("protocol, reply", [(2, RESP2_REPLY), (3, RESP3_REPLY)])
+    async def test_search_callback_set_after_ft_gets_no_parser_option(
+        self, is_async, protocol, reply, legacy_responses
+    ):
+        def queue(pipe):
+            queued = _search(pipe)
+            pipe.set_response_callback("FT.SEARCH", lambda res: "parsed")
+            return queued
+
+        result = await _run(
+            is_async,
+            reply,
+            queue,
+            protocol=protocol,
+            legacy_responses=legacy_responses,
+        )
+        assert result == "parsed"
+
     async def test_callback_set_after_ft_replaces_the_module_callback(self, is_async):
         def queue(pipe):
             queued = pipe.ft().info()

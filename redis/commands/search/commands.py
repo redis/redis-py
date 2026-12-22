@@ -86,8 +86,11 @@ WITHPAYLOADS = "WITHPAYLOADS"
 # ``execute_command`` returns the pipeline itself when a command is queued.
 _PIPELINE_TYPES = (Pipeline, AsyncioPipeline)
 
-# Marks the commands that ``pipeline().ft()`` queued on a core pipeline.
+# Holds the parser options of a command that ``pipeline().ft()`` queued on a core
+# pipeline.
 _QUEUED_BY_MODULE = "_queued_by_search_module"
+# Options that only the parsers of this module understand.
+_PARSER_OPTIONS = ("query", "duration", "has_cursor")
 
 
 class _PipelineCallbacks(CaseInsensitiveDict):
@@ -107,20 +110,21 @@ class _PipelineCallbacks(CaseInsensitiveDict):
     def __setitem__(self, cmd, callback):
         super().__setitem__(cmd, callback)
         if cmd.upper() in self._module_callbacks:
-            self._module_callbacks[cmd.upper()] = callback
+            self._module_callbacks[cmd.upper()] = None
 
     def copy(self):
         return type(self)(self, self._module_callbacks.copy())
 
     def get(self, cmd, default=None):
         callback = super().get(cmd, default)
-        module_callback = self._module_callbacks.get(cmd.upper())
-        if module_callback is None:
+        if cmd.upper() not in self._module_callbacks:
             return callback
+        module_callback = self._module_callbacks[cmd.upper()]
 
         def parse(res, **options):
-            if options.pop(_QUEUED_BY_MODULE, False):
-                return module_callback(res, **options)
+            parser_options = options.pop(_QUEUED_BY_MODULE, None)
+            if module_callback is not None and parser_options is not None:
+                return module_callback(res, **options, **parser_options)
             return callback(res, **options) if callback else res
 
         return parse
@@ -266,14 +270,18 @@ class SearchCommands:
         A callback only parses the reply of a command that this module queued.
         A command between WATCH and MULTI runs at once, so its own method parses
         the reply. The reply of a raw ``pipe.execute_command("FT.SEARCH", ...)``
-        still goes to the callback that the user set, if any.
+        still goes to the callback that the user set, if any. That callback never
+        gets the options of the module's parsers.
         """
         module_callbacks = self._get_pipeline_callbacks()
 
         def execute_command(*args, **options):
+            parser_options = {
+                name: options.pop(name) for name in _PARSER_OPTIONS if name in options
+            }
             queued = pipe.explicit_transaction or not pipe.watching
             if queued and args[0] in module_callbacks:
-                options[_QUEUED_BY_MODULE] = True
+                options[_QUEUED_BY_MODULE] = parser_options
             return pipe.execute_command(*args, **options)
 
         self.execute_command = execute_command
