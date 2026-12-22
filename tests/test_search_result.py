@@ -451,3 +451,18 @@ class TestParseSpellcheckResp3:
         s = _make_search()
         # ``_parse_spellcheck`` short-circuits on ``res == 0``.
         assert s._parse_spellcheck_resp3(0) == {}
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("client_class", [Redis, AsyncRedis])
+@pytest.mark.parametrize(
+    "decode_responses,expected", [(True, "STRING"), (False, b"STRING")]
+)
+def test_resp3_native_search_format_honors_decode_responses(
+    client_class, decode_responses, expected
+):
+    client = client_class(protocol=3, decode_responses=decode_responses)
+
+    result = client.ft()._parse_search_resp3_native({b"format": b"STRING"})
+
+    assert result["format"] == expected
