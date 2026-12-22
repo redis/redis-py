@@ -418,11 +418,31 @@ def get_db_name(database: Union["SyncDatabase", "AsyncDatabase"]):
         database: Database instance
 
     Returns:
-        Short database name in format "{host}:{port}/{weight}"
+        Short database name. TCP clients keep the historical
+        "{host}:{port}/{weight}" format; unix-socket clients use
+        "unix://{path}/{weight}"; cluster clients use their sorted
+        startup-node names, "{name1},{name2}/{weight}". Clients whose
+        connection shape is not recognized fall back to
+        "unknown/{weight}" so callers always get a name.
     """
 
-    host = database.client.get_connection_kwargs()["host"]
-    port = database.client.get_connection_kwargs()["port"]
     weight = database.weight
+    kwargs = database.client.get_connection_kwargs()
 
-    return f"{host}:{port}/{weight}"
+    host = kwargs.get("host")
+    port = kwargs.get("port")
+    if host is not None and port is not None:
+        return f"{host}:{port}/{weight}"
+
+    path = kwargs.get("path") or kwargs.get("unix_socket_path")
+    if path:
+        return f"unix://{path}/{weight}"
+
+    startup_nodes = getattr(database.client, "startup_nodes", None) or []
+    node_names = sorted(
+        node.name for node in startup_nodes if getattr(node, "name", None)
+    )
+    if node_names:
+        return f"{','.join(node_names)}/{weight}"
+
+    return f"unknown/{weight}"

@@ -635,6 +635,66 @@ class TestRecordGeoFailover:
         assert attrs[DB_CLIENT_GEOFAILOVER_FAIL_TO] == "localhost:6379/1.0"
         assert attrs[DB_CLIENT_GEOFAILOVER_REASON] == "manual"
 
+    @pytest.fixture
+    def mock_database_unix(self):
+        """Create a mock database backed by a unix-socket client."""
+        mock_db = MagicMock()
+        mock_db.client.get_connection_kwargs.return_value = {"path": "/tmp/r1.sock"}
+        del mock_db.client.startup_nodes
+        mock_db.weight = 1.0
+        return mock_db
+
+    @pytest.fixture
+    def mock_database_cluster(self):
+        """Create a mock database backed by a cluster client."""
+        mock_db = MagicMock()
+        # Cluster clients strip host/port from their connection kwargs.
+        mock_db.client.get_connection_kwargs.return_value = {}
+        node_b = MagicMock()
+        node_b.name = "127.0.0.1:7001"
+        node_a = MagicMock()
+        node_a.name = "127.0.0.1:7000"
+        mock_db.client.startup_nodes = [node_b, node_a]
+        mock_db.weight = 0.5
+        return mock_db
+
+    def test_record_geo_failover_unix_socket(
+        self, setup_recorder, mock_database_unix, mock_database
+    ):
+        """Unix-socket databases still emit the geo-failover metric."""
+        instruments = setup_recorder
+
+        record_geo_failover(
+            fail_from=mock_database_unix,
+            fail_to=mock_database,
+            reason=GeoFailoverReason.MANUAL,
+        )
+
+        instruments.geo_failovers.add.assert_called_once()
+        attrs = instruments.geo_failovers.add.call_args[1]["attributes"]
+        assert attrs[DB_CLIENT_GEOFAILOVER_FAIL_FROM] == "unix:///tmp/r1.sock/1.0"
+        assert attrs[DB_CLIENT_GEOFAILOVER_FAIL_TO] == "localhost:6379/1.0"
+
+    def test_record_geo_failover_cluster(
+        self, setup_recorder, mock_database_cluster, mock_database
+    ):
+        """Cluster databases still emit the geo-failover metric."""
+        instruments = setup_recorder
+
+        record_geo_failover(
+            fail_from=mock_database_cluster,
+            fail_to=mock_database,
+            reason=GeoFailoverReason.AUTOMATIC,
+        )
+
+        instruments.geo_failovers.add.assert_called_once()
+        attrs = instruments.geo_failovers.add.call_args[1]["attributes"]
+        assert (
+            attrs[DB_CLIENT_GEOFAILOVER_FAIL_FROM]
+            == "127.0.0.1:7000,127.0.0.1:7001/0.5"
+        )
+        assert attrs[DB_CLIENT_GEOFAILOVER_FAIL_TO] == "localhost:6379/1.0"
+
 
 @pytest.mark.fixed_client
 class TestRecordPubsubMessage:
