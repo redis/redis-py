@@ -7,6 +7,12 @@ import redis
 from redis.utils import str_if_bytes
 
 from ...asyncio.client import Pipeline as AsyncioPipeline
+from ...asyncio.cluster import (
+    ClusterPipeline as AsyncioClusterPipeline,
+)
+from ...asyncio.cluster import (
+    RedisCluster as AsyncRedisCluster,
+)
 from ..helpers import (
     apply_module_callbacks,
     get_legacy_responses,
@@ -291,6 +297,10 @@ class AsyncPipeline(JSONCommands, AsyncioPipeline):
     """Asyncio pipeline for the module."""
 
 
+class AsyncClusterPipeline(JSONCommands, AsyncioClusterPipeline):
+    """Asyncio cluster pipeline for the module."""
+
+
 class JSON(_JSONBase):
     _is_async_client: Literal[False] = False
 
@@ -302,12 +312,15 @@ class AsyncJSON(_JSONBase):
         """Creates an asyncio pipeline for the JSON module, that can be used for
         executing JSON commands, as well as classic core commands.
         """
-        p = AsyncPipeline(
-            connection_pool=self.client.connection_pool,
-            response_callbacks=dict(self.client.response_callbacks),
-            transaction=transaction,
-            shard_hint=shard_hint,
-        )
+        if isinstance(self.client, AsyncRedisCluster):
+            p = AsyncClusterPipeline(self.client, transaction)
+        else:
+            p = AsyncPipeline(
+                connection_pool=self.client.connection_pool,
+                response_callbacks=dict(self.client.response_callbacks),
+                transaction=transaction,
+                shard_hint=shard_hint,
+            )
         p._encode = self._encode
         p._decode = self._decode
         return p

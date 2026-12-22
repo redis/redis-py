@@ -2,6 +2,8 @@ import pytest
 import pytest_asyncio
 import redis.asyncio as redis
 from redis import exceptions
+from redis.asyncio.cluster import RedisCluster
+from redis.commands.json import AsyncClusterPipeline, AsyncPipeline
 from redis.commands.json.commands import FPHAType
 from redis.commands.json.path import Path
 from tests.conftest import (
@@ -1225,3 +1227,52 @@ async def test_set_path_key_strips_only_extension(tmp_path, monkeypatch):
     await json_client.set_path(Path.root_path(), str(tmp_path))
 
     assert set(captured) == {str(key) for key in expected_keys.values()}
+
+
+@pytest.mark.fixed_client
+async def test_json_pipeline_on_standalone_client():
+    # Server-free: a standalone asyncio client still gets the JSON pipeline
+    # that talks through ``connection_pool``.
+    r = redis.Redis()
+    pipe = r.json().pipeline()
+    try:
+        assert isinstance(pipe, AsyncPipeline)
+    finally:
+        await r.aclose()
+
+
+@pytest.mark.fixed_client
+async def test_json_pipeline_on_cluster_client():
+    # Regression for #4807: asyncio RedisCluster has no ``connection_pool``,
+    # so ``json().pipeline()`` must return a cluster pipeline instead of
+    # raising AttributeError. Construction does not need a live cluster.
+    rc = RedisCluster(host="127.0.0.1", port=16379)
+    try:
+        pipe = rc.json().pipeline()
+        assert isinstance(pipe, AsyncClusterPipeline)
+        assert pipe.cluster_client is rc
+        # The documented workaround still returns a JSON-aware pipeline.
+        wrapped = rc.pipeline().json()
+        assert wrapped is not None
+    finally:
+        await rc.aclose()
+
+
+@pytest.mark.onlycluster
+@pytest.mark.redismod
+async def test_json_cluster_pipeline_executes(request):
+    rc = RedisCluster.from_url(
+        request.config.getoption("--redis-url"), decode_responses=True
+    )
+    await rc.initialize()
+    try:
+        await rc.flushdb(target_nodes=RedisCluster.PRIMARIES)
+        pipe = rc.json().pipeline()
+        assert isinstance(pipe, AsyncClusterPipeline)
+        pipe.set("json-cluster-pipe", Path.root_path(), {"hello": "world"})
+        pipe.get("json-cluster-pipe")
+        pipe.delete("json-cluster-pipe")
+        assert await pipe.execute() == [True, {"hello": "world"}, 1]
+        assert await rc.get("json-cluster-pipe") is None
+    finally:
+        await rc.aclose()
