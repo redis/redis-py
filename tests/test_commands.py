@@ -1280,6 +1280,29 @@ class TestRedisCommands:
     def test_reset(self, r):
         assert_resp_response(r, r.reset(), "RESET", b"RESET", "RESET")
 
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("6.2.0")
+    @skip_if_redis_enterprise()
+    def test_reset_reapplies_the_connection_state(self, r):
+        """RESET returns the server side to its defaults, so the handshake is re-applied."""
+        kwargs = dict(r.connection_pool.connection_kwargs)
+        kwargs["db"] = 1
+        kwargs["client_name"] = "reset-test"
+        client = redis.Redis(connection_pool=redis.ConnectionPool(**kwargs))
+        try:
+            assert_resp_response(
+                client, client.client_getname(), "reset-test", b"reset-test", "reset-test"
+            )
+            client.reset()
+            assert_resp_response(
+                client, client.client_getname(), "reset-test", b"reset-test", "reset-test"
+            )
+            client.set("reset-key", "value")
+            assert r.exists("reset-key") == 0
+        finally:
+            client.flushdb()
+            client.close()
+
     def test_object(self, r):
         r["a"] = "foo"
         assert isinstance(r.object("refcount", "a"), int)

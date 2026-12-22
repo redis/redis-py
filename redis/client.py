@@ -241,6 +241,49 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
     # Type discrimination marker for @overload self-type pattern
     _is_async_client: Literal[False] = False
 
+    def reset(self) -> Union[bytes, str]:
+        """Perform a full reset on the connection's server-side context.
+
+        RESET also returns the server side of the connection to its defaults:
+        database 0, RESP2, the default user and no client name. The connection's
+        handshake is re-applied before it is released, so later commands keep
+        the state the client was created with.
+
+        On a client with client-side caching enabled this raises ``RedisError``:
+        the reset turns off the tracking the cache relies on for invalidations.
+
+        See: https://redis.io/commands/reset
+        """
+        pool = self.connection_pool
+        conn = self.connection or pool.get_connection()
+        start_time = time.monotonic()
+
+        def failure_callback(error, failure_count):
+            self._on_command_failure(conn, error, failure_count, start_time, "RESET")
+
+        if self._single_connection_client:
+            self.single_connection_lock.acquire()
+        try:
+            result = conn.retry.call_with_retry(
+                lambda: self._send_command_parse_response(conn, "RESET", "RESET"),
+                failure_callback,
+                with_failure_count=True,
+            )
+            # RESET dropped the server side of the session back to its defaults,
+            # so the handshake has to be put back before this connection is reused.
+            conn.on_connect()
+            return result
+        finally:
+            try:
+                if conn and conn.should_reconnect():
+                    conn.disconnect()
+                    conn.connect()
+            finally:
+                if self._single_connection_client:
+                    self.single_connection_lock.release()
+                if not self.connection:
+                    pool.release(conn)
+
     @classmethod
     def from_url(cls, url: str, **kwargs) -> "Redis":
         """
