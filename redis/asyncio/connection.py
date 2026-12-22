@@ -49,7 +49,11 @@ else:
     VerifyFlags = None
 
 from ..driver_info import DriverInfo, resolve_driver_info
-from ..event import AsyncAfterConnectionReleasedEvent, EventDispatcher
+from ..event import (
+    AsyncAfterConnectionReleasedEvent,
+    EventDispatcher,
+    _log_re_auth_failure,
+)
 from ..utils import (
     deprecated_args,
     format_error_message,
@@ -3318,7 +3322,9 @@ class ConnectionPool(
         # while some are out
         self._re_auth_returned = asyncio.Condition(self._lock)
         # The token of the latest re_auth_callback, so an older rotation that
-        # finishes later does not clear the newer token of a connection
+        # finishes later does not clear the newer token of a connection.
+        # While it is None, a checkout skips the deferred AUTH, so it must not go
+        # back to None while a connection has a token pending.
         self._latest_re_auth_token: ReAuthCredentialsT | None = None
         self._background_releases: Set[asyncio.Task] = set()
         self._event_dispatcher = self.connection_kwargs.get("event_dispatcher", None)
@@ -3524,6 +3530,9 @@ class ConnectionPool(
         # We now perform the connection check outside of the lock.
         try:
             await self.ensure_connection(connection)
+            # Only a token rotation leaves a token pending on a connection
+            if self._latest_re_auth_token is not None:
+                await self._re_auth_on_checkout(connection)
 
             if is_created:
                 await record_connection_create_time(
@@ -3618,6 +3627,30 @@ class ConnectionPool(
             await connection.connect()
             if await connection.can_read() and not self.maint_notifications_enabled():
                 raise ConnectionError("Connection not ready") from None
+
+    async def _re_auth_on_checkout(self, connection: AbstractConnection) -> None:
+        """
+        Send the AUTH a token renewal deferred on a checked-out connection.
+
+        release() runs the deferred AUTH before it takes the pool lock, so a
+        rotation that sets the token in between leaves the connection free
+        with the token pending. Apply it before handing the connection out.
+        The caller releases the connection if this raises.
+        """
+        try:
+            await connection.re_auth()
+        except Exception as e:
+            # The AUTH is not what the caller asked for, and the socket is
+            # still authenticated with the previous credentials, so this must
+            # not fail its command: log it and leave the token pending, as
+            # AsyncReAuthConnectionListener does on release.
+            _log_re_auth_failure(connection, e)
+        except BaseException:
+            # Interrupted, for example cancelled: the AUTH reply was not read,
+            # so the socket must not serve the next command. Awaiting a
+            # disconnect could itself be cancelled, so close it at once.
+            connection._force_disconnect()
+            raise
 
     async def release(self, connection: AbstractConnection):
         """Releases the connection back to the pool"""
@@ -3768,7 +3801,7 @@ class ConnectionPool(
     async def re_auth_callback(self, token: ReAuthCredentialsT):
         """
         Send AUTH with ``token`` on every connected free connection, and defer
-        it to the next release of every in-use one.
+        it to the next release or checkout of every in-use one.
 
         The free connections to send AUTH on are checked out for the round
         trip, without the pool lock. Each goes back as soon as its AUTH reply
@@ -4121,6 +4154,9 @@ class BlockingConnectionPool(ConnectionPool):
         # We now perform the connection check outside of the lock.
         try:
             await self.ensure_connection(connection)
+            # Only a token rotation leaves a token pending on a connection
+            if self._latest_re_auth_token is not None:
+                await self._re_auth_on_checkout(connection)
 
             if is_created:
                 await record_connection_create_time(
