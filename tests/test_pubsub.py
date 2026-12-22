@@ -1956,6 +1956,90 @@ class TestPubSubConnectionKilled:
             wait_for_message(p)
 
 
+@pytest.mark.onlynoncluster
+class TestPubSubUnansweredHealthCheck:
+    """
+    Tests with a connection that is dead although its socket reports no error,
+    as when the server hangs or its machine is gone. The only sign is that the
+    reply to a health check does not come.
+    """
+
+    SOCKET_TIMEOUT = 0.3
+
+    @pytest.fixture()
+    def pubsub(self, request):
+        r = _get_client(
+            redis.Redis,
+            request,
+            health_check_interval=60,
+            socket_timeout=self.SOCKET_TIMEOUT,
+            retry=Retry(NoBackoff(), 1),
+        )
+        with r.pubsub() as p:
+            p.subscribe("foo")
+            assert wait_for_message(p) == make_message("subscribe", "foo", 1)
+            p.connection.next_health_check = 0
+            yield p
+
+    def _silence(self, conn):
+        """Move conn to a socket whose other end, returned here, never answers."""
+        silent, peer = socket.socketpair()
+        silent.settimeout(self.SOCKET_TIMEOUT)
+        conn._sock.close()
+        conn._sock = silent
+        conn._parser.on_connect(conn)
+        return peer
+
+    def test_get_message_reconnects(self, r, pubsub):
+        with self._silence(pubsub.connection) as peer:
+            assert wait_for_message(pubsub, timeout=5) == make_message(
+                "subscribe", "foo", 1
+            )
+            assert peer.recv(65536).count(b"PING") == 1
+        assert pubsub.health_check_response_counter == 0
+
+        r.publish("foo", "hello")
+        assert wait_for_message(pubsub) == make_message("message", "foo", "hello")
+
+    def test_next_get_message_reconnects_if_timeouts_are_not_retried(self, pubsub):
+        """The connections of cluster nodes have such a retry policy."""
+        pubsub.connection.retry = Retry(
+            NoBackoff(), 0, supported_errors=(ConnectionError,)
+        )
+        with self._silence(pubsub.connection):
+            with pytest.raises(TimeoutError, match="health check"):
+                wait_for_message(pubsub, timeout=5)
+            assert wait_for_message(pubsub) == make_message("subscribe", "foo", 1)
+
+    def test_listen_reconnects(self, pubsub):
+        pubsub.connection.health_check_interval = self.SOCKET_TIMEOUT
+        with self._silence(pubsub.connection):
+            assert next(pubsub.listen()) == make_message("subscribe", "foo", 1)
+
+    def test_listen_checks_health_while_waiting(self, r, pubsub):
+        """A quiet channel is checked, and the checks are not yielded."""
+        conn = pubsub.connection
+        conn.health_check_interval = 0.1
+        sock = conn._sock
+        timer = threading.Timer(0.5, r.publish, ("foo", "hello"))
+        with mock.patch.object(conn, "send_command", wraps=conn.send_command) as send:
+            timer.start()
+            assert next(pubsub.listen()) == make_message("message", "foo", "hello")
+        timer.join()
+        assert send.call_count > 1
+        assert conn._sock is sock
+
+    def test_late_reader_finds_the_reply(self, pubsub):
+        """The reply is not overdue if it is waiting in the socket."""
+        conn = pubsub.connection
+        conn.health_check_interval = 0.1
+        sock = conn._sock
+        for _ in range(4):
+            assert pubsub.get_message() is None
+            time.sleep(self.SOCKET_TIMEOUT + 0.1)
+        assert conn._sock is sock
+
+
 class TestPubSubTimeouts:
     def test_get_message_with_timeout_returns_none(self, r):
         p = r.pubsub()

@@ -92,6 +92,7 @@ from redis.exceptions import (
     PubSubError,
     RedisError,
     ResponseError,
+    TimeoutError,
     WatchError,
 )
 from redis.himport import HImportRegistry, parse_himport_set_args
@@ -1359,6 +1360,7 @@ class PubSub:
         self.pending_unsubscribe_patterns = set()
         self.shard_channels = {}
         self.pending_unsubscribe_shard_channels = set()
+        self._health_check_sent_at: float | None = None
         self._lock = asyncio.Lock()
 
     #: The per-client OpenTelemetry configuration of the connection pool. Read once
@@ -1437,6 +1439,7 @@ class PubSub:
             self.pending_unsubscribe_patterns = set()
             self.shard_channels = {}
             self.pending_unsubscribe_shard_channels = set()
+            self._health_check_sent_at = None
 
     @deprecated_function(version="5.0.1", reason="Use aclose() instead", name="close")
     async def close(self) -> None:
@@ -1460,6 +1463,8 @@ class PubSub:
 
     async def on_connect(self, connection: Connection):
         """Re-subscribe to any channels and patterns previously subscribed to"""
+        # Replies to earlier health checks were lost with the old connection
+        self._health_check_sent_at = None
         self.pending_unsubscribe_channels.clear()
         self.pending_unsubscribe_patterns.clear()
         self.pending_unsubscribe_shard_channels.clear()
@@ -1683,13 +1688,16 @@ class PubSub:
         # Connection.read_response signature so it must wait for a
         # major release.
         read_timeout = math.inf if block else timeout
-        response = await self._execute(
-            conn,
-            conn.read_response,
-            timeout=read_timeout,
-            disconnect_on_error=False,
-            push_request=True,
-        )
+
+        async def try_read():
+            response = await conn.read_response(
+                timeout=read_timeout, disconnect_on_error=False, push_request=True
+            )
+            if response is None:
+                await self._raise_if_health_check_failed(conn)
+            return response
+
+        response = await self._execute(conn, try_read)
 
         if conn.health_check_interval and response in self.health_check_response:
             # ignore the health check message as user might not expect it
@@ -1707,10 +1715,45 @@ class PubSub:
         if (
             conn.health_check_interval
             and asyncio.get_running_loop().time() > conn.next_health_check
+            and self._pending_health_check_age(conn) is None
         ):
             await conn.send_command(
                 "PING", self.HEALTH_CHECK_MESSAGE, check_health=False
             )
+            self._health_check_sent_at = asyncio.get_running_loop().time()
+
+    def _pending_health_check_age(self, conn) -> float | None:
+        """
+        Return for how many seconds the last health check has been waiting for
+        its reply, or None if there is no reply to wait for.
+        """
+        sent_at = self._health_check_sent_at
+        # Everything read from the connection moves next_health_check ahead
+        if sent_at is None or conn.next_health_check > sent_at:
+            return None
+        return asyncio.get_running_loop().time() - sent_at
+
+    async def _raise_if_health_check_failed(self, conn) -> None:
+        """
+        Close the connection and raise TimeoutError if the reply to the last
+        health check is overdue.
+
+        A connection can be dead without any error on its socket, for example
+        when the server hangs or its machine is gone. The retry layer or, if it
+        does not cover timeouts, the next read opens a new connection, and
+        on_connect() restores the subscriptions.
+        """
+        age = self._pending_health_check_age(conn)
+        if (
+            age is None
+            or age < (conn.socket_timeout or conn.health_check_interval)
+            # The reply can arrive just after the read gave up
+            or await conn.can_read()
+        ):
+            return
+        # nowait: closing a TLS connection waits for the server otherwise
+        await conn.disconnect(nowait=True)
+        raise TimeoutError("Timeout waiting for the reply to a health check")
 
     def _normalize_keys(self, data: _NormalizeKeysT) -> _NormalizeKeysT:
         """
@@ -1845,7 +1888,12 @@ class PubSub:
         started before any subscription finishes without yielding anything.
         """
         while self.subscribed:
-            response = await self.handle_message(await self.parse_response(block=True))
+            # An endless read could neither send a health check nor notice that
+            # the last one was not answered, so read for one interval at most
+            interval = getattr(self.connection, "health_check_interval", 0)
+            response = await self.handle_message(
+                await self.parse_response(block=not interval, timeout=interval)
+            )
             if response is not None:
                 yield response
 

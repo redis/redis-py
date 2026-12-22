@@ -1596,6 +1596,94 @@ class TestPubSubConnectionKilled:
 
 
 @pytest.mark.onlynoncluster
+class TestPubSubUnansweredHealthCheck:
+    """
+    Tests with a connection that is dead although its socket reports no error,
+    as when the server hangs or its machine is gone. The only sign is that the
+    reply to a health check does not come.
+    """
+
+    SOCKET_TIMEOUT = 0.3
+
+    @pytest_asyncio.fixture()
+    async def pubsub(self, create_redis):
+        r = await create_redis(
+            health_check_interval=60,
+            socket_timeout=self.SOCKET_TIMEOUT,
+            retry=Retry(NoBackoff(), 1),
+        )
+        async with r.pubsub() as p:
+            await p.subscribe("foo")
+            assert await wait_for_message(p) == make_message("subscribe", "foo", 1)
+            p.connection.next_health_check = 0
+            yield p
+
+    async def _silence(self, conn):
+        """Move conn to a socket whose other end, returned here, never answers."""
+        silent, peer = socket.socketpair()
+        conn._writer.close()
+        conn._reader, conn._writer = await asyncio.open_connection(sock=silent)
+        conn._parser.on_connect(conn)
+        return peer
+
+    async def test_get_message_reconnects(self, r: redis.Redis, pubsub):
+        with await self._silence(pubsub.connection) as peer:
+            assert await wait_for_message(pubsub, timeout=5) == make_message(
+                "subscribe", "foo", 1
+            )
+            assert peer.recv(65536).count(b"PING") == 1
+
+        await r.publish("foo", "hello")
+        assert await wait_for_message(pubsub) == make_message("message", "foo", "hello")
+
+    async def test_next_get_message_reconnects_if_timeouts_are_not_retried(
+        self, pubsub
+    ):
+        """The connections of cluster nodes have such a retry policy."""
+        pubsub.connection.retry = Retry(
+            NoBackoff(), 0, supported_errors=(ConnectionError,)
+        )
+        with await self._silence(pubsub.connection):
+            with pytest.raises(TimeoutError, match="health check"):
+                await wait_for_message(pubsub, timeout=5)
+            assert await wait_for_message(pubsub) == make_message("subscribe", "foo", 1)
+
+    async def test_listen_reconnects(self, pubsub):
+        pubsub.connection.health_check_interval = self.SOCKET_TIMEOUT
+        with await self._silence(pubsub.connection):
+            async with aclosing(pubsub.listen()) as messages:
+                assert await anext(messages) == make_message("subscribe", "foo", 1)
+
+    async def test_listen_checks_health_while_waiting(self, r: redis.Redis, pubsub):
+        """A quiet channel is checked, and the checks are not yielded."""
+        conn = pubsub.connection
+        conn.health_check_interval = 0.1
+        writer = conn._writer
+
+        async def publish_after_delay():
+            await asyncio.sleep(0.5)
+            await r.publish("foo", "hello")
+
+        with mock.patch.object(conn, "send_command", wraps=conn.send_command) as send:
+            task = create_task(publish_after_delay())
+            async with aclosing(pubsub.listen()) as messages:
+                assert await anext(messages) == make_message("message", "foo", "hello")
+        await task
+        assert send.call_count > 1
+        assert conn._writer is writer
+
+    async def test_late_reader_finds_the_reply(self, pubsub):
+        """The reply is not overdue if the event loop was busy when it came."""
+        conn = pubsub.connection
+        conn.health_check_interval = 0.1
+        writer = conn._writer
+        for _ in range(4):
+            assert await pubsub.get_message() is None
+            time.sleep(self.SOCKET_TIMEOUT + 0.1)
+        assert conn._writer is writer
+
+
+@pytest.mark.onlynoncluster
 class TestPubSubTimeouts:
     async def test_get_message_with_timeout_returns_none(self, pubsub):
         p = pubsub
