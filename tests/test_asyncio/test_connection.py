@@ -40,6 +40,7 @@ from redis.connection import _builtin_connect_func
 from redis.exceptions import (
     AuthenticationError,
     ConnectionError,
+    DataError,
     ExternalAuthProviderError,
     InvalidResponse,
     ResponseError,
@@ -130,7 +131,36 @@ def test_connection_uses_hiredis_command_packer(monkeypatch):
 
     assert isinstance(connection._command_packer, HiredisRespSerializer)
     assert connection.pack_command("SET", "key", "value") == [b"packed"]
-    assert calls == [(b"SET", b"key", b"value")]
+    assert calls == [("SET", "key", "value")]
+
+
+@pytest.mark.fixed_client
+@pytest.mark.skipif(not HIREDIS_AVAILABLE, reason="hiredis is not installed")
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("MGET", *(f"key:{i}" for i in range(1000))),
+        ("SET", "café", "café", "EX", 3600),
+        ("HSET", "h", "i", 2**100, "f", 3.14159265359),
+        ("SET", "key", bytearray(b"value")),
+        ("CLIENT SETNAME", "name"),
+        ("CONFIG\tGET", "maxmemory"),
+    ],
+)
+def test_hiredis_command_packer_matches_python_packer(args):
+    connection = Connection()
+
+    assert b"".join(connection.pack_command(*args)) == b"".join(
+        bytes(part) for part in connection._pack_command_python(*args)
+    )
+
+
+@pytest.mark.fixed_client
+@pytest.mark.skipif(not HIREDIS_AVAILABLE, reason="hiredis is not installed")
+@pytest.mark.parametrize("value", [True, None])
+def test_hiredis_command_packer_rejects_unsupported_types(value):
+    with pytest.raises(DataError):
+        Connection().pack_command("SET", "key", value)
 
 
 @pytest.mark.fixed_client

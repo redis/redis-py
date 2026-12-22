@@ -1,3 +1,4 @@
+import codecs
 import copy
 import functools
 import ipaddress
@@ -227,16 +228,55 @@ def _re_auth_checkout_wait(socket_timeout: float | None) -> float:
     return min(socket_timeout, _RE_AUTH_CHECKOUT_MAX_WAIT_SECONDS)
 
 
+# hiredis encodes exactly these types like the default Encoder; subclasses
+# may override encode() or __repr__(), so they take the Python path
+_HIREDIS_PACKED_TYPES = frozenset((str, bytes, int, float))
+
+
+def _encodes_like_hiredis(encode) -> bool:
+    """
+    Whether ``encode`` produces the same bytes as ``hiredis.pack_command``:
+    the default ``Encoder.encode`` with strict UTF-8.
+    """
+    if encode is None:
+        return True
+    if getattr(encode, "__func__", None) is not Encoder.encode:
+        return False
+    encoder = encode.__self__
+    return (
+        codecs.lookup(encoder.encoding).name == "utf-8"
+        and encoder.encoding_errors == "strict"
+    )
+
+
+def _is_split_command(command) -> bool:
+    """
+    Whether the command name does not go to the server as one argument:
+    ``str`` names are split on whitespace, other names on spaces.
+    """
+    if isinstance(command, str):
+        if command.isalnum():
+            return False
+        name = command.encode()
+        return name.split() != [name]
+    return b" " in command
+
+
 class HiredisRespSerializer:
     def __init__(self, fallback=None, encode=None):
         self._fallback = fallback
         self._encode = encode
+        self._packs_natively = _encodes_like_hiredis(encode)
 
     def pack(self, *args: List):
         """Pack a series of arguments into the Redis protocol"""
-        if self._fallback is not None and any(
-            isinstance(arg, memoryview) for arg in args
+        if (
+            self._packs_natively
+            and _HIREDIS_PACKED_TYPES.issuperset(map(type, args))
+            and not _is_split_command(args[0])
         ):
+            return [hiredis.pack_command(args)]
+        if self._fallback is not None and memoryview in map(type, args):
             return self._fallback(*args)
         output = []
 
