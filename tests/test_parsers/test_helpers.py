@@ -10,6 +10,7 @@ from redis._parsers.helpers import (
     parse_acl_log_resp3_to_resp2_legacy,
     parse_client_info,
     parse_client_list,
+    parse_cluster_info,
     parse_command,
     parse_function_stats_resp3_to_resp2_legacy,
     parse_function_stats_unified,
@@ -531,3 +532,17 @@ def test_resp3_to_resp2_legacy_decoded_scores_are_str():
         b"key",
         [[b"m", b"0.1"]],
     ]
+
+
+@pytest.mark.fixed_client
+def test_parse_cluster_info_preserves_colons_in_values():
+    raw = (
+        b"cluster_state:ok\r\n"
+        b"cluster_my_endpoint:127.0.0.1:6379\r\n"
+        b"cluster_ipv6_endpoint:[::1]:6379\r\n"
+    )
+    assert parse_cluster_info(raw) == {
+        "cluster_state": "ok",
+        "cluster_my_endpoint": "127.0.0.1:6379",
+        "cluster_ipv6_endpoint": "[::1]:6379",
+    }

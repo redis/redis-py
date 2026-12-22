@@ -1263,7 +1263,7 @@ def parse_stralgo_resp3_unified(response, **options):
 
 def parse_cluster_info(response, **options):
     response = str_if_bytes(response)
-    return dict(line.split(":") for line in response.splitlines() if line)
+    return dict(line.split(":", 1) for line in response.splitlines() if line)
 
 
 def _parse_node_line(line):
