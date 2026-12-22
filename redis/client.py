@@ -59,6 +59,7 @@ from redis.connection import (
     ConnectionPool,
     SSLConnection,
     UnixDomainSocketConnection,
+    _is_reset_command,
 )
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
 from redis.driver_info import DriverInfo, resolve_driver_info
@@ -949,7 +950,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             key, fieldset_name, values = himport_set
             return self._himport_execute_set(conn, key, fieldset_name, values)
         conn.send_command(*args, **options)
-        return self.parse_response(
+        response = self.parse_response(
             conn,
             command_name,
             _block_time=(
@@ -960,6 +961,16 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             ),
             **options,
         )
+        if _is_reset_command(args):
+            # RESET succeeded, so the server-side session is back to its
+            # defaults (db 0, RESP2, no client name, the default user)
+            # while this connection is still configured for the
+            # handshaken session. Re-run the handshake before the
+            # connection is released to the pool or reused, or the next
+            # command would silently run in the reset state. A failed
+            # RESET raises from parse_response above and never gets here.
+            conn._after_reset()
+        return response
 
     def _himport_reconcile_discards(self, conn):
         """Delegate to the shared sync HIMPORT executor."""
@@ -2395,6 +2406,8 @@ class Pipeline(Redis):
                 "Wrong number of response items from pipeline execution"
             )
 
+        self._after_reset_if_needed(connection, commands, response)
+
         # find any errors in the response and raise if necessary
         if raise_on_error:
             self.raise_first_error(commands, response)
@@ -2466,12 +2479,31 @@ class Pipeline(Redis):
         # every reply has already been drained.
         if auth_error is not None:
             raise auth_error
+        self._after_reset_if_needed(connection, commands, responses)
         if prep_error is not None:
             raise prep_error
         if raise_on_error:
             self.raise_first_error(commands, responses)
 
         return responses
+
+    def _after_reset_if_needed(self, connection, commands, responses):
+        # A RESET that succeeded inside the batch returned the
+        # server-side session to its defaults. Commands after it in the
+        # same batch were already on the wire and ran in that reset
+        # state, but the connection itself must be handshaken again
+        # before it goes back to the pool. This runs before
+        # raise_on_error handling so an error in another command does
+        # not skip it; an auth error needs no help here, as it already
+        # marks the connection for a new handshake before its next use.
+        for (args, options), response in zip(commands, responses):
+            if (
+                EMPTY_RESPONSE not in options
+                and _is_reset_command(args)
+                and not isinstance(response, Exception)
+            ):
+                connection._after_reset()
+                return
 
     def raise_first_error(self, commands, response):
         for i, r in enumerate(response):

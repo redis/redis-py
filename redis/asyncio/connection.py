@@ -1287,6 +1287,23 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         """Initialize the connection, authenticate and select a database"""
         await self.on_connect_check_health(check_health=True)
 
+    async def _after_reset(self) -> None:
+        # A successful RESET cleared the server-side session this
+        # connection was handshaken into: db 0, RESP2, no client name or
+        # library info, the default user, and no prepared HIMPORT
+        # fieldsets, tracking or maintenance notifications. Mark the
+        # connection as needing the handshake again and run it now, on
+        # the same socket, so the connection is never handed back to a
+        # pool (or reused by its owner) in the reset state. ``connect``
+        # reuses the kept-socket handshake path, including its retry and
+        # connect callbacks; if the handshake fails, that path leaves
+        # the connection disconnected or marked ``_needs_auth``, never
+        # silently reusable.
+        self._reset_himport_state()
+        self.handshake_metadata = {}
+        self._needs_auth = True
+        await self.connect()
+
     async def _do_resp2_auth(self, auth_args) -> None:
         """Authenticate with the original credentials, retrying pre-6.0 AUTH."""
         # avoid checking health here -- PING will fail if we try

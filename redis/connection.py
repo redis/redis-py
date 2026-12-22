@@ -344,6 +344,18 @@ class ConnectionInterface:
     def on_connect(self):
         pass
 
+    def _after_reset(self):
+        """
+        Restore the configured session after a successful ``RESET``.
+
+        ``RESET`` returns the server-side context to its defaults (db 0,
+        RESP2, no client name, the default user), so the connection must
+        not be reused until the handshake has run again. Implementations
+        that cannot re-run the handshake drop the connection instead, so
+        the next use opens a fresh, fully handshaken socket.
+        """
+        self.disconnect()
+
     @abstractmethod
     def disconnect(self, *args, **kwargs):
         pass
@@ -1533,6 +1545,23 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
     def on_connect(self):
         self.on_connect_check_health(check_health=True)
 
+    def _after_reset(self):
+        # A successful RESET cleared the server-side session this
+        # connection was handshaken into: db 0, RESP2, no client name or
+        # library info, the default user, and no prepared HIMPORT
+        # fieldsets, tracking or maintenance notifications. Mark the
+        # connection as needing the handshake again and run it now, on
+        # the same socket, so the connection is never handed back to a
+        # pool (or reused by its owner) in the reset state. ``connect``
+        # reuses the kept-socket handshake path, including its retry and
+        # connect callbacks; if the handshake fails, that path leaves
+        # the connection disconnected or marked ``_needs_auth``, never
+        # silently reusable.
+        self._reset_himport_state()
+        self.handshake_metadata = {}
+        self._needs_auth = True
+        self.connect()
+
     def _do_resp2_auth(self, auth_args) -> None:
         """Authenticate with the original credentials, retrying pre-6.0 AUTH."""
         # avoid checking health here -- PING will fail if we try
@@ -2378,6 +2407,18 @@ def _cache_owned_command(args) -> str | None:
     return None
 
 
+def _is_reset_command(args) -> bool:
+    """
+    Whether ``args`` is a ``RESET`` command the server would accept.
+
+    Matches every spelling ``pack_command`` accepts, like
+    ``_cache_owned_command``, but ``RESET`` takes no arguments: a call
+    with extra arguments is an arity error on the server and resets
+    nothing, so it must not trigger a re-handshake either.
+    """
+    return len(args) == 1 and _cache_owned_command(args) == "RESET"
+
+
 _IMMUTABLE_TYPES = (bytes, str, int, float, bool, type(None))
 
 
@@ -2512,6 +2553,14 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
 
     def on_connect(self):
         self._conn.on_connect()
+
+    def _after_reset(self):
+        # ``RESET`` is refused on a cache-managed connection before it is
+        # sent, so this is only reachable if the wrapped connection was
+        # reset some other way. Re-running its handshake fires the
+        # tracking callback, which flushes the cache and re-enables
+        # tracking on the reset session.
+        self._conn._after_reset()
 
     def disconnect(self, *args, **kwargs):
         with self._cache_lock:

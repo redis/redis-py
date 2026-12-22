@@ -2871,3 +2871,162 @@ class TestMemoryviewPacking:
                 sender.sendall(chunk)
             sender.shutdown(socket.SHUT_WR)
             assert stream.read() == b"*2\r\n$4\r\nECHO\r\n$3\r\nace\r\n"
+
+
+@pytest.mark.fixed_client
+class TestResetRehandshake:
+    """
+    ``RESET`` returns the server-side session to its defaults, so the
+    client re-runs the connection handshake before the connection is
+    reused or returned to the pool.
+    """
+
+    @pytest.fixture(autouse=True)
+    async def _disconnect_after_the_test(self):
+        self._connections = []
+        yield
+        for conn in self._connections:
+            await conn.disconnect(nowait=True)
+
+    def _client(self, replies=None, **kwargs):
+        sent = []
+        conn = Connection(**kwargs)
+        self._connections.append(conn)
+        writer = mock.Mock()
+        writer.transport.is_closing.return_value = False
+        writer.drain = mock.AsyncMock()
+        writer.wait_closed = mock.AsyncMock()
+        conn._reader = mock.Mock()
+        conn._writer = writer
+        conn._needs_auth = False
+        conn._parser = mock.Mock()
+        conn.can_read = mock.AsyncMock(return_value=False)
+
+        async def send_command(*args, **send_kwargs):
+            sent.append(args)
+
+        async def read_response(*args, **read_kwargs):
+            if replies is not None:
+                return next(replies)
+            last = sent[-1][0] if sent else None
+            if last == "HELLO":
+                return {b"proto": 3}
+            if last == "RESET":
+                return b"RESET"
+            if last == "PING":
+                return b"PONG"
+            return b"OK"
+
+        conn.send_command = mock.AsyncMock(side_effect=send_command)
+        conn.read_response = mock.AsyncMock(side_effect=read_response)
+        pool = ConnectionPool(max_connections=1, **kwargs)
+        pool._available_connections.append(conn)
+        return Redis(connection_pool=pool), conn, pool, sent
+
+    async def test_reset_rehandshakes_before_pool_reuse(self):
+        client, conn, pool, sent = self._client(
+            db=2,
+            protocol=3,
+            client_name="ana",
+            username="user",
+            password="pass",
+        )
+        conn._himport_prepared = {"fs": 1}
+
+        assert await client.reset() == b"RESET"
+
+        # The handshake ran again, in order, before reset() returned:
+        # protocol and auth via HELLO, then client name/info and db.
+        assert sent[0] == ("RESET",)
+        assert sent[1] == ("HELLO", 3, "AUTH", "user", "pass")
+        assert ("CLIENT", "SETNAME", "ana") in sent
+        assert sent[-1] == ("SELECT", 2)
+        assert not conn._needs_auth
+        # RESET dropped the prepared HIMPORT fieldsets server-side
+        assert conn._himport_prepared == {}
+        # The connection went back to the pool already handshaken
+        assert pool._available_connections == [conn]
+
+        # Pool reuse sends the next command on the same connection,
+        # after the re-handshake
+        assert await client.ping() is True
+        assert sent[-1] == ("PING",)
+        assert pool._available_connections == [conn]
+
+    async def test_reset_resp2_reauthenticates_and_reselects(self):
+        client, conn, pool, sent = self._client(
+            db=1, protocol=2, client_name="ana", password="pass"
+        )
+
+        assert await client.reset() == "RESET"
+
+        assert sent[0] == ("RESET",)
+        assert sent[1] == ("AUTH", "pass")
+        assert ("CLIENT", "SETNAME", "ana") in sent
+        assert sent[-1] == ("SELECT", 1)
+        assert not any(command[0] == "HELLO" for command in sent)
+
+    @pytest.mark.parametrize("command", ["reset", b"RESET", " RESET "])
+    async def test_execute_command_reset_spellings_rehandshake(self, command):
+        client, conn, pool, sent = self._client(db=2, protocol=3)
+
+        await client.execute_command(command)
+
+        assert sent[0] == (command,)
+        assert ("HELLO", 3) in sent
+        assert sent[-1] == ("SELECT", 2)
+
+    async def test_failed_reset_does_not_rehandshake(self):
+        client, conn, pool, sent = self._client(db=2, protocol=3)
+        conn.read_response = mock.AsyncMock(
+            side_effect=ResponseError("ERR unknown command")
+        )
+
+        with pytest.raises(ResponseError):
+            await client.reset()
+
+        assert sent == [("RESET",)]
+
+    async def test_reset_with_extra_args_does_not_rehandshake(self):
+        # The server rejects RESET with arguments and resets nothing
+        client, conn, pool, sent = self._client(db=2, protocol=3)
+
+        await client.execute_command("RESET", "extra")
+
+        assert sent == [("RESET", "extra")]
+
+    async def test_pipeline_reset_rehandshakes_before_pool_reuse(self):
+        replies = iter([b"RESET", b"PONG", {b"proto": 3}, b"OK", b"OK", b"OK", b"OK"])
+        client, conn, pool, sent = self._client(
+            replies=replies, db=2, protocol=3, client_name="ana"
+        )
+        conn.send_packed_command = mock.AsyncMock()
+
+        pipe = client.pipeline(transaction=False)
+        pipe.execute_command("RESET")
+        pipe.ping()
+        assert await pipe.execute() == [b"RESET", True]
+
+        # After the batch replies were read, the handshake ran again
+        # before the connection went back to the pool
+        assert sent[0] == ("HELLO", 3)
+        assert ("CLIENT", "SETNAME", "ana") in sent
+        assert sent[-1] == ("SELECT", 2)
+        assert pool._available_connections == [conn]
+
+    async def test_handshake_failure_after_reset_is_not_silently_reusable(self):
+        client, conn, pool, sent = self._client(db=2, protocol=3)
+        conn.retry = Retry(NoBackoff(), 0)
+        replies = iter([b"RESET", {b"proto": 2}])
+
+        async def read_response(*args, **kwargs):
+            return next(replies)
+
+        conn.read_response = mock.AsyncMock(side_effect=read_response)
+
+        with pytest.raises(ConnectionError, match="Invalid RESP version"):
+            await client.reset()
+
+        # The connection is disconnected or marked for a new handshake,
+        # never returned to the pool as if it were still handshaken
+        assert not conn.is_connected or conn._needs_auth

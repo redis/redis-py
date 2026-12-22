@@ -76,6 +76,7 @@ from redis.commands import (
 )
 from redis.commands.helpers import parse_pubsub_subscriptions, pubsub_subscription_args
 from redis.commands.metadata import _BLOCK_TIME_ARGUMENTS, _block_time_seconds
+from redis.connection import _is_reset_command
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
 from redis.driver_info import DriverInfo, resolve_driver_info
 from redis.event import (
@@ -964,7 +965,7 @@ class Redis(
             key, fieldset_name, values = himport_set
             return await self._himport_execute_set(conn, key, fieldset_name, values)
         await conn.send_command(*args)
-        return await self.parse_response(
+        response = await self.parse_response(
             conn,
             command_name,
             _block_time=(
@@ -975,6 +976,16 @@ class Redis(
             ),
             **options,
         )
+        if _is_reset_command(args):
+            # RESET succeeded, so the server-side session is back to its
+            # defaults (db 0, RESP2, no client name, the default user)
+            # while this connection is still configured for the
+            # handshaken session. Re-run the handshake before the
+            # connection is released to the pool or reused, or the next
+            # command would silently run in the reset state. A failed
+            # RESET raises from parse_response above and never gets here.
+            await conn._after_reset()
+        return response
 
     async def _himport_reconcile_discards(self, conn):
         """Delegate to the shared async HIMPORT executor."""
@@ -2436,6 +2447,8 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 "Wrong number of response items from pipeline execution"
             ) from None
 
+        await self._after_reset_if_needed(connection, commands, response)
+
         # find any errors in the response and raise if necessary
         if raise_on_error:
             self.raise_first_error(commands, response)
@@ -2522,11 +2535,30 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         # every reply has already been drained.
         if auth_error is not None:
             raise auth_error
+        await self._after_reset_if_needed(connection, commands, response)
         if prep_error is not None:
             raise prep_error
         if raise_on_error:
             self.raise_first_error(commands, response)
         return response
+
+    async def _after_reset_if_needed(self, connection, commands, responses):
+        # A RESET that succeeded inside the batch returned the
+        # server-side session to its defaults. Commands after it in the
+        # same batch were already on the wire and ran in that reset
+        # state, but the connection itself must be handshaken again
+        # before it goes back to the pool. This runs before
+        # raise_on_error handling so an error in another command does
+        # not skip it; an auth error needs no help here, as it already
+        # marks the connection for a new handshake before its next use.
+        for (args, options), response in zip(commands, responses):
+            if (
+                EMPTY_RESPONSE not in options
+                and _is_reset_command(args)
+                and not isinstance(response, Exception)
+            ):
+                await connection._after_reset()
+                return
 
     def raise_first_error(self, commands: CommandStackT, response: Iterable[Any]):
         for i, r in enumerate(response):
