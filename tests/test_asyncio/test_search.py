@@ -4957,3 +4957,43 @@ async def _queue_parsed_commands(ft):
     ]
     # ``profile`` and ``syndump`` queue synchronously on pipelines.
     return [await res if asyncio.iscoroutine(res) else res for res in queued]
+
+
+@pytest.mark.redismod
+@pytest.mark.fixed_client
+async def test_async_info_default_client_matches_resp2_shape(stack_url):
+    # Live check: the default asyncio client (RESP3 wire, legacy responses)
+    # must return the same FT.INFO shape as protocol=2. See issue #4806.
+    # Pin the client options so CLI --protocol / --legacy-responses cannot
+    # change the scenario.
+    r2 = redis.Redis.from_url(
+        stack_url, protocol=2, decode_responses=True, legacy_responses=True
+    )
+    rd = redis.Redis.from_url(stack_url, decode_responses=True, legacy_responses=True)
+    r3 = redis.Redis.from_url(
+        stack_url, protocol=3, decode_responses=True, legacy_responses=True
+    )
+    try:
+        await rd.flushdb()
+        await rd.ft("idx").create_index(
+            [TextField("title", weight=2.0), TagField("tag")],
+            definition=IndexDefinition(prefix=["doc:"]),
+        )
+        info2 = await r2.ft("idx").info()
+        infod = await rd.ft("idx").info()
+        info3 = await r3.ft("idx").info()
+        for volatile in ("number_of_uses",):
+            info2.pop(volatile, None)
+            infod.pop(volatile, None)
+        assert infod == info2
+        assert infod["index_definition"][3] == ["doc:"]
+        assert infod["Index Errors"][1] == 0
+        assert infod["percent_indexed"] == "1"
+        assert infod["attributes"][0][7] == "2"
+        # Explicit protocol=3 keeps the native RESP3 map.
+        assert isinstance(info3["index_definition"], dict)
+        assert info3["percent_indexed"] == 1.0
+    finally:
+        await r2.aclose()
+        await rd.aclose()
+        await r3.aclose()
