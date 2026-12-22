@@ -3,6 +3,9 @@ import time
 import pytest
 import pytest_asyncio
 import redis.asyncio as redis
+from redis.asyncio.cluster import RedisCluster
+from redis.commands.timeseries import AsyncClusterPipeline, AsyncPipeline
+from redis.exceptions import CrossSlotTransactionError
 from redis.utils import SENTINEL
 from tests.conftest import (
     assert_resp_response,
@@ -2095,3 +2098,74 @@ def test_ts_callbacks_keep_null_key_and_labels():
     assert callbacks["TS.MGET"]([[b"null", [[b"region", b"null"]], []]]) == [
         {"null": [{"region": "null"}, None, None]}
     ]
+
+
+@pytest.mark.fixed_client
+async def test_ts_pipeline_on_standalone_client():
+    # Server-free: a standalone asyncio client still gets the TimeSeries
+    # pipeline that talks through ``connection_pool``.
+    r = redis.Redis()
+    pipe = r.ts().pipeline()
+    try:
+        assert isinstance(pipe, AsyncPipeline)
+        # Standalone pipelines stay transactional when ``transaction`` is omitted.
+        assert pipe.is_transaction is True
+        assert r.ts().pipeline(transaction=False).is_transaction is False
+    finally:
+        await r.aclose()
+
+
+@pytest.mark.fixed_client
+async def test_ts_pipeline_on_cluster_client():
+    # Regression for #4807: asyncio RedisCluster has no ``connection_pool``,
+    # so ``ts().pipeline()`` must return a cluster pipeline instead of
+    # raising AttributeError. Construction does not need a live cluster.
+    rc = RedisCluster(host="127.0.0.1", port=16379)
+    try:
+        pipe = rc.ts().pipeline()
+        assert isinstance(pipe, AsyncClusterPipeline)
+        assert pipe.cluster_client is rc
+        # Cluster module pipelines default to non-transactional, matching sync.
+        assert not pipe._transaction
+        assert rc.ts().pipeline(transaction=False)._transaction is False
+        assert rc.ts().pipeline(transaction=True)._transaction is True
+        wrapped = rc.pipeline().ts()
+        assert wrapped is not None
+    finally:
+        await rc.aclose()
+
+
+@pytest.mark.onlycluster
+@pytest.mark.redismod
+async def test_ts_cluster_pipeline_executes(request):
+    rc = RedisCluster.from_url(
+        request.config.getoption("--redis-url"), decode_responses=True
+    )
+    await rc.initialize()
+    try:
+        await rc.flushdb(target_nodes=RedisCluster.PRIMARIES)
+        pipe = rc.ts().pipeline()
+        assert isinstance(pipe, AsyncClusterPipeline)
+        pipe.create("ts-cluster-pipe")
+        pipe.add("ts-cluster-pipe", 1, 1.5)
+        pipe.get("ts-cluster-pipe")
+        created, added, got = await pipe.execute()
+        assert created is True
+        assert added == 1
+        assert got[1] == 1.5
+        await rc.delete("ts-cluster-pipe")
+
+        # Default cluster batches may span hash slots. An explicit
+        # transaction still rejects a cross-slot batch.
+        pipe = rc.ts().pipeline()
+        pipe.create("ts-slot-a")
+        pipe.create("ts-slot-b")
+        assert await pipe.execute() == [True, True]
+        tx = rc.ts().pipeline(transaction=True)
+        tx.create("ts-slot-a")
+        tx.create("ts-slot-b")
+        with pytest.raises(CrossSlotTransactionError):
+            await tx.execute()
+        await rc.delete("ts-slot-a", "ts-slot-b")
+    finally:
+        await rc.aclose()
