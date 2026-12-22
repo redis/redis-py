@@ -191,7 +191,7 @@ class VectorSetCommands(CommandsProtocol):
         count: int | None = None,
         ef: Number | None = None,
         filter: str | None = None,
-        filter_ef: str | None = None,
+        filter_ef: int | None = None,
         truth: bool | None = False,
         no_thread: bool | None = False,
         epsilon: Number | None = None,
@@ -207,7 +207,7 @@ class VectorSetCommands(CommandsProtocol):
         count: int | None = None,
         ef: Number | None = None,
         filter: str | None = None,
-        filter_ef: str | None = None,
+        filter_ef: int | None = None,
         truth: bool | None = False,
         no_thread: bool | None = False,
         epsilon: Number | None = None,
@@ -222,7 +222,7 @@ class VectorSetCommands(CommandsProtocol):
         count: int | None = None,
         ef: Number | None = None,
         filter: str | None = None,
-        filter_ef: str | None = None,
+        filter_ef: int | None = None,
         truth: bool | None = False,
         no_thread: bool | None = False,
         epsilon: Number | None = None,
@@ -282,19 +282,19 @@ class VectorSetCommands(CommandsProtocol):
                 pieces.append("WITHATTRIBS")
                 options[CallbacksOptions.WITHATTRIBS.value] = True
 
-        if count:
+        if count is not None:
             pieces.extend(["COUNT", count])
 
-        if epsilon:
+        if epsilon is not None:
             pieces.extend(["EPSILON", epsilon])
 
-        if ef:
+        if ef is not None:
             pieces.extend(["EF", ef])
 
-        if filter:
+        if filter is not None:
             pieces.extend(["FILTER", filter])
 
-        if filter_ef:
+        if filter_ef is not None:
             pieces.extend(["FILTER-EF", filter_ef])
 
         if truth:

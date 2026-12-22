@@ -1,6 +1,6 @@
 import json
 import random
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 import numpy as np
 import pytest
 import pytest_asyncio
@@ -570,6 +570,43 @@ async def test_vsim_epsilon(d_client):
 
     res2 = await d_client.vset().vsim("myset", [2, 1, 1], epsilon=0.5)
     assert 4 == len(res2)
+
+
+async def test_vsim_zero_options_are_sent():
+    # FILTER-EF 0 is a documented value (explore until COUNT is satisfied)
+    # and EPSILON 0 is the lower bound of its range; explicitly passed zero
+    # options must reach the server instead of being dropped as falsy.
+    vset = async_redis.Redis().vset()
+    vset.execute_command = AsyncMock(return_value=[])
+
+    await vset.vsim(
+        "myset",
+        [1.0, 0.0],
+        count=0,
+        ef=0,
+        filter=".index > 28",
+        filter_ef=0,
+        epsilon=0.0,
+    )
+
+    vset.execute_command.assert_awaited_once_with(
+        "VSIM",
+        "myset",
+        "VALUES",
+        2,
+        1.0,
+        0.0,
+        "COUNT",
+        0,
+        "EPSILON",
+        0.0,
+        "EF",
+        0,
+        "FILTER",
+        ".index > 28",
+        "FILTER-EF",
+        0,
+    )
 
 
 @skip_if_server_version_lt("7.9.0")
