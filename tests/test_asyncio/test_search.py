@@ -4957,3 +4957,16 @@ async def _queue_parsed_commands(ft):
     ]
     # ``profile`` and ``syndump`` queue synchronously on pipelines.
     return [await res if asyncio.iscoroutine(res) else res for res in queued]
+
+
+@pytest.mark.onlycluster
+@pytest.mark.parametrize("search_first", [True, False])
+async def test_cluster_search_queue(r, search_first):
+    pipe = r.ft("idx").pipeline() if search_first else r.pipeline()
+    ft = pipe if search_first else pipe.ft("idx")
+    pipe.set("key", "value")
+    assert await ft.search("hello") is pipe
+    assert await ft.info() is pipe
+    assert await ft.aggregate(aggregations.AggregateRequest("*")) is pipe
+    assert await ft.spellcheck("hello") is pipe
+    assert len(pipe) == 5

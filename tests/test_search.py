@@ -7045,3 +7045,22 @@ def _queue_parsed_commands(ft):
         ft.sugget("ac", "he"),
         ft.sugget("ac", "he", with_scores=True),
     ]
+
+
+@pytest.mark.onlycluster
+@pytest.mark.parametrize("search_first", [True, False])
+def test_cluster_search_queue(r, search_first, monkeypatch):
+    pipe = r.ft("idx").pipeline() if search_first else r.pipeline()
+
+    # A regression would otherwise repeatedly enqueue GETs while parsing RESP2.
+    def reject_indexing(self, key):
+        pytest.fail("a queued pipeline was indexed as a search response")
+
+    monkeypatch.setattr(type(pipe), "__getitem__", reject_indexing)
+    ft = pipe if search_first else pipe.ft("idx")
+    pipe.set("key", "value")
+    assert ft.search("hello") is pipe
+    assert ft.info() is pipe
+    assert ft.aggregate(aggregations.AggregateRequest("*")) is pipe
+    assert ft.spellcheck("hello") is pipe
+    assert len(pipe) == 5

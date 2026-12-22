@@ -1,9 +1,14 @@
 from typing import Literal
 
+from redis.asyncio.cluster import ClusterPipeline as AsyncRedisClusterPipeline
+from redis.asyncio.cluster import RedisCluster as AsyncRedisCluster
 from redis.client import Pipeline as RedisPipeline
+from redis.cluster import ClusterPipeline as RedisClusterPipeline
+from redis.cluster import RedisCluster
+from redis.exceptions import RedisClusterException
 
 from ...asyncio.client import Pipeline as AsyncioPipeline
-from ...utils import check_protocol_version
+from ...utils import SENTINEL, check_protocol_version
 from ..helpers import get_legacy_responses, get_protocol_version
 from .commands import (
     AGGREGATE_CMD,
@@ -96,17 +101,27 @@ class Search(SearchCommands):
         self.client = client
         self.index_name = index_name
         self.execute_command = client.execute_command
-        self._pipeline = client.pipeline
         self._init_module_callbacks()
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(self, transaction=SENTINEL, shard_hint=None):
         """Creates a pipeline for the SEARCH module, that can be used for executing
         SEARCH commands, as well as classic core commands.
+
+        Transactions default to off in cluster mode because search commands
+        are keyless. Standalone pipelines default to transactions as before.
         """
+        if isinstance(self.client, RedisCluster):
+            if shard_hint:
+                raise RedisClusterException("shard_hint is deprecated in cluster mode")
+            p = self.client._make_pipeline(
+                ClusterPipeline, False if transaction is SENTINEL else transaction
+            )
+            p.index_name = self.index_name
+            return p
         p = Pipeline(
             connection_pool=self.client.connection_pool,
             response_callbacks=self.client.response_callbacks,
-            transaction=transaction,
+            transaction=True if transaction is SENTINEL else transaction,
             shard_hint=shard_hint,
         )
         p.index_name = self.index_name
@@ -157,14 +172,25 @@ class AsyncSearch(Search, AsyncSearchCommands):
             await self._pipeline.execute()
             self.current_chunk = 0
 
-    def pipeline(self, transaction=True, shard_hint=None):
+    def pipeline(self, transaction=SENTINEL, shard_hint=None):
         """Creates a pipeline for the SEARCH module, that can be used for executing
         SEARCH commands, as well as classic core commands.
+
+        Transactions default to off in cluster mode because search commands
+        are keyless. Standalone pipelines default to transactions as before.
         """
+        if isinstance(self.client, AsyncRedisCluster):
+            if shard_hint:
+                raise RedisClusterException("shard_hint is deprecated in cluster mode")
+            p = AsyncClusterPipeline(
+                self.client, False if transaction is SENTINEL else transaction
+            )
+            p.index_name = self.index_name
+            return p
         p = AsyncPipeline(
             connection_pool=self.client.connection_pool,
             response_callbacks=self.client.response_callbacks,
-            transaction=transaction,
+            transaction=True if transaction is SENTINEL else transaction,
             shard_hint=shard_hint,
         )
         p.index_name = self.index_name
@@ -241,4 +267,20 @@ class AsyncPipeline(AsyncSearchCommands, AsyncioPipeline, Pipeline):
         plain method) appears earlier in the MRO than ``Pipeline.client``
         (a property) and would otherwise shadow it.
         """
+        return self
+
+
+class ClusterPipeline(SearchCommands, RedisClusterPipeline):
+    """Queue search and core commands on a cluster."""
+
+    @property
+    def client(self):
+        return self
+
+
+class AsyncClusterPipeline(AsyncSearchCommands, AsyncRedisClusterPipeline):
+    """Queue async search and core commands on a cluster."""
+
+    @property
+    def client(self):
         return self
