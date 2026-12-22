@@ -451,3 +451,89 @@ class TestParseSpellcheckResp3:
         s = _make_search()
         # ``_parse_spellcheck`` short-circuits on ``res == 0``.
         assert s._parse_spellcheck_resp3(0) == {}
+
+
+@pytest.mark.fixed_client
+class TestParseSearchResp3Native:
+    """Regression tests for ``SearchCommands._parse_search_resp3_native`` (#4819)."""
+
+    def test_decodes_format_and_preserves_binary_fields(self):
+        """With ``NEVER_DECODE``, the RESP3 wire returns raw bytes for the
+        ``format`` value alongside keys, results, and warnings."""
+        raw_vec = b"\x80\x81\xfe\xff"
+        res = {
+            b"total_results": 1,
+            b"format": b"STRING",
+            b"results": [
+                {
+                    b"id": b"doc:1",
+                    b"extra_attributes": {
+                        b"title": b"hello",
+                        b"embedding": raw_vec,
+                    },
+                },
+            ],
+            b"warning": [b"slow query"],
+        }
+        query = (
+            Query("hello")
+            .return_field("title")
+            .return_field("embedding", decode_field=False)
+        )
+
+        out = _make_search()._parse_search_resp3_native(res, query=query)
+
+        assert out["format"] == "STRING"
+        assert out["total_results"] == 1
+        assert out["warning"] == ["slow query"]
+        assert out["results"] == [
+            {
+                "id": "doc:1",
+                "extra_attributes": {"title": "hello", "embedding": raw_vec},
+            }
+        ]
+
+    def test_format_already_str_or_absent(self):
+        s = _make_search()
+        assert s._parse_search_resp3_native({"format": "EXPAND", "results": []}) == {
+            "format": "EXPAND",
+            "results": [],
+        }
+        assert s._parse_search_resp3_native({"total_results": 0, "results": []}) == {
+            "total_results": 0,
+            "results": [],
+        }
+
+    def test_sync_search_protocol3_decodes_format(self):
+        client = Redis(protocol=3, decode_responses=True)
+        wire_reply = {
+            b"total_results": 1,
+            b"format": b"STRING",
+            b"results": [
+                {b"id": b"doc:1", b"extra_attributes": {b"title": b"hello"}},
+            ],
+            b"warning": [],
+        }
+        with patch.object(client, "execute_command", return_value=wire_reply):
+            res = client.ft("idx").search(Query("hello"))
+
+        assert res["format"] == "STRING"
+        assert res["results"][0]["id"] == "doc:1"
+        assert res["results"][0]["extra_attributes"]["title"] == "hello"
+
+    async def test_async_search_protocol3_decodes_format(self):
+        client = AsyncRedis(protocol=3, decode_responses=True)
+        wire_reply = {
+            b"total_results": 1,
+            b"format": b"STRING",
+            b"results": [
+                {b"id": b"doc:1", b"extra_attributes": {b"title": b"hello"}},
+            ],
+            b"warning": [],
+        }
+        with patch.object(client, "execute_command", return_value=wire_reply):
+            res = await client.ft("idx").search(Query("hello"))
+
+        assert res["format"] == "STRING"
+        assert res["results"][0]["id"] == "doc:1"
+        assert res["results"][0]["extra_attributes"]["title"] == "hello"
