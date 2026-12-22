@@ -2111,6 +2111,25 @@ class TestRedisCommands:
         assert float(await r.get(key)) == pytest.approx(1.75)
 
     @pytest.mark.fixed_client
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    async def test_command_key_specifications_unified_responses(self, create_redis):
+        r2 = await create_redis(protocol=2, legacy_responses=False)
+        r3 = await create_redis(protocol=3, legacy_responses=False)
+        commands = await r2.command()
+        assert commands == await r3.command()
+        assert commands["get"]["key_specifications"] == [
+            {
+                b"flags": [b"RO", b"access"],
+                b"begin_search": {b"type": b"index", b"spec": {b"index": 1}},
+                b"find_keys": {
+                    b"type": b"range",
+                    b"spec": {b"lastkey": 0, b"keystep": 1, b"limit": 0},
+                },
+            }
+        ]
+
+    @pytest.mark.fixed_client
     @skip_if_server_version_lt("8.7.0")
     @pytest.mark.parametrize("protocol", [2, 3])
     async def test_increx_unified_responses(self, create_redis, protocol):

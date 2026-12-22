@@ -1403,6 +1403,37 @@ def parse_command(response, **options):
     return commands
 
 
+def _key_specification_unified(spec):
+    """Return a ``COMMAND`` key specification as a dict on both wires.
+
+    RESP3 sends a key specification, and its ``begin_search`` and ``find_keys``
+    parts with their ``spec``, as maps. RESP2 sends each of them as a flat list
+    of name/value pairs, so turn those lists into the same dicts.
+    """
+    if not isinstance(spec, list):
+        return spec
+    spec = pairs_to_dict(spec)
+    for name, part in spec.items():
+        if str_if_bytes(name) in ("begin_search", "find_keys") and isinstance(
+            part, list
+        ):
+            part = pairs_to_dict(part)
+            for part_name, value in part.items():
+                if str_if_bytes(part_name) == "spec" and isinstance(value, list):
+                    part[part_name] = pairs_to_dict(value)
+            spec[name] = part
+    return spec
+
+
+def _subcommand_unified(subcommand):
+    """Give a raw ``COMMAND`` subcommand entry unified key specifications."""
+    if len(subcommand) <= 8:
+        return subcommand
+    subcommand = list(subcommand)
+    subcommand[8] = [_key_specification_unified(spec) for spec in subcommand[8]]
+    return subcommand
+
+
 def parse_command_unified(response, **options):
     commands = {}
     for command in response:
@@ -1418,8 +1449,10 @@ def parse_command_unified(response, **options):
             cmd_dict["acl_categories"] = {str_if_bytes(c) for c in command[6]}
         if len(command) > 7:
             cmd_dict["tips"] = command[7]
-            cmd_dict["key_specifications"] = command[8]
-            cmd_dict["subcommands"] = command[9]
+            cmd_dict["key_specifications"] = [
+                _key_specification_unified(spec) for spec in command[8]
+            ]
+            cmd_dict["subcommands"] = [_subcommand_unified(s) for s in command[9]]
         commands[cmd_name] = cmd_dict
     return commands
 

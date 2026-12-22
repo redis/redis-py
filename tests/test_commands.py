@@ -9721,6 +9721,36 @@ class TestRedisCommands:
         assert "set" in cmds
         assert "get" in cmds
 
+    @pytest.mark.fixed_client
+    @skip_if_server_version_lt("7.0.0")
+    @skip_if_redis_enterprise()
+    def test_command_key_specifications_unified_responses(self, request):
+        r2 = _get_client(redis.Redis, request, protocol=2, legacy_responses=False)
+        r3 = _get_client(redis.Redis, request, protocol=3, legacy_responses=False)
+        commands = r2.command()
+        assert commands == r3.command()
+        assert commands["get"]["key_specifications"] == [
+            {
+                b"flags": [b"RO", b"access"],
+                b"begin_search": {b"type": b"index", b"spec": {b"index": 1}},
+                b"find_keys": {
+                    b"type": b"range",
+                    b"spec": {b"lastkey": 0, b"keystep": 1, b"limit": 0},
+                },
+            }
+        ]
+        # Subcommands come back as raw entries; their key specifications are
+        # dicts on both protocols too.
+        (memory_usage,) = [
+            sub
+            for sub in commands["memory"]["subcommands"]
+            if sub[0] == b"memory|usage"
+        ]
+        assert memory_usage[8][0][b"begin_search"] == {
+            b"type": b"index",
+            b"spec": {b"index": 2},
+        }
+
     @skip_if_server_version_lt("7.0.0")
     @skip_if_redis_enterprise()
     def test_command_getkeysandflags(self, r: redis.Redis):
