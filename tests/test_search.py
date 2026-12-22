@@ -27,6 +27,7 @@ from redis.commands.search.hybrid_result import HybridCursorResult
 import redis.commands.search.reducers as reducers
 from redis.commands.json.path import Path
 from redis.commands.search import Search
+from redis.commands.search.commands import SearchCommands
 from redis.commands.search.field import (
     GeoField,
     GeoShapeField,
@@ -3850,6 +3851,175 @@ class TestDifferentFieldTypesSearch(SearchTestsBase):
             "SEPARATOR": ";",
             "flags": ["CASESENSITIVE", "SORTABLE", "UNF"],
         }  # fmt: skip
+
+    @pytest.mark.fixed_client
+    def test_parse_info_resp3_to_legacy_matches_resp2_shape(self):
+        # Hand-built RESP3 FT.INFO reply. The default client uses this
+        # parser so the Python shape matches protocol=2 (issue #4806).
+        resp3 = {
+            b"index_name": b"idx",
+            b"index_options": [],
+            b"index_definition": {
+                b"key_type": b"HASH",
+                b"prefixes": [b"doc:"],
+                b"default_score": 1.0,
+                b"indexes_all": b"false",
+            },
+            b"attributes": [
+                {
+                    b"identifier": b"title",
+                    b"attribute": b"title",
+                    b"type": b"TEXT",
+                    b"WEIGHT": 2.0,
+                    b"flags": [],
+                }
+            ],
+            b"inverted_sz_mb": 0.0,
+            b"percent_indexed": 1.0,
+            b"records_per_doc_avg": float("nan"),
+            b"gc_stats": {
+                b"bytes_collected": 0.0,
+                b"average_cycle_time_ms": float("nan"),
+            },
+            b"cursor_stats": {
+                b"global_idle": 0,
+                b"index_capacity": 128,
+            },
+            b"dialect_stats": {
+                b"dialect_1": 0,
+                b"dialect_2": 0,
+            },
+            b"Index Errors": {
+                b"indexing failures": 0,
+                b"last indexing error": b"N/A",
+                b"last indexing error key": b"N/A",
+                b"background indexing status": b"OK",
+            },
+            b"field statistics": [
+                {
+                    b"identifier": b"title",
+                    b"attribute": b"title",
+                    b"Index Errors": {
+                        b"indexing failures": 0,
+                        b"last indexing error": b"N/A",
+                        b"last indexing error key": b"N/A",
+                    },
+                }
+            ],
+        }
+        info = SearchCommands()._parse_info_resp3_to_legacy(resp3)
+        assert info["index_definition"] == [
+            "key_type",
+            "HASH",
+            "prefixes",
+            ["doc:"],
+            "default_score",
+            "1",
+            "indexes_all",
+            "false",
+        ]
+        assert info["Index Errors"] == [
+            "indexing failures",
+            0,
+            "last indexing error",
+            "N/A",
+            "last indexing error key",
+            "N/A",
+            "background indexing status",
+            "OK",
+        ]
+        assert info["dialect_stats"] == [
+            "dialect_1",
+            0,
+            "dialect_2",
+            0,
+        ]
+        assert info["cursor_stats"] == [
+            "global_idle",
+            0,
+            "index_capacity",
+            128,
+        ]
+        assert info["gc_stats"] == [
+            "bytes_collected",
+            "0",
+            "average_cycle_time_ms",
+            "nan",
+        ]
+        assert info["percent_indexed"] == "1"
+        assert info["inverted_sz_mb"] == "0"
+        assert info["records_per_doc_avg"] == "nan"
+        assert info["attributes"][0] == [
+            "identifier",
+            "title",
+            "attribute",
+            "title",
+            "type",
+            "TEXT",
+            "WEIGHT",
+            "2",
+        ]
+        assert info["field statistics"] == [
+            [
+                "identifier",
+                "title",
+                "attribute",
+                "title",
+                "Index Errors",
+                [
+                    "indexing failures",
+                    0,
+                    "last indexing error",
+                    "N/A",
+                    "last indexing error key",
+                    "N/A",
+                ],
+            ]
+        ]
+        # protocol=3 + legacy_responses=True keeps the native RESP3 map.
+        native = SearchCommands()._parse_info_resp3(resp3)
+        assert isinstance(native["index_definition"], dict)
+        assert native["percent_indexed"] == 1.0
+
+    @pytest.mark.redismod
+    @pytest.mark.fixed_client
+    def test_info_default_client_matches_resp2_shape(self, stack_url):
+        # Live check: Redis() (RESP3 wire, legacy responses) must return
+        # the same FT.INFO shape as protocol=2. Pin the client options so
+        # CLI --protocol / --legacy-responses cannot change the scenario.
+        r2 = redis.Redis.from_url(
+            stack_url, protocol=2, decode_responses=True, legacy_responses=True
+        )
+        rd = redis.Redis.from_url(
+            stack_url, decode_responses=True, legacy_responses=True
+        )
+        r3 = redis.Redis.from_url(
+            stack_url, protocol=3, decode_responses=True, legacy_responses=True
+        )
+        try:
+            rd.flushdb()
+            rd.ft("idx").create_index(
+                [TextField("title", weight=2.0), TagField("tag")],
+                definition=IndexDefinition(prefix=["doc:"]),
+            )
+            info2 = r2.ft("idx").info()
+            infod = rd.ft("idx").info()
+            info3 = r3.ft("idx").info()
+            for volatile in ("number_of_uses",):
+                info2.pop(volatile, None)
+                infod.pop(volatile, None)
+            assert infod == info2
+            assert infod["index_definition"][3] == ["doc:"]
+            assert infod["Index Errors"][1] == 0
+            assert infod["percent_indexed"] == "1"
+            assert infod["attributes"][0][7] == "2"
+            # Explicit protocol=3 keeps the native RESP3 map.
+            assert isinstance(info3["index_definition"], dict)
+            assert info3["percent_indexed"] == 1.0
+        finally:
+            r2.close()
+            rd.close()
+            r3.close()
 
     @pytest.mark.redismod
     @skip_ifmodversion_lt("2.4.3", "search")

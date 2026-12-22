@@ -2,7 +2,11 @@ import itertools
 import time
 from typing import Any, Awaitable, Dict, List, Optional, Set, Union
 
-from redis._parsers.helpers import _score_to_resp2_reply, pairs_to_dict
+from redis._parsers.helpers import (
+    _redis_double_to_string,
+    _score_to_resp2_reply,
+    pairs_to_dict,
+)
 from redis.asyncio.client import Pipeline as AsyncioPipeline
 from redis.client import NEVER_DECODE, Pipeline
 from redis.commands.search.hybrid_query import (
@@ -969,6 +973,34 @@ class SearchCommands:
         return self._to_string_recursive(res)
 
     @staticmethod
+    def _resp3_info_scalar_to_legacy(value):
+        """RESP2 has no double type, so FT.INFO doubles arrive as bulk
+        strings (``\"1\"``, ``\"nan\"``). Convert RESP3 floats back to that
+        text.
+        """
+        if isinstance(value, float):
+            return _redis_double_to_string(value)
+        return value
+
+    def _resp3_info_value_to_legacy(self, value):
+        """Convert a nested RESP3 FT.INFO value into the RESP2 shape.
+
+        Maps become flat ``[key, value, ...]`` lists. Lists keep their
+        structure (prefixes, flags, field-statistics entries) and nested
+        maps inside them are flattened. Floats become RESP2 bulk-string
+        text.
+        """
+        if isinstance(value, dict):
+            flat = []
+            for key, item in value.items():
+                flat.append(key)
+                flat.append(self._resp3_info_value_to_legacy(item))
+            return flat
+        if isinstance(value, list):
+            return [self._resp3_info_value_to_legacy(item) for item in value]
+        return self._resp3_info_scalar_to_legacy(value)
+
+    @staticmethod
     def _flatten_info_attribute(attr_dict):
         """Convert a RESP3-style attribute dict back into the RESP2 flat
         list (key-value pairs followed by bare flag tokens).
@@ -979,7 +1011,12 @@ class SearchCommands:
             if k == "flags":
                 continue
             flat.append(k)
-            flat.append(v)
+            if isinstance(v, list):
+                flat.append(
+                    [SearchCommands._resp3_info_scalar_to_legacy(item) for item in v]
+                )
+            else:
+                flat.append(SearchCommands._resp3_info_scalar_to_legacy(v))
         flat.extend(flags)
         return flat
 
@@ -994,7 +1031,14 @@ class SearchCommands:
                 self._flatten_info_attribute(attr) if isinstance(attr, dict) else attr
                 for attr in attrs
             ]
-        return info
+        return {
+            key: (
+                value
+                if key == "attributes"
+                else self._resp3_info_value_to_legacy(value)
+            )
+            for key, value in info.items()
+        }
 
     def _parse_config_get_resp3(self, res, **kwargs):
         """Parse RESP3 FT.CONFIG GET response, normalising bytes to strings."""
