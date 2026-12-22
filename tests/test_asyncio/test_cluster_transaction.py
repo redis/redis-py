@@ -8,7 +8,7 @@ import pytest
 import redis
 from redis import CrossSlotTransactionError, RedisClusterException
 from redis.asyncio import RedisCluster, Connection
-from redis.asyncio.cluster import ClusterNode, NodesManager
+from redis.asyncio.cluster import ClusterNode, NodesManager, TransactionStrategy
 from redis.asyncio.connection import AbstractConnection
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
@@ -774,3 +774,57 @@ async def test_external_auth_provider_error_is_retried_on_the_kept_connection(r)
     assert retried is first
     assert first_writer is not None
     assert retried_writer is first_writer
+
+
+async def test_transaction_strategy_reset_disconnects_on_unwatch_error():
+    """
+    An error reply to UNWATCH may leave WATCH active, so reset() must
+    disconnect the connection before returning it to the node pool.
+    """
+    strategy = TransactionStrategy(Mock())
+    connection = Mock()
+    connection.is_connected = True
+    connection.send_command = mock.AsyncMock()
+    connection.read_response = mock.AsyncMock(
+        side_effect=redis.exceptions.ResponseError("NOPERM")
+    )
+    connection.disconnect = mock.AsyncMock()
+    node = Mock()
+    node.release = Mock()
+    node.disconnect_if_needed = mock.AsyncMock()
+    strategy._transaction_connection = connection
+    strategy._transaction_node = node
+    strategy._watching = True
+
+    with pytest.raises(redis.exceptions.ResponseError):
+        await strategy.reset()
+
+    connection.disconnect.assert_awaited_once()
+    node.release.assert_called_once_with(connection)
+    assert strategy._transaction_connection is None
+    assert strategy._watching is False
+
+
+async def test_transaction_strategy_reset_disconnects_and_releases_on_cancellation():
+    """A cancelled UNWATCH read must propagate and release the connection."""
+    strategy = TransactionStrategy(Mock())
+    connection = Mock()
+    connection.is_connected = True
+    connection.send_command = mock.AsyncMock()
+    connection.read_response = mock.AsyncMock(side_effect=asyncio.CancelledError())
+    connection.disconnect = mock.AsyncMock()
+    node = Mock()
+    node.release = Mock()
+    node.disconnect_if_needed = mock.AsyncMock()
+    strategy._transaction_connection = connection
+    strategy._transaction_node = node
+    strategy._watching = True
+
+    with pytest.raises(asyncio.CancelledError):
+        await strategy.reset()
+
+    connection.disconnect.assert_awaited_once()
+    node.release.assert_called_once_with(connection)
+    assert strategy._transaction_connection is None
+    assert strategy._transaction_node is None
+    assert strategy._watching is False

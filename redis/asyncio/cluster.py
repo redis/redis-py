@@ -5903,9 +5903,11 @@ class TransactionStrategy(AbstractStrategy):
                     # disconnect will also remove any previous WATCHes
                     if self._transaction_connection:
                         await self._transaction_connection.disconnect()
-                except asyncio.CancelledError:
-                    # Disconnect so any unread UNWATCH reply does not get
-                    # served to the next caller that takes the connection.
+                except BaseException:
+                    # Anything else (an error reply, or a cancel mid read)
+                    # may leave the WATCH in place or a reply unread, so
+                    # disconnect before the connection goes back to the pool,
+                    # then let it raise.
                     if self._transaction_connection:
                         await self._transaction_connection.disconnect()
                     raise

@@ -8165,35 +8165,46 @@ class TransactionStrategy(AbstractStrategy):
     def reset(self):
         self._command_queue = []
 
-        # make sure to reset the connection state in the event that we were
-        # watching something
-        if self._transaction_connection:
+        try:
+            # make sure to reset the connection state in the event that we were
+            # watching something
+            if self._transaction_connection:
+                try:
+                    # A dropped connection has already lost its WATCHes, so skip
+                    # the UNWATCH instead of reconnecting to send it.
+                    if self._watching and self._transaction_connection.is_connected:
+                        # call this manually since our unwatch or
+                        # immediate_execute_command methods can call reset()
+                        self._transaction_connection.send_command("UNWATCH")
+                        self._transaction_connection.read_response()
+                except self.CONNECTION_ERRORS:
+                    # disconnect will also remove any previous WATCHes
+                    if self._transaction_connection:
+                        self._transaction_connection.disconnect()
+                except BaseException:
+                    # Anything else (an error reply, or an interrupt mid read)
+                    # may leave the WATCH in place or a reply unread, so
+                    # disconnect before the connection goes back to the pool,
+                    # then let it raise.
+                    if self._transaction_connection:
+                        self._transaction_connection.disconnect()
+                    raise
+        finally:
             try:
-                # A dropped connection has already lost its WATCHes, so skip
-                # the UNWATCH instead of reconnecting to send it.
-                if self._watching and self._transaction_connection.is_connected:
-                    # call this manually since our unwatch or
-                    # immediate_execute_command methods can call reset()
-                    self._transaction_connection.send_command("UNWATCH")
-                    self._transaction_connection.read_response()
-                # we can safely return the connection to the pool here since we're
-                # sure we're no longer WATCHing anything
-                self._release_transaction_connection()
-            except self.CONNECTION_ERRORS:
-                # disconnect will also remove any previous WATCHes
+                # we can safely return the connection to the pool here since
+                # we're sure we're no longer WATCHing anything
                 if self._transaction_connection:
-                    self._transaction_connection.disconnect()
                     self._release_transaction_connection()
-
-        # clean up the other instance attributes
-        self._transaction_node = None
-        self._watching = False
-        self._watch_acknowledged = False
-        self._explicit_transaction = False
-        self._pipeline_slots = set()
-        self._transaction_has_keyed_slot = False
-        self._executing = False
-        self._retrying = None
+            finally:
+                # clean up the other instance attributes even if release raises
+                self._transaction_node = None
+                self._watching = False
+                self._watch_acknowledged = False
+                self._explicit_transaction = False
+                self._pipeline_slots = set()
+                self._transaction_has_keyed_slot = False
+                self._executing = False
+                self._retrying = None
 
     def send_cluster_commands(
         self, stack, raise_on_error=True, allow_redirections=True
