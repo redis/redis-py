@@ -3,6 +3,7 @@
 The replies come from a mocked connection, so no Redis server is needed.
 """
 
+import sys
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -217,3 +218,20 @@ class TestSearchOnCorePipeline:
             callbacks={"FT.EXPLAIN": lambda res: "parsed"},
         )
         assert result == "parsed"
+
+    async def test_callback_set_after_ft_replaces_the_module_callback(self, is_async):
+        def queue(pipe):
+            queued = pipe.ft().info()
+            pipe.set_response_callback("FT.INFO", lambda res: "parsed")
+            pipe.ft()
+            return queued
+
+        assert await _run(is_async, [], queue, legacy_responses=False) == "parsed"
+
+    async def test_repeated_ft_calls_do_not_nest_callbacks(self, is_async):
+        def queue(pipe):
+            for _ in range(sys.getrecursionlimit()):
+                pipe.ft()
+            return pipe.execute_command("FT.SEARCH", "idx", "hello")
+
+        assert await _run(is_async, RESP3_REPLY, queue) == RESP3_REPLY

@@ -4,7 +4,7 @@ from typing import Any, Awaitable, Dict, List, Optional, Set, Union
 
 from redis._parsers.helpers import _score_to_resp2_reply, pairs_to_dict
 from redis.asyncio.client import Pipeline as AsyncioPipeline
-from redis.client import NEVER_DECODE, Pipeline
+from redis.client import NEVER_DECODE, CaseInsensitiveDict, Pipeline
 from redis.commands.search.hybrid_query import (
     CombineResultsMethod,
     HybridCursorQuery,
@@ -88,6 +88,42 @@ _PIPELINE_TYPES = (Pipeline, AsyncioPipeline)
 
 # Marks the commands that ``pipeline().ft()`` queued on a core pipeline.
 _QUEUED_BY_MODULE = "_queued_by_search_module"
+
+
+class _PipelineCallbacks(CaseInsensitiveDict):
+    """The response callbacks of a core pipeline on which ``ft()`` was called.
+
+    The items are the callbacks of the client and the user. The callbacks of the
+    module are kept apart, and ``get`` returns a callback that uses them only for
+    the commands that the module queued. A callback that the user sets later
+    replaces the one of the module.
+    """
+
+    def __init__(self, callbacks, module_callbacks):
+        self._module_callbacks = {}
+        super().__init__(callbacks)
+        self._module_callbacks = module_callbacks
+
+    def __setitem__(self, cmd, callback):
+        super().__setitem__(cmd, callback)
+        if cmd.upper() in self._module_callbacks:
+            self._module_callbacks[cmd.upper()] = callback
+
+    def copy(self):
+        return type(self)(self, self._module_callbacks.copy())
+
+    def get(self, cmd, default=None):
+        callback = super().get(cmd, default)
+        module_callback = self._module_callbacks.get(cmd.upper())
+        if module_callback is None:
+            return callback
+
+        def parse(res, **options):
+            if options.pop(_QUEUED_BY_MODULE, False):
+                return module_callback(res, **options)
+            return callback(res, **options) if callback else res
+
+        return parse
 
 
 class SearchCommands:
@@ -240,22 +276,27 @@ class SearchCommands:
                 options[_QUEUED_BY_MODULE] = True
             return pipe.execute_command(*args, **options)
 
-        def queued_only(cmd, callback, user_callback):
-            def parse(res, **options):
-                if not options.pop(_QUEUED_BY_MODULE, False):
-                    return user_callback(res, **options) if user_callback else res
-                if cmd in self._QUERY_REQUIRED_CMDS and "query" not in options:
-                    return res
-                return callback(res, **options)
-
-            return parse
-
         self.execute_command = execute_command
-        # Copy the callbacks first: the pipeline shares the dict of its client.
-        callbacks = pipe.response_callbacks.copy()
-        for cmd, cb in module_callbacks.items():
-            callbacks[cmd] = queued_only(cmd, cb, callbacks.get(cmd))
-        pipe.response_callbacks = callbacks
+        # A later ``ft()`` call keeps the callbacks that the user set in between.
+        if isinstance(pipe.response_callbacks, _PipelineCallbacks):
+            return
+        # Copy the callbacks: the pipeline shares the dict of its client.
+        pipe.response_callbacks = _PipelineCallbacks(
+            pipe.response_callbacks,
+            {
+                cmd: self._require_query(cb) if cmd in self._QUERY_REQUIRED_CMDS else cb
+                for cmd, cb in module_callbacks.items()
+            },
+        )
+
+    @staticmethod
+    def _require_query(callback):
+        """Return the raw reply when a command was queued without its query."""
+
+        def parse(res, **options):
+            return callback(res, **options) if "query" in options else res
+
+        return parse
 
     def _parse_results(self, cmd, res, **kwargs):
         if cmd in self._QUERY_REQUIRED_CMDS and "query" not in kwargs:
