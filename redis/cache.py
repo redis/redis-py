@@ -94,7 +94,14 @@ class CacheEntry:
         )
 
     def __eq__(self, other):
-        return hash(self) == hash(other)
+        if not isinstance(other, CacheEntry):
+            return NotImplemented
+        return (
+            self.cache_key == other.cache_key
+            and self.cache_value == other.cache_value
+            and self.status == other.status
+            and self.connection_ref == other.connection_ref
+        )
 
 
 class EvictionPolicyInterface(ABC):
