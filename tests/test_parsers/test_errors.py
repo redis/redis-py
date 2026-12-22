@@ -1,15 +1,25 @@
+import asyncio
+import io
 import socket
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from redis._parsers import Encoder, _HiredisParser, _RESP2Parser, _RESP3Parser
+from redis._parsers import (
+    Encoder,
+    _AsyncRESP2Parser,
+    _AsyncRESP3Parser,
+    _HiredisParser,
+    _RESP2Parser,
+    _RESP3Parser,
+)
 from redis._parsers.base import BaseParser
 from redis.backoff import NoBackoff
 from redis.client import Redis
 from redis.exceptions import (
     AuthenticationError,
     ExternalAuthProviderError,
+    InvalidResponse,
     ResponseError,
 )
 from redis.exceptions import TimeoutError as RedisTimeoutError
@@ -353,3 +363,76 @@ class TestConnectionErrorRepliesLeaveTheSocketInSync:
         parser._read_response = read_reply
         server.sendall(b"+PONG\r\n")
         assert parser.read_response() == b"PONG"
+
+    @pytest.mark.parametrize("parser_and_server", _PYTHON_PARSERS, indirect=True)
+    @pytest.mark.parametrize("payload", [b"$-2\r\n", b"$-7\r\n", b"*-2\r\n"])
+    def test_negative_length_raises_invalid_response(self, parser_and_server, payload):
+        parser, server = parser_and_server
+        server.sendall(payload)
+        with pytest.raises(InvalidResponse):
+            parser.read_response()
+
+    @pytest.mark.parametrize(
+        "parser_and_server", [_RESP3Parser], indirect=True
+    )
+    def test_resp3_null_bulk_and_array_do_not_desync(self, parser_and_server):
+        parser, server = parser_and_server
+        server.sendall(b"$-1\r\n*-1\r\n+OK\r\n")
+        assert parser.read_response() is None
+        assert parser.read_response() is None
+        assert parser.read_response() == b"OK"
+
+    @pytest.mark.parametrize("parser_and_server", [_RESP3Parser], indirect=True)
+    @pytest.mark.parametrize(
+        "payload", [b"=-1\r\n", b"~-1\r\n", b"%-1\r\n", b"!-1\r\n", b">-1\r\n"]
+    )
+    def test_resp3_negative_length_frames_raise_invalid_response(
+        self, parser_and_server, payload
+    ):
+        parser, server = parser_and_server
+        server.sendall(payload)
+        with pytest.raises(InvalidResponse):
+            parser.read_response()
+
+    def test_async_parsers_negative_length_and_resp3_nulls(self):
+        class _FakeStreamReader:
+            def __init__(self, data: bytes):
+                self._buf = io.BytesIO(data)
+
+            async def read(self, n: int) -> bytes:
+                return self._buf.read(n)
+
+            async def readline(self) -> bytes:
+                return self._buf.readline()
+
+        def _make_parser(parser_cls, payload: bytes):
+            parser = parser_cls(65536)
+            parser.encoder = Encoder("utf-8", "strict", False)
+            parser._stream = _FakeStreamReader(payload)
+            parser._connected = True
+            return parser
+
+        async def _run():
+            # RESP3 $-1 and *-1 must return None without desyncing the stream
+            resp3 = _make_parser(_AsyncRESP3Parser, b"$-1\r\n*-1\r\n+OK\r\n")
+            assert await resp3.read_response() is None
+            assert await resp3.read_response() is None
+            assert await resp3.read_response() == b"OK"
+
+            # Negative lengths must raise InvalidResponse instead of moving _pos backwards
+            for parser_cls in (_AsyncRESP2Parser, _AsyncRESP3Parser):
+                for payload in (b"$-2\r\n", b"*1000000\r\n$-7\r\n", b"*-2\r\n"):
+                    with pytest.raises(InvalidResponse):
+                        await _make_parser(parser_cls, payload).read_response()
+
+            for payload in (
+                b"=-1\r\n",
+                b"~-1\r\n",
+                b"%-1\r\n",
+                b"!-1\r\n",
+                b">-1\r\n",
+            ):
+                with pytest.raises(InvalidResponse):
+                    await _make_parser(_AsyncRESP3Parser, payload).read_response()
+
+        asyncio.run(_run())
