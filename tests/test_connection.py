@@ -1570,7 +1570,7 @@ class _StrEncoder(Encoder):
     [
         ("GET", "key"),
         ("MGET", *(f"key:{i}" for i in range(1000))),
-        ("SET", "ключ", "значение", "EX", 3600),
+        ("SET", "café", "café", "EX", 3600),
         (b"SET", b"key", b"\x00\xff\r\n"),
         ("HSET", "h", "i", 2**100, "f", 3.14159265359, "nan", float("nan")),
         ("SET", "key", _IntSubclass(5)),

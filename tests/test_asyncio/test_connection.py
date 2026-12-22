@@ -140,7 +140,7 @@ def test_connection_uses_hiredis_command_packer(monkeypatch):
     "args",
     [
         ("MGET", *(f"key:{i}" for i in range(1000))),
-        ("SET", "ключ", "значение", "EX", 3600),
+        ("SET", "café", "café", "EX", 3600),
         ("HSET", "h", "i", 2**100, "f", 3.14159265359),
         ("SET", "key", bytearray(b"value")),
         ("CLIENT SETNAME", "name"),
