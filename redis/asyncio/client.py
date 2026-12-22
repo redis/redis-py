@@ -192,6 +192,61 @@ class Redis(
 
     response_callbacks: MutableMapping[Union[str, bytes], ResponseCallbackT]
 
+    async def reset(self) -> Union[bytes, str]:
+        """Perform a full reset on the connection's server-side context.
+
+        RESET also returns the server side of the connection to its defaults:
+        database 0, RESP2, the default user and no client name. The connection's
+        handshake is re-applied before it is released, so later commands keep
+        the state the client was created with.
+
+        On a client with client-side caching enabled this raises ``RedisError``:
+        the reset turns off the tracking the cache relies on for invalidations.
+
+        See: https://redis.io/commands/reset
+        """
+        await self.initialize()
+        pool = self.connection_pool
+        conn = self.connection or await pool.get_connection()
+        start_time = time.monotonic()
+
+        def failure_callback(error, failure_count):
+            return self._on_command_failure(
+                conn, error, failure_count, start_time, "RESET"
+            )
+
+        if self.single_connection_client:
+            await self._single_conn_lock.acquire()
+        try:
+            result = await conn.retry.call_with_retry(
+                lambda: self._send_command_parse_response(conn, "RESET", "RESET"),
+                failure_callback,
+                with_failure_count=True,
+            )
+            # RESET dropped the server side of the session back to its defaults,
+            # so the handshake has to be put back before this connection is reused.
+            try:
+                await conn.on_connect()
+            except BaseException:
+                # A handshake that did not finish leaves a socket that reads as
+                # connected, so the next command would skip AUTH and SELECT. Mark
+                # it before the disconnect below, which a cancellation can cut
+                # short, and drop it instead of handing it back to the pool.
+                conn._needs_auth = True
+                await conn.disconnect(nowait=True)
+                raise
+            return result
+        finally:
+            try:
+                if self.single_connection_client and conn and conn.should_reconnect():
+                    await conn.disconnect()
+                    await conn.connect()
+            finally:
+                if self.single_connection_client:
+                    self._single_conn_lock.release()
+                if not self.connection:
+                    await pool.release(conn)
+
     @classmethod
     def from_url(
         cls: Type["Redis"],

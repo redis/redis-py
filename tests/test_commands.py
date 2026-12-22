@@ -9,7 +9,7 @@ from collections import ChainMap, UserDict
 from string import ascii_letters
 from types import MappingProxyType
 from unittest import mock
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from redis import DataError, RedisClusterException, ResponseError
@@ -1279,6 +1279,65 @@ class TestRedisCommands:
     @skip_if_redis_enterprise()
     def test_reset(self, r):
         assert_resp_response(r, r.reset(), "RESET", b"RESET", "RESET")
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("6.2.0")
+    @skip_if_redis_enterprise()
+    def test_reset_reapplies_the_connection_state(self, r):
+        """RESET returns the server side to its defaults, so the handshake is re-applied."""
+        kwargs = dict(r.connection_pool.connection_kwargs)
+        kwargs["db"] = 1
+        kwargs["client_name"] = "reset-test"
+        client = redis.Redis(connection_pool=redis.ConnectionPool(**kwargs))
+        try:
+            assert_resp_response(
+                client,
+                client.client_getname(),
+                "reset-test",
+                b"reset-test",
+                "reset-test",
+            )
+            client.reset()
+            assert_resp_response(
+                client,
+                client.client_getname(),
+                "reset-test",
+                b"reset-test",
+                "reset-test",
+            )
+            client.set("reset-key", "value")
+            assert r.exists("reset-key") == 0
+        finally:
+            client.flushdb()
+            client.close()
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("6.2.0")
+    @skip_if_redis_enterprise()
+    def test_reset_drops_the_connection_when_the_handshake_fails(self, r):
+        """A failed re-authentication must not hand a live socket back to the pool."""
+        kwargs = dict(r.connection_pool.connection_kwargs)
+        kwargs["db"] = 1
+        client = redis.Redis(connection_pool=redis.ConnectionPool(**kwargs))
+        try:
+            with patch.object(
+                redis.Connection,
+                "on_connect",
+                MagicMock(side_effect=ConnectionError("handshake failed")),
+            ):
+                with pytest.raises(ConnectionError):
+                    client.reset()
+            # The next command must not reuse a connection that never finished
+            # authenticating and selecting the database.
+            conns = (
+                [client.connection]
+                if client.connection is not None
+                else list(client.connection_pool._available_connections)
+            )
+            assert conns
+            assert all(c._needs_auth or not c.is_connected for c in conns)
+        finally:
+            client.close()
 
     def test_object(self, r):
         r["a"] = "foo"
