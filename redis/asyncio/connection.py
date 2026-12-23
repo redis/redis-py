@@ -1597,12 +1597,20 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
             error=error, failure_count=failure_count, health_check_failed=True
         )
 
-    async def check_health(self):
-        """Check the health of the connection with a PING/PONG"""
-        if (
+    def _health_check_due(self) -> bool:
+        return bool(
             self.health_check_interval
             and asyncio.get_running_loop().time() > self.next_health_check
-        ):
+        )
+
+    async def check_health_once(self):
+        """Like check_health(), but raise instead of reconnecting"""
+        if self._health_check_due():
+            await self._send_ping()
+
+    async def check_health(self):
+        """Check the health of the connection with a PING/PONG"""
+        if self._health_check_due():
             # An auth error is raised at once: it keeps the socket, and a
             # retry here could start a handshake from inside a handshake.
             # The caller's retry runs the handshake again.

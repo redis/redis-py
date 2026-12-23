@@ -14,6 +14,7 @@ from redis.observability.metrics import RedisMetricsCollector
 from redis.retry import Retry
 
 from .conftest import (
+    _get_client,
     skip_if_redis_enterprise,
     skip_if_server_version_lt,
     wait_for_command,
@@ -1109,6 +1110,9 @@ class TestPipelineRetryChecker:
         def is_connected(self):
             return not self.disconnected
 
+        def check_health_once(self):
+            pass
+
         def send_command(self, *args, **kwargs):
             if args[0] == "GET":
                 raise redis.TimeoutError("boom")
@@ -1224,3 +1228,43 @@ class TestPipelineAuthErrorDrain:
         getattr(pipe, callback)(conn, error, 1, time.monotonic(), "GET")
 
         conn.disconnect.assert_not_called()
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.parametrize("lost_by", ["server", "client"])
+@pytest.mark.parametrize("command", ["get", "execute"])
+def test_lost_connection_while_watching_raises_watch_error(
+    r, request, lost_by, command
+):
+    client = _get_client(
+        redis.Redis, request, health_check_interval=30, retry=Retry(NoBackoff(), 1)
+    )
+    r.set("stock", 10)
+    with client.pipeline() as pipe:
+        pipe.watch("stock")
+        client_id = pipe.client_id()
+        r.set("stock", 0)
+        if lost_by == "server":
+            r.client_kill_filter(_id=client_id)
+            # The next command is due a health check, which can reconnect.
+            pipe.connection.next_health_check = time.monotonic() - 1
+        else:
+            pipe.connection.disconnect()
+
+        with pytest.raises(redis.WatchError):
+            if command == "get":
+                pipe.get("stock")
+            pipe.multi()
+            pipe.set("stock", 9)
+            pipe.execute()
+
+    assert r.get("stock") in (b"0", "0")
+    assert client.ping()
+
+
+@pytest.mark.onlynoncluster
+def test_check_health_option_is_passed_on(r):
+    assert r.execute_command("PING", check_health=False)
+    with r.pipeline() as pipe:
+        pipe.watch("stock")
+        assert pipe.immediate_execute_command("PING", check_health=True)

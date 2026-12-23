@@ -948,7 +948,14 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             # returns its arity error instead of a client-side IndexError here.
             key, fieldset_name, values = himport_set
             return self._himport_execute_set(conn, key, fieldset_name, values)
-        conn.send_command(*args, **options)
+        if getattr(self, "watching", False):
+            # A reconnect would silently drop the WATCH
+            if not conn.is_connected:
+                raise ConnectionError("Watched connection was lost")
+            conn.check_health_once()
+            conn.send_command(*args, **{**options, "check_health": False})
+        else:
+            conn.send_command(*args, **options)
         return self.parse_response(
             conn,
             command_name,
@@ -2332,7 +2339,12 @@ class Pipeline(Redis):
         all_cmds = connection.pack_commands(
             [args for args, options in cmds if EMPTY_RESPONSE not in options]
         )
-        connection.send_packed_command(all_cmds)
+        if self.watching:
+            # A reconnect would silently drop the WATCH
+            if not connection.is_connected:
+                raise ConnectionError("Watched connection was lost")
+            connection.check_health_once()
+        connection.send_packed_command(all_cmds, check_health=not self.watching)
         response_inserts = []
         first_error = None
         # An auth error keeps the socket, so every reply up to and including
