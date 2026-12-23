@@ -140,6 +140,10 @@ class TestLock:
         r.rpush("foo", "item")
         assert not self.get_lock(r, "foo").acquire(blocking=False)
 
+    def test_acquire_when_the_token_cannot_be_decoded(self, r_decoded):
+        assert self.get_lock(r_decoded, "foo").acquire(blocking=False, token=b"\xff")
+        assert not self.get_lock(r_decoded, "foo").acquire(blocking=False)
+
     def test_competing_locks_with_the_same_custom_token(self, r):
         lock1 = self.get_lock(r, "foo")
         lock2 = self.get_lock(r, "foo")

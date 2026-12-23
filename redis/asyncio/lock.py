@@ -277,8 +277,8 @@ class Lock:
     async def _holds_generated_token(self, token: bytes) -> bool:
         try:
             return await self._is_stored_token(token)
-        except ResponseError:
-            # The key holds another data type, so it is not our lock
+        except (ResponseError, UnicodeDecodeError):
+            # Another data type or an undecodable token, so it is not our lock
             return False
 
     async def _is_stored_token(self, token: Optional[bytes]) -> bool:
