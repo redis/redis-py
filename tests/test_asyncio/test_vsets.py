@@ -206,6 +206,60 @@ async def test_add_elem_with_attr(d_client):
     assert attr_saved == attrs_dict
 
 
+@pytest.mark.fixed_client
+async def test_add_and_set_non_ascii_attributes_serialization():
+    r = async_redis.Redis()
+    response = 1
+    try:
+        with patch.object(
+            r, "execute_command", return_value=response
+        ) as execute_command:
+            assert (
+                await r.vset().vadd(
+                    "myset", [1.0, 0.0], "elem", attributes={"name": "Zürich"}
+                )
+                is response
+            )
+        execute_command.assert_awaited_once_with(
+            "VADD",
+            "myset",
+            "VALUES",
+            2,
+            1.0,
+            0.0,
+            "elem",
+            "SETATTR",
+            '{"name": "Zürich"}',
+        )
+        with patch.object(
+            r, "execute_command", return_value=response
+        ) as execute_command:
+            assert (
+                await r.vset().vsetattr("myset", "elem", {"name": "Zürich"}) is response
+            )
+        execute_command.assert_awaited_once_with(
+            "VSETATTR", "myset", "elem", '{"name": "Zürich"}'
+        )
+    finally:
+        await r.aclose()
+
+
+@skip_if_server_version_lt("7.9.0")
+async def test_add_elem_with_non_ascii_attributes_filter(d_client):
+    vset = d_client.vset()
+    assert (
+        await vset.vadd("myset", [1.0, 0.0], "elem", attributes={"name": "Zürich"}) == 1
+    )
+    assert await vset.vsim("myset", input=[1.0, 0.0], filter='.name == "Zürich"') == [
+        "elem"
+    ]
+    assert await vset.vadd("myset", [0.0, 1.0], "elem2") == 1
+    assert await vset.vsetattr("myset", "elem2", {"name": "Zürich"}) == 1
+    assert await vset.vsim("myset", input=[0.0, 1.0], filter='.name == "Zürich"') == [
+        "elem2"
+    ]
+
+
 @skip_if_server_version_lt("7.9.0")
 @pytest.mark.parametrize(
     "attributes, expected",
