@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -68,6 +69,11 @@ from .socket import (
 # user push handler may raise it after the frame was fully consumed, and that
 # must not tear down a healthy connection.
 UNRECOVERABLE_PARSE_ERRORS = (InvalidResponse, UnicodeDecodeError, RecursionError)
+
+# Reading a reply that is already buffered never suspends, so the async parsers
+# yield to the event loop once every this many values they parse, counted across
+# replies (#4722).
+_REPLY_YIELD_MIN_VALUES = 1000
 
 
 def _parse_int(value: bytes, raw: bytes) -> int:
@@ -637,6 +643,8 @@ class _AsyncRESPBase(AsyncBaseParser):
         "_buffer",
         "_pos",
         "_chunks",
+        "_values_until_yield",
+        "may_yield",
         "_auth_error",
         "_reading_past_auth_error",
     )
@@ -647,6 +655,10 @@ class _AsyncRESPBase(AsyncBaseParser):
         self._buffer = b""
         self._chunks = []
         self._pos = 0
+        # Restarts only when the parser yields, so it counts across replies
+        self._values_until_yield = _REPLY_YIELD_MIN_VALUES
+        # Turned off by Connection.read_response() for a read with a user timeout
+        self.may_yield = True
         # The auth error that stopped the reply being read. An auth error
         # keeps the socket, so read_response reads the rest of that reply
         # before it raises the error.
@@ -748,6 +760,20 @@ class _AsyncRESPBase(AsyncBaseParser):
         # buffered bytes. Preserve dirty-connection detection for the Python
         # parser and fail loudly if the private buffer API changes.
         return bool(self._stream._buffer)
+
+    async def _yield_to_event_loop(self) -> None:
+        """Let other tasks run and restart the countdown to the next yield.
+
+        A disconnect meanwhile leaves the buffered bytes in place, so the read
+        goes on as it would without the yield: it returns a reply that is already
+        buffered, or fails at EOF. A reconnect replaces the stream and clears the
+        buffers, so the rest of the reply is gone and the read stops.
+        """
+        self._values_until_yield = _REPLY_YIELD_MIN_VALUES
+        stream = self._stream
+        await asyncio.sleep(0)
+        if self._stream is not stream:
+            raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
 
     async def _read(self, length: int) -> bytes:
         """

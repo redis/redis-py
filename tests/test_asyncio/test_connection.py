@@ -24,6 +24,7 @@ from redis._parsers import (
     _AsyncRESP3Parser,
     _AsyncRESPBase,
 )
+from redis._parsers.base import _REPLY_YIELD_MIN_VALUES
 from redis._parsers.hiredis import NOT_ENOUGH_DATA
 from redis.asyncio import ConnectionPool, Redis
 from redis.asyncio.connection import (
@@ -402,9 +403,9 @@ ASYNC_RESP3_PARSERS = [
 ]
 
 
-def _push_burst_connection(parser_class, data):
+def _buffered_connection(parser_class, data, protocol=3):
     """Keep the returned connection alive: collecting it disconnects its parser."""
-    conn = Connection(protocol=3, parser_class=parser_class)
+    conn = Connection(protocol=protocol, parser_class=parser_class)
     conn._reader = asyncio.StreamReader(limit=2**30)
     conn._reader.feed_data(data)
     conn._reader.feed_eof()
@@ -415,7 +416,7 @@ def _push_burst_connection(parser_class, data):
 @pytest.mark.fixed_client
 @pytest.mark.parametrize("parser_class", ASYNC_RESP3_PARSERS)
 async def test_read_response_reads_past_a_push_burst(parser_class):
-    conn = _push_burst_connection(parser_class, PUSH_BURST)
+    conn = _buffered_connection(parser_class, PUSH_BURST)
     parser = conn._parser
     handled = []
 
@@ -434,7 +435,7 @@ async def test_read_response_reads_past_a_push_burst(parser_class):
 async def test_read_response_push_request_returns_first_push_of_a_burst(
     parser_class,
 ):
-    conn = _push_burst_connection(parser_class, PUSH_BURST)
+    conn = _buffered_connection(parser_class, PUSH_BURST)
     parser = conn._parser
 
     assert await parser.read_response(push_request=True) == [b"message", b"ch", b"x"]
@@ -445,7 +446,7 @@ async def test_read_response_push_request_returns_first_push_of_a_burst(
 async def test_push_handler_disconnect_stops_a_push_burst(parser_class):
     # The parser re-checks the connection after handling a push frame, so a
     # push handler that disconnects ends the burst there.
-    conn = _push_burst_connection(parser_class, PUSH_BURST)
+    conn = _buffered_connection(parser_class, PUSH_BURST)
     parser = conn._parser
     handled = []
 
@@ -459,6 +460,226 @@ async def test_push_handler_disconnect_stops_a_push_burst(parser_class):
     with pytest.raises(ConnectionError):
         await parser.read_response()
     assert len(handled) == 1
+
+
+ASYNC_PYTHON_PARSERS = [(_AsyncRESP2Parser, 2), (_AsyncRESP3Parser, 3)]
+
+
+def _array_reply(elements, element=b"$1\r\nx\r\n"):
+    return b"*%d\r\n" % elements + element * elements
+
+
+async def _count_loop_turns(coro):
+    """Await coro and count how many times other tasks got the event loop."""
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            ticks += 1
+            await asyncio.sleep(0)
+
+    ticker = asyncio.create_task(tick())
+    await asyncio.sleep(0)
+    ticks_before = ticks
+    try:
+        result = await coro
+    finally:
+        ticker.cancel()
+        await asyncio.gather(ticker, return_exceptions=True)
+    return result, ticks - ticks_before
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class, protocol", ASYNC_PYTHON_PARSERS)
+@pytest.mark.parametrize(
+    "elements",
+    (
+        _REPLY_YIELD_MIN_VALUES - 2,
+        _REPLY_YIELD_MIN_VALUES - 1,
+        2 * _REPLY_YIELD_MIN_VALUES,
+    ),
+)
+async def test_large_reply_yields_to_event_loop(parser_class, protocol, elements):
+    """
+    Parsing data that is already buffered never suspends, so a large reply
+    yields every _REPLY_YIELD_MIN_VALUES values (the array header is one of
+    them) instead of holding the event loop for a whole socket read (#4722).
+    A smaller reply on its own never yields.
+    """
+    conn = _buffered_connection(parser_class, _array_reply(elements), protocol)
+
+    response, turns = await _count_loop_turns(conn.read_response())
+
+    assert response == [b"x"] * elements
+    assert turns == (elements + 1) // _REPLY_YIELD_MIN_VALUES
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class, protocol", ASYNC_PYTHON_PARSERS)
+async def test_nested_reply_yields_per_value(parser_class, protocol):
+    """Values in nested aggregates count too, like the items of FT.SEARCH."""
+    elements = _REPLY_YIELD_MIN_VALUES
+    data = _array_reply(elements, element=b"*1\r\n$1\r\nx\r\n")
+    conn = _buffered_connection(parser_class, data, protocol)
+
+    response, turns = await _count_loop_turns(conn.read_response())
+
+    assert response == [[b"x"]] * elements
+    assert turns == (2 * elements + 1) // _REPLY_YIELD_MIN_VALUES
+
+
+@pytest.mark.fixed_client
+async def test_push_burst_yields_to_event_loop():
+    """Consecutive push frames count too, so a burst of them yields as well."""
+    conn = _buffered_connection(_AsyncRESP3Parser, PUSH_BURST)
+
+    response, turns = await _count_loop_turns(conn.read_response())
+
+    assert response == b"OK"
+    assert turns == (4 * PUSH_BURST_SIZE + 1) // _REPLY_YIELD_MIN_VALUES
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class, protocol", ASYNC_PYTHON_PARSERS)
+async def test_cancel_at_reply_yield_disconnects(parser_class, protocol):
+    """
+    A task cancelled at a yield leaves the rest of the reply on the socket, so
+    the connection is dropped rather than read by the next command.
+    """
+    conn = _buffered_connection(
+        parser_class, _array_reply(_REPLY_YIELD_MIN_VALUES), protocol
+    )
+    conn.disconnect = mock.AsyncMock()
+
+    task = asyncio.create_task(conn.read_response())
+    # The task runs until the first yield, then is cancelled there
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    conn.disconnect.assert_awaited_once_with(nowait=True)
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class, protocol", ASYNC_PYTHON_PARSERS)
+async def test_reply_interrupted_at_yield_is_read_again_whole(parser_class, protocol):
+    """
+    Without disconnect_on_error the parser keeps what it read, so the next read
+    returns the whole reply, as after an interrupted socket read.
+    """
+    elements = 2 * _REPLY_YIELD_MIN_VALUES
+    conn = _buffered_connection(parser_class, _array_reply(elements), protocol)
+
+    task = asyncio.create_task(conn.read_response(disconnect_on_error=False))
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert await conn.read_response() == [b"x"] * elements
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class, protocol", ASYNC_PYTHON_PARSERS)
+async def test_replies_below_threshold_yield_together(parser_class, protocol):
+    """
+    The count runs across replies, so replies that are each too small to yield,
+    like the replies of a pipeline, still yield every _REPLY_YIELD_MIN_VALUES
+    values together.
+    """
+    elements = _REPLY_YIELD_MIN_VALUES // 2 - 1
+    replies = 4
+    data = _array_reply(elements) * replies
+    conn = _buffered_connection(parser_class, data, protocol)
+
+    async def read_replies():
+        return [await conn.read_response() for _ in range(replies)]
+
+    responses, turns = await _count_loop_turns(read_replies())
+
+    assert responses == [[b"x"] * elements] * replies
+    assert turns == replies * (elements + 1) // _REPLY_YIELD_MIN_VALUES
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class, protocol", ASYNC_PYTHON_PARSERS)
+@pytest.mark.parametrize("complete", (True, False))
+async def test_disconnect_at_reply_yield_reads_on(parser_class, protocol, complete):
+    """
+    Another task may close the connection while the reader yields, as
+    Redis.aclose() or pool.disconnect() do. That leaves the buffered bytes in
+    place, so the read goes on as without the yield: it returns a reply that is
+    all buffered, and fails at EOF when the rest of the reply is missing.
+    """
+    elements = 2 * _REPLY_YIELD_MIN_VALUES
+    data = _array_reply(elements)
+    conn = _buffered_connection(parser_class, data if complete else data[:-1], protocol)
+
+    task = asyncio.create_task(conn.read_response())
+    await asyncio.sleep(0)
+    assert not task.done()
+    await conn.disconnect()
+
+    if complete:
+        assert await task == [b"x"] * elements
+    else:
+        with pytest.raises(ConnectionError):
+            await task
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class, protocol", ASYNC_PYTHON_PARSERS)
+async def test_reconnect_at_reply_yield_stops_the_read(parser_class, protocol):
+    """
+    A reconnect while the reader yields replaces the stream and clears the
+    buffers, so the rest of the reply is gone. The read stops there instead of
+    reading on from the new connection, which keeps its data.
+    """
+    conn = _buffered_connection(
+        parser_class, _array_reply(_REPLY_YIELD_MIN_VALUES), protocol
+    )
+
+    task = asyncio.create_task(conn._parser.read_response())
+    await asyncio.sleep(0)
+    assert not task.done()
+    # Replies to commands sent on the new connection, enough to end the old reply
+    conn._reader = asyncio.StreamReader()
+    conn._reader.feed_data(b"+OK\r\n" * 2)
+    conn._reader.feed_eof()
+    conn._parser.on_connect(conn)
+    with pytest.raises(ConnectionError):
+        await task
+
+    assert await conn._parser.read_response() == b"OK"
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("parser_class, protocol", ASYNC_PYTHON_PARSERS)
+@pytest.mark.parametrize("timeout", (0, 0.001))
+async def test_read_with_timeout_returns_a_buffered_large_reply(
+    parser_class, protocol, timeout
+):
+    """
+    A read with a timeout returns None when the timeout expires, and the next
+    read parses the reply again from its start. A yield would let the timeout
+    stop every such read at the same point, so these reads never yield and a
+    reply that is already buffered is returned at once. A later read without a
+    timeout (math.inf, as PubSub.listen() reads) yields again: first at its
+    first value, as the timed read passed the threshold without a yield, then
+    every _REPLY_YIELD_MIN_VALUES values.
+    """
+    elements = 20 * _REPLY_YIELD_MIN_VALUES
+    conn = _buffered_connection(parser_class, _array_reply(elements) * 2, protocol)
+
+    response, turns = await _count_loop_turns(conn.read_response(timeout=timeout))
+    assert response == [b"x"] * elements
+    assert turns == 0
+
+    response, turns = await _count_loop_turns(conn.read_response(timeout=math.inf))
+    assert response == [b"x"] * elements
+    assert turns == 1 + elements // _REPLY_YIELD_MIN_VALUES
 
 
 @pytest.mark.fixed_client

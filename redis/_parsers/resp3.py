@@ -247,6 +247,9 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
         self, disable_decoding: bool = False, push_request: bool = False
     ) -> Union[EncodableT, ResponseError, None]:
         while True:
+            self._values_until_yield -= 1
+            if self._values_until_yield <= 0 and self.may_yield:
+                await self._yield_to_event_loop()
             if not self._stream or not self.encoder:
                 raise ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
             raw = await self._readline()

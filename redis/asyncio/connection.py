@@ -141,6 +141,7 @@ from .._parsers import (
     _AsyncHiredisParser,
     _AsyncRESP2Parser,
     _AsyncRESP3Parser,
+    _AsyncRESPBase,
 )
 
 # ``SYM_STAR`` and ``SYM_DOLLAR`` are deprecated: nothing in this library uses them any
@@ -1781,11 +1782,20 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
                             if _block_time is not None:
                                 self._active_read_block_end = None
                 else:
-                    async with timeout_context:
-                        response = await self._read_response_from_parser(
-                            disable_decoding=disable_decoding,
-                            push_request=push_request,
-                        )
+                    # The read returns None when this timeout expires and the
+                    # next one parses the reply again, so it must not yield.
+                    parser = self._parser
+                    if isinstance(parser, _AsyncRESPBase):
+                        parser.may_yield = False
+                    try:
+                        async with timeout_context:
+                            response = await self._read_response_from_parser(
+                                disable_decoding=disable_decoding,
+                                push_request=push_request,
+                            )
+                    finally:
+                        if isinstance(parser, _AsyncRESPBase):
+                            parser.may_yield = True
             else:
                 response = await self._read_response_from_parser(
                     disable_decoding=disable_decoding,

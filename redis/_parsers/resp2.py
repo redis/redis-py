@@ -125,6 +125,9 @@ class _AsyncRESP2Parser(_AsyncRESPBase):
     async def _read_response(
         self, disable_decoding: bool = False
     ) -> Union[EncodableT, ResponseError, None]:
+        self._values_until_yield -= 1
+        if self._values_until_yield <= 0 and self.may_yield:
+            await self._yield_to_event_loop()
         raw = await self._readline()
         response: Any
         byte, response = raw[:1], raw[1:]
