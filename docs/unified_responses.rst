@@ -308,7 +308,9 @@ RediSearch Commands
        keys and strings are decoded to ``str``.
 
        This is a breaking change for callers that compare these values to
-       strings, as RESP2 returned them before 8.1.0. These keys are now
+       strings. The unified FT.INFO parser shipped in 8.0.0, and every release
+       through 8.2.x returned the nested sections as flat lists and the values
+       below as strings on RESP2. These keys are now
        ``float``: ``WEIGHT``, ``default_score``, every ``gc_stats`` value,
        ``inverted_sz_mb``, ``vector_index_sz_mb``, ``offset_vectors_sz_mb``,
        ``doc_table_size_mb``, ``sortable_values_size_mb``,
