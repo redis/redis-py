@@ -3,9 +3,11 @@ import uuid
 
 import pytest
 from redis import lock as lock_module
+from redis.backoff import NoBackoff
 from redis.client import Redis
 from redis.exceptions import ConnectionError, LockError, LockNotOwnedError
 from redis.lock import Lock
+from redis.retry import Retry
 
 from .conftest import _get_client
 
@@ -104,6 +106,46 @@ class TestLock:
 
     def test_owned_with_decoded_responses(self, r_decoded):
         self._test_owned(r_decoded)
+
+    @pytest.mark.onlynoncluster
+    @pytest.mark.parametrize("decode", [False, True])
+    def test_acquire_when_the_set_reply_is_lost(self, request, monkeypatch, decode):
+        r = _get_client(
+            Redis,
+            request=request,
+            retry=Retry(NoBackoff(), 1),
+            decode_responses=decode,
+        )
+        parse_response = r.parse_response
+        lost_replies = []
+
+        def lose_first_set_reply(connection, command_name, **options):
+            response = parse_response(connection, command_name, **options)
+            if command_name == "SET" and not lost_replies:
+                lost_replies.append(response)
+                raise ConnectionError("Connection closed by server.")
+            return response
+
+        monkeypatch.setattr(r, "parse_response", lose_first_set_reply)
+        lock = self.get_lock(r, "foo", timeout=10)
+        assert lock.acquire(blocking=False)
+        assert lost_replies == [True]
+        assert lock.owned()
+        # another caller still cannot take it
+        assert not self.get_lock(r, "foo").acquire(blocking=False)
+        lock.release()
+        assert r.get("foo") is None
+
+    def test_acquire_when_the_key_holds_another_type(self, r):
+        r.rpush("foo", "item")
+        assert not self.get_lock(r, "foo").acquire(blocking=False)
+
+    def test_competing_locks_with_the_same_custom_token(self, r):
+        lock1 = self.get_lock(r, "foo")
+        lock2 = self.get_lock(r, "foo")
+        assert lock1.acquire(blocking=False, token="worker")
+        assert not lock2.acquire(blocking=False, token="worker")
+        lock1.release()
 
     def test_competing_locks(self, r):
         lock1 = self.get_lock(r, "foo")

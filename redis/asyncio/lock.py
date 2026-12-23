@@ -5,7 +5,7 @@ import uuid
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Awaitable, Literal, Optional, Union
 
-from redis.exceptions import LockError, LockNotOwnedError
+from redis.exceptions import LockError, LockNotOwnedError, ResponseError
 from redis.typing import Number
 
 if TYPE_CHECKING:
@@ -219,6 +219,7 @@ class Lock:
         """
         if sleep is None:
             sleep = self.sleep
+        generated_token = token is None
         if token is None:
             token = uuid.uuid4().hex.encode()
         else:
@@ -236,7 +237,12 @@ class Lock:
         if blocking_timeout is not None:
             stop_trying_at = asyncio.get_running_loop().time() + blocking_timeout
         while True:
-            if await self.do_acquire(token):
+            # A SET whose reply was lost is retried by the client, and the retry
+            # fails on the key that the first attempt created. A generated token is
+            # unique to this call, so finding it stored means the lock is ours.
+            if await self.do_acquire(token) or (
+                generated_token and await self._holds_generated_token(token)
+            ):
                 self.local.token = token
                 return True
             if not blocking:
@@ -266,6 +272,16 @@ class Lock:
         """
         Returns True if this key is locked by this lock, otherwise False.
         """
+        return await self._is_stored_token(self.local.token)
+
+    async def _holds_generated_token(self, token: bytes) -> bool:
+        try:
+            return await self._is_stored_token(token)
+        except ResponseError:
+            # The key holds another data type, so it is not our lock
+            return False
+
+    async def _is_stored_token(self, token: Optional[bytes]) -> bool:
         stored_token = await self.redis.get(self.name)
         # need to always compare bytes to bytes
         # TODO: this can be simplified when the context manager is finished
@@ -276,7 +292,7 @@ class Lock:
                 # Cluster
                 encoder = self.redis.get_encoder()
             stored_token = encoder.encode(stored_token)
-        return self.local.token is not None and stored_token == self.local.token
+        return token is not None and stored_token == token
 
     async def release(self) -> None:
         """Releases the already acquired lock.
