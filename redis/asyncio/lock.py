@@ -172,7 +172,7 @@ class Lock:
         if cls.lua_reacquire is None:
             cls.lua_reacquire = client.register_script(cls.LUA_REACQUIRE_SCRIPT)
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> "Lock":
         if await self.acquire():
             return self
         raise LockError(
