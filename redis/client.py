@@ -59,6 +59,8 @@ from redis.connection import (
     ConnectionPool,
     SSLConnection,
     UnixDomainSocketConnection,
+    _hello_protocol,
+    _is_reset_command,
 )
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
 from redis.driver_info import DriverInfo, resolve_driver_info
@@ -949,7 +951,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             key, fieldset_name, values = himport_set
             return self._himport_execute_set(conn, key, fieldset_name, values)
         conn.send_command(*args, **options)
-        return self.parse_response(
+        response = self.parse_response(
             conn,
             command_name,
             _block_time=(
@@ -960,6 +962,16 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             ),
             **options,
         )
+        if _is_reset_command(args):
+            # RESET succeeded, so the server-side session is back to its
+            # defaults (db 0, RESP2, no client name, the default user)
+            # while this connection is still configured for the
+            # handshaken session. Re-run the handshake before the
+            # connection is released to the pool or reused, or the next
+            # command would silently run in the reset state. A failed
+            # RESET raises from parse_response above and never gets here.
+            conn._after_reset()
+        return response
 
     def _himport_reconcile_discards(self, conn):
         """Delegate to the shared sync HIMPORT executor."""
@@ -1087,8 +1099,17 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
                 if not self.connection:
                     pool.release(conn)
 
-    def parse_response(self, connection, command_name, *, _block_time=None, **options):
-        """Parses a response from the Redis server"""
+    def parse_response(
+        self, connection, command_name, *, _block_time=None, _resp2_wire=None, **options
+    ):
+        """Parses a response from the Redis server
+
+        ``_resp2_wire`` says which wire protocol this reply arrived in when
+        it differs from the connection's negotiated one, as it does for a
+        command queued after ``RESET`` in a pipeline. ``None`` follows the
+        connection, ``True`` selects the RESP2 response callback and
+        ``False`` the configured one.
+        """
         try:
             if NEVER_DECODE in options:
                 response = connection.read_response(disable_decoding=True)
@@ -1112,9 +1133,12 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
         # Remove keys entry, it needs only for cache.
         options.pop("keys", None)
 
-        if connection._resp2_fallback:
+        if _resp2_wire or (_resp2_wire is None and connection._resp2_fallback):
             callback = _get_response_callback(
-                self.response_callbacks, command_name, connection
+                self.response_callbacks,
+                command_name,
+                connection,
+                resp2_wire=bool(_resp2_wire),
             )
         else:
             callback = self.response_callbacks.get(command_name)
@@ -2395,26 +2419,41 @@ class Pipeline(Redis):
                 "Wrong number of response items from pipeline execution"
             )
 
+        self._after_reset_if_needed(connection, commands, response)
+
         # find any errors in the response and raise if necessary
         if raise_on_error:
             self.raise_first_error(commands, response)
 
-        # We have to run response callbacks manually
+        # We have to run response callbacks manually. A RESET that
+        # succeeded inside the transaction switched the connection to
+        # RESP2, so the replies after it in the EXEC array are
+        # RESP2-shaped and take the RESP2 callbacks, until a HELLO 3
+        # switches the wire protocol back.
         data = []
+        resp2_wire = None
         for r, cmd in zip(response, commands):
+            args, options = cmd
             if not isinstance(r, Exception):
-                args, options = cmd
                 # Remove keys entry, it needs only for cache.
                 options.pop("keys", None)
                 command_name = args[0]
-                if connection._resp2_fallback:
+                if resp2_wire or (resp2_wire is None and connection._resp2_fallback):
                     callback = _get_response_callback(
-                        self.response_callbacks, command_name, connection
+                        self.response_callbacks,
+                        command_name,
+                        connection,
+                        resp2_wire=bool(resp2_wire),
                     )
                 else:
                     callback = self.response_callbacks.get(command_name)
                 if callback is not None:
                     r = callback(r, **options)
+                if EMPTY_RESPONSE not in options:
+                    if _is_reset_command(args):
+                        resp2_wire = True
+                    elif resp2_wire and _hello_protocol(args) == 3:
+                        resp2_wire = False
             data.append(r)
 
         return data
@@ -2443,17 +2482,31 @@ class Pipeline(Redis):
         # An auth error keeps the socket, so the rest of the batch is read
         # before it is raised
         auth_error = None
+        # A RESET that succeeds inside the batch switches the connection
+        # to RESP2, so the replies after it are RESP2-shaped and take the
+        # RESP2 callbacks, until a HELLO 3 switches the wire protocol
+        # back. The re-handshake after the batch restores the configured
+        # protocol for the next use of the connection.
+        resp2_wire = None
         try:
             for args, options in commands:
+                empty_response = EMPTY_RESPONSE in options
                 try:
-                    responses.append(
-                        self.parse_response(connection, args[0], **options)
+                    response = self.parse_response(
+                        connection, args[0], _resp2_wire=resp2_wire, **options
                     )
                 except ResponseError as e:
                     responses.append(e)
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
+                else:
+                    responses.append(response)
+                    if not empty_response:
+                        if _is_reset_command(args):
+                            resp2_wire = True
+                        elif resp2_wire and _hello_protocol(args) == 3:
+                            resp2_wire = False
         except BaseException:
             # A response callback raised, so the replies of the rest of the batch
             # are still on the socket. Drop the connection rather than hand them to
@@ -2466,12 +2519,46 @@ class Pipeline(Redis):
         # every reply has already been drained.
         if auth_error is not None:
             raise auth_error
+        self._after_reset_if_needed(connection, commands, responses)
         if prep_error is not None:
             raise prep_error
         if raise_on_error:
             self.raise_first_error(commands, responses)
 
         return responses
+
+    def _after_reset_if_needed(self, connection, commands, responses):
+        # A RESET that succeeded inside the batch returned the
+        # server-side session to its defaults. Commands after it in the
+        # same batch were already on the wire and ran in that reset
+        # state, but the connection itself must be handshaken again
+        # before it goes back to the pool. This runs before
+        # raise_on_error handling so an error in another command does
+        # not skip it; an auth error needs no help here, as it already
+        # marks the connection for a new handshake before its next use.
+        for (args, options), response in zip(commands, responses):
+            if (
+                EMPTY_RESPONSE not in options
+                and _is_reset_command(args)
+                and not isinstance(response, Exception)
+            ):
+                try:
+                    connection._after_reset()
+                except Exception:
+                    # The batch has already executed and every reply
+                    # was read, so its results stand. Letting a
+                    # handshake-only failure escape would hand it to
+                    # the retry policy in execute(), which would send
+                    # the whole batch again and run its non-idempotent
+                    # commands a second time. Drop the connection
+                    # instead, so it is never reused in the reset
+                    # state; the next use opens a fresh socket and
+                    # surfaces any handshake error then.
+                    try:
+                        connection.disconnect()
+                    except Exception:
+                        pass
+                return
 
     def raise_first_error(self, commands, response):
         for i, r in enumerate(response):

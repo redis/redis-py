@@ -473,6 +473,28 @@ def test_callbacks_are_selected_per_connection(legacy_responses):
 
 
 @pytest.mark.parametrize("legacy_responses", [True, False])
+def test_resp2_wire_selects_resp2_callback_without_fallback(legacy_responses):
+    # A reply after RESET in a pipeline arrives in RESP2 on a connection
+    # that negotiated RESP3 explicitly and never fell back.
+    client = redis.Redis(protocol=3, legacy_responses=legacy_responses)
+    conn = Connection(protocol=3, legacy_responses=legacy_responses)
+    assert conn._resp2_fallback is False
+    callback = _get_response_callback(
+        client.response_callbacks, "hgetall", conn, resp2_wire=True
+    )
+    assert callback([b"field", b"value"]) == {b"field": b"value"}
+
+    custom = mock.Mock(return_value="custom")
+    client.set_response_callback("HGETALL", custom)
+    assert (
+        _get_response_callback(
+            client.response_callbacks, "hgetall", conn, resp2_wire=True
+        )
+        is custom
+    )
+
+
+@pytest.mark.parametrize("legacy_responses", [True, False])
 @pytest.mark.parametrize("as_bytes", [True, False])
 @pytest.mark.parametrize("command", ["CONFIG GET", "XREAD"])
 def test_fallback_command_names_and_custom_callbacks(

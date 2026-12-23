@@ -526,15 +526,25 @@ def get_response_callbacks(
 
 
 def _get_response_callback(
-    callbacks: Mapping, command: str | bytes, connection: Any
+    callbacks: Mapping,
+    command: str | bytes,
+    connection: Any,
+    *,
+    resp2_wire: bool = False,
 ) -> Callable | None:
     """Select a default callback for the negotiated wire protocol.
 
     A default-RESP3 connection may fall back independently of the other
     connections using this mapping. Select its RESP2 callback without mutating
     the shared mapping or replacing callbacks installed by the caller.
+
+    ``resp2_wire`` covers a reply that arrived in RESP2 even though the
+    connection did not fall back, such as a command queued after ``RESET``
+    in the same pipeline: the server switches that connection to RESP2, so
+    the replies that follow it in the batch are RESP2-shaped while the
+    client's callback table is still the RESP3 one.
     """
-    if not getattr(connection, "_resp2_fallback", False):
+    if not resp2_wire and not getattr(connection, "_resp2_fallback", False):
         return callbacks.get(command)
 
     normalized_command = str_if_bytes(command).upper()
@@ -542,16 +552,24 @@ def _get_response_callback(
     if command != normalized_command:
         # Preserve callbacks registered under the caller's original spelling.
         callback = callbacks.get(command, callback)
-    if connection.legacy_responses:
-        resp3_callbacks = _RedisCallbacksRESP3toRESP2Legacy
+    if getattr(connection, "legacy_responses", True):
+        # The RESP3 table depends on whether the protocol was specified:
+        # the default converts back to legacy shapes, an explicit
+        # ``protocol=3`` keeps the native ones. Either way the RESP2-wire
+        # reply takes the RESP2 callback.
+        resp3_callback_tables = (
+            _RedisCallbacksRESP3toRESP2Legacy,
+            _RedisCallbacksRESP3,
+        )
         resp2_callbacks = _RedisCallbacksRESP2
     else:
-        resp3_callbacks = _RedisCallbacksRESP3Unified
+        resp3_callback_tables = (_RedisCallbacksRESP3Unified,)
         resp2_callbacks = _RedisCallbacksRESP2Unified
-    default_callback = resp3_callbacks.get(
-        normalized_command, _RedisCallbacks.get(normalized_command)
-    )
-    if callback is default_callback:
+    default_callbacks = {
+        table.get(normalized_command, _RedisCallbacks.get(normalized_command))
+        for table in resp3_callback_tables
+    }
+    if any(callback is default for default in default_callbacks):
         return resp2_callbacks.get(
             normalized_command, _RedisCallbacks.get(normalized_command)
         )

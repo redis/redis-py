@@ -1846,6 +1846,12 @@ class ManagementCommands(CommandsProtocol):
     def reset(self) -> (bytes | str) | Awaitable[bytes | str]:
         """Perform a full reset on the connection's server-side context.
 
+        The reset returns the server-side context to its defaults (db 0,
+        RESP2, no client name, the default user), so the client re-runs
+        its connection handshake (authentication, protocol, client name
+        and database selection) before the connection is reused or
+        returned to the pool.
+
         On a client with client-side caching enabled this raises ``RedisError``:
         the reset turns off the tracking the cache relies on for invalidations.
 

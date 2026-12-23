@@ -11153,6 +11153,123 @@ class TestClusterNodeConnectionHandling:
         assert node._free[0] is connection
         assert connection.send_count == 2
 
+    def _reset_connection(self, replies):
+        sent = []
+        packed = []
+        conn = Connection(
+            host=default_host,
+            port=7000,
+            protocol=3,
+            username="user",
+            password="pass",
+            client_name="ana",
+        )
+        writer = mock.Mock()
+        writer.transport.is_closing.return_value = False
+        writer.drain = mock.AsyncMock()
+        writer.wait_closed = mock.AsyncMock()
+        conn._reader = mock.Mock()
+        conn._writer = writer
+        conn._needs_auth = False
+        conn._parser = mock.Mock()
+        conn.can_read = mock.AsyncMock(return_value=False)
+
+        async def send_command(*args, **kwargs):
+            sent.append(args)
+
+        async def send_packed_command(command, **kwargs):
+            packed.append(command)
+
+        async def read_response(*args, **kwargs):
+            reply = next(replies)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        conn.send_command = mock.AsyncMock(side_effect=send_command)
+        conn.send_packed_command = mock.AsyncMock(side_effect=send_packed_command)
+        conn.read_response = mock.AsyncMock(side_effect=read_response)
+        node = ClusterNode(
+            default_host,
+            7000,
+            protocol=3,
+            username="user",
+            password="pass",
+            client_name="ana",
+        )
+        node._connections.append(conn)
+        node._free.append(conn)
+        return node, conn, sent, packed
+
+    @pytest.mark.fixed_client
+    async def test_execute_command_reset_rehandshakes_before_release(self) -> None:
+        # RESET returns the connection's server-side session to its
+        # defaults (RESP2, the default user, no client name). The
+        # cluster node executor sends and parses the command itself,
+        # so it must re-run the handshake before the connection goes
+        # back to the node's free queue, as the standalone client does.
+        replies = iter([b"RESET", {b"proto": 3}, b"OK", b"OK", b"OK"])
+        node, conn, sent, packed = self._reset_connection(replies)
+        try:
+            assert await node.execute_command("RESET") == b"RESET"
+            assert not conn._needs_auth
+        finally:
+            await conn.disconnect(nowait=True)
+
+        assert b"RESET" in b"".join(
+            chunk if isinstance(chunk, bytes) else b"".join(chunk) for chunk in packed
+        )
+        assert sent[0] == ("HELLO", 3, "AUTH", "user", "pass")
+        assert ("CLIENT", "SETNAME", "ana") in sent
+        assert list(node._free) == [conn]
+
+    @pytest.mark.fixed_client
+    async def test_execute_command_failed_reset_does_not_rehandshake(self) -> None:
+        replies = iter([ResponseError("ERR unknown command 'RESET'")])
+        node, conn, sent, packed = self._reset_connection(replies)
+        try:
+            with pytest.raises(ResponseError):
+                await node.execute_command("RESET")
+        finally:
+            await conn.disconnect(nowait=True)
+
+        # Nothing was reset, so no re-handshake ran
+        assert sent == []
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("handshake_fails", [False, True])
+    async def test_execute_pipeline_reset_rehandshakes_before_release(
+        self, handshake_fails
+    ) -> None:
+        # A RESET queued in a cluster pipeline resets that node's
+        # connection session, so reading its reply must re-run the
+        # handshake before the connection is released. The node's
+        # batch has already executed, so a handshake failure drops
+        # the connection instead of failing (and retrying) commands
+        # whose results are already known.
+        replies = iter([1, b"RESET", {b"proto": 3}, b"OK", b"OK", b"OK"])
+        node, conn, sent, packed = self._reset_connection(replies)
+        if handshake_fails:
+            conn._after_reset = mock.AsyncMock(side_effect=ConnectionError("transient"))
+        commands = [
+            PipelineCommand(0, "INCR", "counter"),
+            PipelineCommand(1, "RESET"),
+        ]
+        try:
+            assert await node.execute_pipeline(commands) is False
+            if not handshake_fails:
+                assert not conn._needs_auth
+        finally:
+            await conn.disconnect(nowait=True)
+
+        assert [cmd.result for cmd in commands] == [1, b"RESET"]
+        if handshake_fails:
+            assert not conn.is_connected or conn._needs_auth
+        else:
+            assert sent[0] == ("HELLO", 3, "AUTH", "user", "pass")
+            assert ("CLIENT", "SETNAME", "ana") in sent
+        assert list(node._free) == [conn]
+
     async def test_execute_pipeline_releases_connection_after_send_error(self) -> None:
         node = ClusterNode(
             default_host,
