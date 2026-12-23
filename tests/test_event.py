@@ -185,6 +185,41 @@ class TestEventDispatcher:
         await dispatcher.dispatch_async(_Evt())
         assert later_calls == 1
 
+    def test_dispatch_async_synchronizes_with_lock(self):
+        """dispatch_async must snapshot listeners under self._lock so it
+        synchronizes with register_listeners / unregister_listeners across
+        threads and does not rely on a loop-bound asyncio.Lock."""
+
+        class _Evt:
+            pass
+
+        dispatcher = EventDispatcher()
+        called = threading.Event()
+        completed = threading.Event()
+
+        class RecordingListener(AsyncEventListenerInterface):
+            async def listen(self, event: object) -> None:
+                called.set()
+
+        dispatcher.register_listeners({_Evt: [RecordingListener()]})
+
+        # Hold _lock on the main thread while another thread runs dispatch_async
+        # on its own event loop.
+        def run_dispatch() -> None:
+            asyncio.run(dispatcher.dispatch_async(_Evt()))
+            completed.set()
+
+        thread = threading.Thread(target=run_dispatch)
+        with dispatcher._lock:
+            thread.start()
+            # Must stay blocked on _lock instead of snapshotting without it.
+            assert not called.wait(timeout=0.1)
+            assert not completed.is_set()
+
+        thread.join(timeout=2)
+        assert called.is_set()
+        assert completed.is_set()
+
 
 @pytest.mark.fixed_client
 class TestRegisterReAuthForPooledConnections:

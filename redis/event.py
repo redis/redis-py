@@ -164,7 +164,6 @@ class EventDispatcher(EventDispatcherInterface):
         # from cyclic GC during an allocation inside register_listeners /
         # unregister_listeners) can re-enter without deadlocking.
         self._lock = threading.RLock()
-        self._async_lock = None
 
         if event_listeners:
             self.register_listeners(event_listeners)
@@ -180,13 +179,11 @@ class EventDispatcher(EventDispatcherInterface):
             listener.listen(event)
 
     async def dispatch_async(self, event: object):
-        if self._async_lock is None:
-            self._async_lock = asyncio.Lock()
-
-        # Snapshot listeners under the lock, then release it before awaiting
-        # them. See the note in dispatch(); the same rationale applies here
-        # for dispatch_async re-entry from within a listener.
-        async with self._async_lock:
+        # Snapshot listeners under the same lock used by register_listeners /
+        # unregister_listeners / dispatch, then release it before awaiting
+        # them. Using self._lock also avoids holding a loop-bound asyncio.Lock
+        # across threads or event loops.
+        with self._lock:
             listeners = list(self._event_listeners_mapping.get(type(event), []))
         for listener in listeners:
             await listener.listen(event)
