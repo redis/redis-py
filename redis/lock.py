@@ -5,7 +5,7 @@ import uuid
 from types import SimpleNamespace, TracebackType
 from typing import Literal, Optional, Type
 
-from redis.exceptions import LockError, LockNotOwnedError
+from redis.exceptions import LockError, LockNotOwnedError, ResponseError
 from redis.typing import Number
 
 logger = logging.getLogger(__name__)
@@ -216,6 +216,7 @@ class Lock:
         """
         if sleep is None:
             sleep = self.sleep
+        generated_token = token is None
         if token is None:
             token = uuid.uuid4().hex.encode()
         else:
@@ -229,7 +230,12 @@ class Lock:
         if blocking_timeout is not None:
             stop_trying_at = mod_time.monotonic() + blocking_timeout
         while True:
-            if self.do_acquire(token):
+            # A SET whose reply was lost is retried by the client, and the retry
+            # fails on the key that the first attempt created. A generated token is
+            # unique to this call, so finding it stored means the lock is ours.
+            if self.do_acquire(token) or (
+                generated_token and self._holds_generated_token(token)
+            ):
                 self.local.token = token
                 return True
             if not blocking:
@@ -259,13 +265,23 @@ class Lock:
         """
         Returns True if this key is locked by this lock, otherwise False.
         """
+        return self._is_stored_token(self.local.token)
+
+    def _holds_generated_token(self, token: bytes) -> bool:
+        try:
+            return self._is_stored_token(token)
+        except (ResponseError, UnicodeDecodeError):
+            # Another data type or an undecodable token, so it is not our lock
+            return False
+
+    def _is_stored_token(self, token: Optional[bytes]) -> bool:
         stored_token = self.redis.get(self.name)
         # need to always compare bytes to bytes
         # TODO: this can be simplified when the context manager is finished
         if stored_token and not isinstance(stored_token, bytes):
             encoder = self.redis.get_encoder()
             stored_token = encoder.encode(stored_token)
-        return self.local.token is not None and stored_token == self.local.token
+        return token is not None and stored_token == token
 
     def release(self) -> None:
         """

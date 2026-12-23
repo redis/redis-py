@@ -5,7 +5,9 @@ import pytest
 import pytest_asyncio
 import redis.asyncio.lock as lock_module
 from redis.asyncio.lock import Lock
-from redis.exceptions import LockError, LockNotOwnedError
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
+from redis.exceptions import ConnectionError, LockError, LockNotOwnedError
 
 
 class FakeLockTime:
@@ -107,6 +109,49 @@ class TestLock:
 
     async def test_owned_with_decoded_responses(self, r_decoded):
         await self._test_owned(r_decoded)
+
+    @pytest.mark.onlynoncluster
+    @pytest.mark.parametrize("decode", [False, True])
+    async def test_acquire_when_the_set_reply_is_lost(
+        self, create_redis, monkeypatch, decode
+    ):
+        r = await create_redis(retry=Retry(NoBackoff(), 1), decode_responses=decode)
+        parse_response = r.parse_response
+        lost_replies = []
+
+        async def lose_first_set_reply(connection, command_name, **options):
+            response = await parse_response(connection, command_name, **options)
+            if command_name == "SET" and not lost_replies:
+                lost_replies.append(response)
+                raise ConnectionError("Connection closed by server.")
+            return response
+
+        monkeypatch.setattr(r, "parse_response", lose_first_set_reply)
+        lock = self.get_lock(r, "foo", timeout=10)
+        assert await lock.acquire(blocking=False)
+        assert lost_replies == [True]
+        assert await lock.owned()
+        # another caller still cannot take it
+        assert not await self.get_lock(r, "foo").acquire(blocking=False)
+        await lock.release()
+        assert await r.get("foo") is None
+
+    async def test_acquire_when_the_key_holds_another_type(self, r):
+        await r.rpush("foo", "item")
+        assert not await self.get_lock(r, "foo").acquire(blocking=False)
+
+    async def test_acquire_when_the_token_cannot_be_decoded(self, r_decoded):
+        assert await self.get_lock(r_decoded, "foo").acquire(
+            blocking=False, token=b"\xff"
+        )
+        assert not await self.get_lock(r_decoded, "foo").acquire(blocking=False)
+
+    async def test_competing_locks_with_the_same_custom_token(self, r):
+        lock1 = self.get_lock(r, "foo")
+        lock2 = self.get_lock(r, "foo")
+        assert await lock1.acquire(blocking=False, token="worker")
+        assert not await lock2.acquire(blocking=False, token="worker")
+        await lock1.release()
 
     async def test_competing_locks(self, r):
         lock1 = self.get_lock(r, "foo")
