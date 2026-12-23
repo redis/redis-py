@@ -196,6 +196,10 @@ class AggregateRequest:
         `Query(...).paging(0, 0)` with `FT.SEARCH`. To count inside an
         aggregation, use `group_by([], reducers.count())`.
 
+        `AggregateResult.total` is the count the server reports for the
+        reply. Do not rely on it for counting: with a cursor it is the
+        size of the current page.
+
 
         Example of sorting the initial results:
 
