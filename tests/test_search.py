@@ -7045,3 +7045,12 @@ def _queue_parsed_commands(ft):
         ft.sugget("ac", "he"),
         ft.sugget("ac", "he", with_scores=True),
     ]
+
+
+def test_parse_search_resp3_native_decodes_format():
+    from redis.commands.search.commands import SearchCommands
+
+    result = SearchCommands._parse_search_resp3_native(
+        None, {b"format": b"STRING", b"results": [], b"warning": []}
+    )
+    assert result["format"] == "STRING"
