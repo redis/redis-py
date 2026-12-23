@@ -1,5 +1,6 @@
 import bz2
 import csv
+import math
 import os
 import random
 import time
@@ -27,6 +28,7 @@ from redis.commands.search.hybrid_result import HybridCursorResult
 import redis.commands.search.reducers as reducers
 from redis.commands.json.path import Path
 from redis.commands.search import Search
+from redis.commands.search.commands import SearchCommands
 from redis.commands.search.field import (
     GeoField,
     GeoShapeField,
@@ -3850,6 +3852,341 @@ class TestDifferentFieldTypesSearch(SearchTestsBase):
             "SEPARATOR": ";",
             "flags": ["CASESENSITIVE", "SORTABLE", "UNF"],
         }  # fmt: skip
+
+    @staticmethod
+    def _normalize_nan(obj):
+        if isinstance(obj, float) and math.isnan(obj):
+            return "nan"
+        if isinstance(obj, dict):
+            return {
+                k: TestDifferentFieldTypesSearch._normalize_nan(v)
+                for k, v in obj.items()
+            }
+        if isinstance(obj, list):
+            return [TestDifferentFieldTypesSearch._normalize_nan(v) for v in obj]
+        return obj
+
+    @staticmethod
+    def _assert_same_values_and_types(a, b, path=""):
+        assert type(a) is type(b), (
+            f"type mismatch at {path}: {type(a).__name__}({a!r}) vs "
+            f"{type(b).__name__}({b!r})"
+        )
+        if isinstance(a, dict):
+            assert set(a) == set(b), f"key mismatch at {path}: {set(a) ^ set(b)}"
+            for k in a:
+                TestDifferentFieldTypesSearch._assert_same_values_and_types(
+                    a[k], b[k], f"{path}.{k}" if path else k
+                )
+        elif isinstance(a, list):
+            assert len(a) == len(b), f"len mismatch at {path}: {len(a)} vs {len(b)}"
+            for i, (x, y) in enumerate(zip(a, b)):
+                TestDifferentFieldTypesSearch._assert_same_values_and_types(
+                    x, y, f"{path}[{i}]"
+                )
+        elif isinstance(a, float) and math.isnan(a):
+            assert math.isnan(b), f"nan mismatch at {path}: {a!r} vs {b!r}"
+        else:
+            assert a == b, f"value mismatch at {path}: {a!r} vs {b!r}"
+
+    @pytest.mark.fixed_client
+    def test_parse_info_unified_matches_resp3(self):
+        # Hand-built RESP2 and RESP3 FT.INFO replies matching Redis 8.4.
+        resp2 = [
+            "index_name", "idx",
+            "index_options", [],
+            "index_definition", [
+                "key_type", "HASH",
+                "prefixes", [""],
+                "default_score", "1",
+                "indexes_all", "false",
+            ],
+            "attributes", [
+                ["identifier", "title", "attribute", "title", "type", "TEXT", "WEIGHT", "1"],
+                ["identifier", "tag", "attribute", "tag", "type", "TAG", "SEPARATOR", "1"],
+            ],
+            "num_docs", 2,
+            "max_doc_id", 2,
+            "num_terms", 5,
+            "num_records", 6,
+            "inverted_sz_mb", "0.5",
+            "vector_index_sz_mb", "0",
+            "total_inverted_index_blocks", 4,
+            "offset_vectors_sz_mb", "0",
+            "doc_table_size_mb", "0.015625",
+            "sortable_values_size_mb", "0",
+            "key_table_size_mb", "2.288818359375e-5",
+            "tag_overhead_sz_mb", "0",
+            "text_overhead_sz_mb", "0",
+            "total_index_memory_sz_mb", "0.515625",
+            "geoshapes_sz_mb", "0",
+            "records_per_doc_avg", "3",
+            "bytes_per_record_avg", "12.5",
+            "offsets_per_term_avg", "1",
+            "offset_bits_per_record_avg", "8",
+            "hash_indexing_failures", 1,
+            "total_indexing_time", "0.25",
+            "indexing", 0,
+            "percent_indexed", "1",
+            "number_of_uses", 3,
+            "cleaning", 0,
+            "gc_stats", [
+                "bytes_collected", "0",
+                "total_ms_run", "0",
+                "total_cycles", "0",
+                "average_cycle_time_ms", "nan",
+                "last_run_time_ms", "0",
+                "gc_numeric_trees_missed", "0",
+                "gc_blocks_denied", "0",
+            ],
+            "cursor_stats", [
+                "global_idle", 0,
+                "global_total", 0,
+                "index_capacity", 128,
+                "index_total", 0,
+            ],
+            "dialect_stats", [
+                "dialect_1", 0,
+                "dialect_2", 1,
+                "dialect_3", 0,
+                "dialect_4", 0,
+            ],
+            "Index Errors", [
+                "indexing failures", 1,
+                "last indexing error", "Invalid numeric value",
+                "last indexing error key", "12345",
+                "background indexing status", "OK",
+            ],
+            "field statistics", [
+                [
+                    "identifier", "title",
+                    "attribute", "title",
+                    "Index Errors", [
+                        "indexing failures", 0,
+                        "last indexing error", "N/A",
+                        "last indexing error key", "N/A",
+                    ],
+                ],
+                [
+                    "identifier", "tag",
+                    "attribute", "tag",
+                    "Index Errors", [
+                        "indexing failures", 1,
+                        "last indexing error", "Invalid tag",
+                        "last indexing error key", "12345",
+                    ],
+                ],
+            ],
+        ]  # fmt: skip
+        resp3 = {
+            b"index_name": b"idx",
+            b"index_options": [],
+            b"index_definition": {
+                b"key_type": b"HASH",
+                b"prefixes": [b""],
+                b"default_score": 1.0,
+                b"indexes_all": b"false",
+            },
+            b"attributes": [
+                {
+                    b"identifier": b"title",
+                    b"attribute": b"title",
+                    b"type": b"TEXT",
+                    b"WEIGHT": 1.0,
+                    b"flags": [],
+                },
+                {
+                    b"identifier": b"tag",
+                    b"attribute": b"tag",
+                    b"type": b"TAG",
+                    b"SEPARATOR": b"1",
+                    b"flags": [],
+                },
+            ],
+            b"num_docs": 2,
+            b"max_doc_id": 2,
+            b"num_terms": 5,
+            b"num_records": 6,
+            b"inverted_sz_mb": 0.5,
+            b"vector_index_sz_mb": 0.0,
+            b"total_inverted_index_blocks": 4,
+            b"offset_vectors_sz_mb": 0.0,
+            b"doc_table_size_mb": 0.015625,
+            b"sortable_values_size_mb": 0.0,
+            b"key_table_size_mb": 2.288818359375e-5,
+            b"tag_overhead_sz_mb": 0.0,
+            b"text_overhead_sz_mb": 0.0,
+            b"total_index_memory_sz_mb": 0.515625,
+            b"geoshapes_sz_mb": 0.0,
+            b"records_per_doc_avg": 3.0,
+            b"bytes_per_record_avg": 12.5,
+            b"offsets_per_term_avg": 1.0,
+            b"offset_bits_per_record_avg": 8.0,
+            b"hash_indexing_failures": 1,
+            b"total_indexing_time": 0.25,
+            b"indexing": 0,
+            b"percent_indexed": 1.0,
+            b"number_of_uses": 3,
+            b"cleaning": 0,
+            b"gc_stats": {
+                b"bytes_collected": 0.0,
+                b"total_ms_run": 0.0,
+                b"total_cycles": 0.0,
+                b"average_cycle_time_ms": float("nan"),
+                b"last_run_time_ms": 0.0,
+                b"gc_numeric_trees_missed": 0.0,
+                b"gc_blocks_denied": 0.0,
+            },
+            b"cursor_stats": {
+                b"global_idle": 0,
+                b"global_total": 0,
+                b"index_capacity": 128,
+                b"index_total": 0,
+            },
+            b"dialect_stats": {
+                b"dialect_1": 0,
+                b"dialect_2": 1,
+                b"dialect_3": 0,
+                b"dialect_4": 0,
+            },
+            b"Index Errors": {
+                b"indexing failures": 1,
+                b"last indexing error": b"Invalid numeric value",
+                b"last indexing error key": b"12345",
+                b"background indexing status": b"OK",
+            },
+            b"field statistics": [
+                {
+                    b"identifier": b"title",
+                    b"attribute": b"title",
+                    b"Index Errors": {
+                        b"indexing failures": 0,
+                        b"last indexing error": b"N/A",
+                        b"last indexing error key": b"N/A",
+                    },
+                },
+                {
+                    b"identifier": b"tag",
+                    b"attribute": b"tag",
+                    b"Index Errors": {
+                        b"indexing failures": 1,
+                        b"last indexing error": b"Invalid tag",
+                        b"last indexing error key": b"12345",
+                    },
+                },
+            ],
+        }
+
+        parser = SearchCommands()
+        parsed2 = parser._parse_info_unified(resp2)
+        parsed3 = parser._parse_info_resp3(resp3)
+
+        assert self._normalize_nan(parsed2) == self._normalize_nan(parsed3)
+        self._assert_same_values_and_types(parsed2, parsed3)
+
+        assert math.isnan(parsed2["gc_stats"]["average_cycle_time_ms"])
+        assert isinstance(parsed2["percent_indexed"], float)
+        assert isinstance(parsed2["doc_table_size_mb"], float)
+        assert isinstance(parsed2["num_docs"], int)
+        assert isinstance(parsed2["total_inverted_index_blocks"], int)
+        assert isinstance(parsed2["indexing"], int)
+        assert parsed2["index_options"] == []
+        assert isinstance(parsed2["index_definition"], dict)
+        assert parsed2["index_definition"]["prefixes"] == [""]
+        assert isinstance(parsed2["index_definition"]["default_score"], float)
+        assert isinstance(parsed2["Index Errors"], dict)
+        assert isinstance(parsed2["Index Errors"]["indexing failures"], int)
+        assert parsed2["Index Errors"]["last indexing error key"] == "12345"
+        assert isinstance(parsed2["field statistics"], list)
+        assert isinstance(parsed2["field statistics"][0], dict)
+        assert isinstance(parsed2["field statistics"][0]["Index Errors"], dict)
+        assert (
+            parsed2["field statistics"][1]["Index Errors"]["last indexing error key"]
+            == "12345"
+        )
+        assert parsed2["attributes"][0]["WEIGHT"] == 1.0
+        assert isinstance(parsed2["attributes"][0]["WEIGHT"], float)
+        assert parsed2["attributes"][1]["SEPARATOR"] == "1"
+
+        # decode_responses=False (bytes everywhere) must match decoded output.
+        def _encode(obj):
+            if isinstance(obj, str):
+                return obj.encode("utf-8")
+            if isinstance(obj, list):
+                return [_encode(item) for item in obj]
+            return obj
+
+        parsed2_bytes = parser._parse_info_unified(_encode(resp2))
+        assert self._normalize_nan(parsed2_bytes) == self._normalize_nan(parsed3)
+        self._assert_same_values_and_types(parsed2_bytes, parsed3)
+
+        # Non-empty list values (index_options, stopwords_list) stay decoded lists.
+        extra_bytes = parser._parse_info_unified(
+            [
+                b"index_options",
+                [b"NOFIELDS"],
+                b"stopwords_list",
+                [b"a", b"the"],
+            ]
+        )
+        assert extra_bytes == {
+            "index_options": ["NOFIELDS"],
+            "stopwords_list": ["a", "the"],
+        }
+
+        # Legacy RESP2 parser keeps shipped flat-list and string shapes.
+        legacy = parser._parse_info(resp2)
+        assert isinstance(legacy["index_definition"], list)
+        assert legacy["percent_indexed"] == "1"
+
+    @pytest.mark.redismod
+    @pytest.mark.fixed_client
+    @skip_ifmodversion_lt("8.0.0", "search")
+    @pytest.mark.parametrize("decode_responses", [True, False])
+    def test_info_unified_resp2_matches_resp3(
+        self, request, stack_url, decode_responses
+    ):
+        r2 = _get_client(
+            redis.Redis,
+            request,
+            from_url=stack_url,
+            protocol=2,
+            legacy_responses=False,
+            decode_responses=decode_responses,
+        )
+        r3 = _get_client(
+            redis.Redis,
+            request,
+            from_url=stack_url,
+            protocol=3,
+            legacy_responses=False,
+            decode_responses=decode_responses,
+        )
+        r3.flushdb()
+        r3.ft("idx").create_index(
+            [TextField("title", weight=2.0), TagField("tag", separator="1")]
+        )
+        self.waitForIndex(r3, "idx")
+
+        info2 = r2.ft("idx").info()
+        info3 = r3.ft("idx").info()
+        for volatile in ("number_of_uses", "total_indexing_time"):
+            info2.pop(volatile, None)
+            info3.pop(volatile, None)
+
+        assert self._normalize_nan(info2) == self._normalize_nan(info3)
+        self._assert_same_values_and_types(info2, info3)
+        assert isinstance(info2["index_definition"], dict)
+        assert info2["index_definition"]["prefixes"] == [""]
+        assert info2["index_definition"]["default_score"] == 1.0
+        assert isinstance(info2["Index Errors"], dict)
+        assert isinstance(info2["gc_stats"], dict)
+        assert math.isnan(info2["gc_stats"]["average_cycle_time_ms"])
+        assert info2["percent_indexed"] == 1.0
+        assert isinstance(info2["percent_indexed"], float)
+        assert info2["attributes"][0]["WEIGHT"] == 2.0
+        assert info2["attributes"][1]["SEPARATOR"] == "1"
+        assert isinstance(info2["field statistics"][0]["Index Errors"], dict)
 
     @pytest.mark.redismod
     @skip_ifmodversion_lt("2.4.3", "search")

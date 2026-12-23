@@ -302,9 +302,25 @@ RediSearch Commands
      - RESP2 legacy example
      - Unified example
    * - ``FT.INFO``
-     - Attribute sublists become structured dictionaries.
-     - ``[["identifier", "title", "SORTABLE"]]``
-     - ``[{"identifier": "title", "flags": ["SORTABLE"]}]``
+     - Attribute sublists and nested maps (including ``index_definition``,
+       ``Index Errors``, ``gc_stats``, ``cursor_stats``, ``dialect_stats``,
+       and ``field statistics`` entries) become structured dicts, and nested
+       keys and strings are decoded to ``str``.
+
+       This is a breaking change for callers that compare these values to
+       strings. The unified FT.INFO parser shipped in 8.0.0, and every release
+       through 8.2.x returned the nested sections as flat lists and the values
+       below as strings on RESP2. These keys are now
+       ``float``: ``WEIGHT``, ``default_score``, every ``gc_stats`` value,
+       ``inverted_sz_mb``, ``vector_index_sz_mb``, ``offset_vectors_sz_mb``,
+       ``doc_table_size_mb``, ``sortable_values_size_mb``,
+       ``key_table_size_mb``, ``tag_overhead_sz_mb``,
+       ``text_overhead_sz_mb``, ``total_index_memory_sz_mb``,
+       ``geoshapes_sz_mb``, ``records_per_doc_avg``, ``bytes_per_record_avg``,
+       ``offsets_per_term_avg``, ``offset_bits_per_record_avg``,
+       ``total_indexing_time`` and ``percent_indexed``.
+     - ``index_definition: ["key_type", "HASH", "default_score", "1"]``
+     - ``index_definition: {"key_type": "HASH", "default_score": 1.0}``
    * - ``FT.CONFIG GET``
      - Keys and values are strings.
      - ``{b"TIMEOUT": b"500"}``

@@ -396,6 +396,95 @@ class SearchCommands:
     # ``compression``, are always followed by a value; flags are uppercase.
     _INFO_ATTR_PAIR_KEYS = frozenset({"WEIGHT", "SEPARATOR", "PHONETIC", "M"})
 
+    # Top-level FT.INFO keys whose RESP2 values are flat [key, value, ...]
+    # arrays that RESP3 returns as maps.
+    _INFO_MAP_KEYS = frozenset(
+        {
+            "index_definition",
+            "Index Errors",
+            "gc_stats",
+            "cursor_stats",
+            "dialect_stats",
+        }
+    )
+
+    # Top-level FT.INFO keys whose RESP2 values are bulk strings representing
+    # doubles (including "nan"), which RESP3 returns as native floats.
+    _INFO_FLOAT_KEYS = frozenset(
+        {
+            "inverted_sz_mb",
+            "vector_index_sz_mb",
+            "offset_vectors_sz_mb",
+            "doc_table_size_mb",
+            "sortable_values_size_mb",
+            "key_table_size_mb",
+            "tag_overhead_sz_mb",
+            "text_overhead_sz_mb",
+            "total_index_memory_sz_mb",
+            "geoshapes_sz_mb",
+            "records_per_doc_avg",
+            "bytes_per_record_avg",
+            "offsets_per_term_avg",
+            "offset_bits_per_record_avg",
+            "total_indexing_time",
+            "percent_indexed",
+        }
+    )
+
+    @staticmethod
+    def _parse_info_float(value):
+        """Convert a RESP2 bulk-string double (including ``"nan"``) to float."""
+        value = str_if_bytes(value)
+        if isinstance(value, str):
+            try:
+                return float(value)
+            except ValueError:
+                return value
+        return value
+
+    @staticmethod
+    def _pairs_to_info_dict(pairs):
+        """Convert a RESP2 flat ``[key, value, ...]`` list into a dict with
+        decoded string keys and string values (matching ``_parse_info_resp3``).
+        """
+        result = {}
+        for i in range(0, len(pairs) - 1, 2):
+            key = str_if_bytes(pairs[i])
+            result[key] = SearchCommands._to_string_recursive(pairs[i + 1])
+        return result
+
+    @staticmethod
+    def _normalize_field_stat(entry):
+        """Convert a RESP2 flat ``field statistics`` entry and its nested
+        ``Index Errors`` list into dicts with decoded strings.
+        """
+        result = {}
+        for i in range(0, len(entry) - 1, 2):
+            key = str_if_bytes(entry[i])
+            value = entry[i + 1]
+            if key == "Index Errors" and isinstance(value, list):
+                result[key] = SearchCommands._pairs_to_info_dict(value)
+            else:
+                result[key] = SearchCommands._to_string_recursive(value)
+        return result
+
+    @staticmethod
+    def _normalize_info_scalars(info):
+        """Convert RESP2 bulk-string doubles in a parsed FT.INFO dict to floats."""
+        for key in SearchCommands._INFO_FLOAT_KEYS:
+            if key in info:
+                info[key] = SearchCommands._parse_info_float(info[key])
+        index_def = info.get("index_definition")
+        if isinstance(index_def, dict) and "default_score" in index_def:
+            index_def["default_score"] = SearchCommands._parse_info_float(
+                index_def["default_score"]
+            )
+        gc_stats = info.get("gc_stats")
+        if isinstance(gc_stats, dict):
+            for k, v in gc_stats.items():
+                gc_stats[k] = SearchCommands._parse_info_float(v)
+        return info
+
     @staticmethod
     def _normalize_info_attribute(attr_list):
         """Convert a RESP2 flat attribute list into a RESP3-style dict.
@@ -403,7 +492,7 @@ class SearchCommands:
         RESP2 format: ``[identifier, name, attribute, alias, type, TEXT,
         WEIGHT, 1, SORTABLE, NOSTEM]``.
         RESP3 format: ``{"identifier": name, "attribute": alias, "type":
-        "TEXT", "WEIGHT": "1", "flags": ["SORTABLE", "NOSTEM"]}``.
+        "TEXT", "WEIGHT": 1.0, "flags": ["SORTABLE", "NOSTEM"]}``.
 
         A key is followed by a value if it is lowercase or listed in
         ``_INFO_ATTR_PAIR_KEYS``; any other key is a flag.
@@ -419,7 +508,10 @@ class SearchCommands:
                 and (key.islower() or key in pair_keys)
                 and i + 1 < len(attr_list)
             ):
-                result[key] = str_if_bytes(attr_list[i + 1])
+                val = str_if_bytes(attr_list[i + 1])
+                if key == "WEIGHT":
+                    val = SearchCommands._parse_info_float(val)
+                result[key] = val
                 i += 2
             else:
                 flags.append(key)
@@ -428,17 +520,35 @@ class SearchCommands:
         return result
 
     def _parse_info_unified(self, res, **kwargs):
-        """Parse FT.INFO into the unified shape with ``attributes`` as a
-        list of dicts so RESP2 output matches RESP3 output.
+        """Parse FT.INFO into the unified shape so RESP2 output matches RESP3.
+
+        Converts top-level and nested map flat lists into dicts, normalizes
+        ``attributes`` entries into dicts, decodes nested bytes to strings,
+        and converts RESP2 bulk-string doubles to floats.
         """
-        it = map(str_if_bytes, res)
-        info = dict(zip(it, it))
-        if "attributes" in info and isinstance(info["attributes"], list):
-            info["attributes"] = [
-                self._normalize_info_attribute(attr) if isinstance(attr, list) else attr
-                for attr in info["attributes"]
-            ]
-        return info
+        info = {}
+        for i in range(0, len(res) - 1, 2):
+            key = str_if_bytes(res[i])
+            value = res[i + 1]
+            if key in self._INFO_MAP_KEYS and isinstance(value, list):
+                info[key] = self._pairs_to_info_dict(value)
+            elif key == "attributes" and isinstance(value, list):
+                info[key] = [
+                    self._normalize_info_attribute(attr)
+                    if isinstance(attr, list)
+                    else self._to_string_recursive(attr)
+                    for attr in value
+                ]
+            elif key == "field statistics" and isinstance(value, list):
+                info[key] = [
+                    self._normalize_field_stat(entry)
+                    if isinstance(entry, list)
+                    else self._to_string_recursive(entry)
+                    for entry in value
+                ]
+            else:
+                info[key] = self._to_string_recursive(value)
+        return self._normalize_info_scalars(info)
 
     def _parse_hybrid_search_unified(self, res, **kwargs):
         res_dict = pairs_to_dict(res, decode_keys=True)
