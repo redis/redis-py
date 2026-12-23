@@ -229,7 +229,7 @@ async def test_add_and_set_non_ascii_attributes_serialization():
             0.0,
             "elem",
             "SETATTR",
-            '{"name": "Zürich"}',
+            b'{"name": "Z\xc3\xbcrich"}',
         )
         with patch.object(
             r, "execute_command", return_value=response
@@ -238,7 +238,7 @@ async def test_add_and_set_non_ascii_attributes_serialization():
                 await r.vset().vsetattr("myset", "elem", {"name": "Zürich"}) is response
             )
         execute_command.assert_awaited_once_with(
-            "VSETATTR", "myset", "elem", '{"name": "Zürich"}'
+            "VSETATTR", "myset", "elem", b'{"name": "Z\xc3\xbcrich"}'
         )
     finally:
         await r.aclose()
@@ -254,10 +254,50 @@ async def test_add_elem_with_non_ascii_attributes_filter(d_client):
         "elem"
     ]
     assert await vset.vadd("myset", [0.0, 1.0], "elem2") == 1
-    assert await vset.vsetattr("myset", "elem2", {"name": "Zürich"}) == 1
-    assert await vset.vsim("myset", input=[0.0, 1.0], filter='.name == "Zürich"') == [
+    assert await vset.vsetattr("myset", "elem2", {"name": "Genève"}) == 1
+    assert await vset.vsim("myset", input=[0.0, 1.0], filter='.name == "Genève"') == [
         "elem2"
     ]
+
+
+@pytest.mark.fixed_client
+async def test_add_and_set_non_ascii_attributes_with_latin1_client():
+    r = async_redis.Redis(encoding="latin-1")
+    response = 1
+    try:
+        with patch.object(
+            r, "execute_command", return_value=response
+        ) as execute_command:
+            assert (
+                await r.vset().vadd(
+                    "myset", [1.0, 0.0], "elem", attributes={"name": "東京"}
+                )
+                is response
+            )
+        execute_command.assert_awaited_once_with(
+            "VADD",
+            "myset",
+            "VALUES",
+            2,
+            1.0,
+            0.0,
+            "elem",
+            "SETATTR",
+            b'{"name": "\xe6\x9d\xb1\xe4\xba\xac"}',
+        )
+        r.get_encoder().encode(execute_command.call_args.args[-1])
+        with patch.object(
+            r, "execute_command", return_value=response
+        ) as execute_command:
+            assert (
+                await r.vset().vsetattr("myset", "elem", {"name": "東京"}) is response
+            )
+        execute_command.assert_awaited_once_with(
+            "VSETATTR", "myset", "elem", b'{"name": "\xe6\x9d\xb1\xe4\xba\xac"}'
+        )
+        r.get_encoder().encode(execute_command.call_args.args[-1])
+    finally:
+        await r.aclose()
 
 
 @skip_if_server_version_lt("7.9.0")
