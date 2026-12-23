@@ -16,6 +16,8 @@ jobs:
 
   build_and_package:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read  # to fetch code (actions/checkout)
     steps:
       - uses: actions/checkout@v7
       - name: Configure credentials
@@ -40,8 +42,28 @@ jobs:
         run: |
           twine check dist/*
 
-      - name: Publish to Pypi
-        uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Upload distributions
+        uses: actions/upload-artifact@v7
         with:
-          user: __token__
-          password: ${{ secrets.PYPI_API_TOKEN }}
+          name: dist
+          path: dist/*
+
+  # Only this job can request an OIDC token, so the steps that build the
+  # package cannot publish it.
+  publish:
+    needs: build_and_package
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # mandatory for OIDC trusted publishing
+    environment:
+      name: release
+      url: https://pypi.org/project/redis/
+    steps:
+      - name: Download distributions
+        uses: actions/download-artifact@v7
+        with:
+          name: dist
+          path: dist
+
+      - name: Publish to Pypi
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086  # v1.14.3

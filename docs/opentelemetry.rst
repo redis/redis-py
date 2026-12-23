@@ -103,6 +103,9 @@ The ``OTelConfig`` class provides fine-grained control over metrics collection:
        # Privacy controls
        hide_pubsub_channel_names=True,  # Hide channel names in PubSub metrics
        hide_stream_names=True,          # Hide stream names in streaming metrics
+
+       # Attributes added to every metric (see Custom Attributes below)
+       custom_attributes={'environment': 'production'},
    )
 
    otel = get_observability_instance()
@@ -182,6 +185,61 @@ You can customize histogram bucket boundaries for better granularity:
        buckets_stream_processing_duration=[0.001, 0.01, 0.1, 1, 10],
    )
 
+Custom Attributes
+^^^^^^^^^^^^^^^^^
+
+You can add your own attributes to the metrics, for all clients and per client.
+
+Attributes on the ``OTelConfig`` passed to ``init()`` are added to every metric of
+every client:
+
+.. code-block:: python
+
+   otel = get_observability_instance()
+   otel.init(OTelConfig(custom_attributes={'environment': 'production', 'region': 'west'}))
+
+To add attributes to the metrics of one client only, pass an ``OTelConfig`` to
+that client as ``otel_config``. ``Redis``, ``RedisCluster``, their asyncio
+counterparts and ``MultiDbConfig`` accept it:
+
+.. code-block:: python
+
+   r = redis.Redis(otel_config=OTelConfig(custom_attributes={'tenant': 'a'}))
+   cluster = redis.RedisCluster(
+       host='localhost',
+       port=16379,
+       otel_config=OTelConfig(custom_attributes={'tenant': 'b'}),
+   )
+
+Attributes are applied in this order, and for a duplicate key the later one wins:
+
+1. Built-in attributes (``db.system``, ``server.address``, ...)
+2. ``custom_attributes`` of the config passed to ``init()``
+3. ``custom_attributes`` of the client's ``otel_config``
+
+So a custom attribute can replace a built-in one, and a per-client attribute can
+replace a global one.
+
+Things to keep in mind:
+
+- Every custom attribute lands on every data point, so keep the list short and the
+  number of distinct values small.
+- Only ``custom_attributes`` is read from a per-client config. Metric groups,
+  command filters and the other options are taken from the config passed to
+  ``init()``.
+- The attributes are copied when the ``OTelConfig`` is created. Changing the
+  mapping afterwards has no effect.
+- ``otel_config`` is ignored when a ``connection_pool`` is passed to the client.
+  Pass it to the ``ConnectionPool`` instead.
+- A ``RedisCluster`` shares its ``otel_config`` with all its nodes. Databases of a
+  ``MultiDbConfig`` inherit its ``otel_config`` unless they set their own in
+  ``client_kwargs``.
+- ``otel_config`` is forwarded to the connections of the client, so a custom
+  ``connection_class`` must accept it (or ``**kwargs``).
+- Evictions of a full client-side cache (``redis.client.csc.evictions`` with the
+  ``full`` reason) carry only the global custom attributes, because a cache is
+  not tied to one client.
+
 Context Manager Usage
 ^^^^^^^^^^^^^^^^^^^^^
 
@@ -242,7 +300,9 @@ OpenTelemetry API
 
 `OpenTelemetry API <https://uptrace.dev/opentelemetry/>`__ is a programming interface that you can use to instrument code and collect telemetry data such as traces, metrics, and logs.
 
-You can use OpenTelemetry API to measure important operations:
+Set attributes while the span is active. If an exception escapes the
+``with`` block, the context manager records it and sets the span status
+to error by default.
 
 .. code-block:: python
 
@@ -250,26 +310,11 @@ You can use OpenTelemetry API to measure important operations:
 
    tracer = trace.get_tracer("app_or_package_name", "1.0.0")
 
-   # Create a span with name "operation-name" and kind="server".
-   with tracer.start_as_current_span("operation-name", kind=trace.SpanKind.CLIENT) as span:
+   with tracer.start_as_current_span("operation-name", kind=trace.SpanKind.SERVER) as span:
+       if span.is_recording():
+           span.set_attribute("http.request.method", "GET")
+           span.set_attribute("http.route", "/projects/:id")
        do_some_work()
-
-Record contextual information using attributes:
-
-.. code-block:: python
-
-   if span.is_recording():
-       span.set_attribute("http.method", "GET")
-       span.set_attribute("http.route", "/projects/:id")
-
-And monitor exceptions:
-
-.. code-block:: python
-
-   except ValueError as exc:
-       # Record the exception and update the span status.
-       span.record_exception(exc)
-       span.set_status(trace.Status(trace.StatusCode.ERROR, str(exc)))
 
 See `OpenTelemetry Python Tracing API <https://uptrace.dev/opentelemetry/python-tracing.html>`_ for details.
 

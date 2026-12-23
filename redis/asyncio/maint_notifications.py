@@ -196,6 +196,7 @@ class AsyncMaintNotificationsPoolHandler:
 
             await record_connection_handoff(
                 pool_name=get_pool_name(self.pool),
+                otel_config=getattr(self.pool, "otel_config", None),
             )
 
             self._processed_notifications.add(notification)
@@ -385,6 +386,7 @@ class AsyncMaintNotificationsConnectionHandler:
             network_peer_address=self.connection.host,
             network_peer_port=self.connection.port,
             maint_notification=maint_notification,
+            otel_config=getattr(self.connection, "otel_config", None),
         )
 
         if notification_type is None:
@@ -428,6 +430,7 @@ class AsyncMaintNotificationsConnectionHandler:
             connection_name=self._get_pool_name(),
             maint_notification=maint_notification,
             relaxed=True,
+            otel_config=getattr(self.connection, "otel_config", None),
         )
 
         _dispatch_maintenance_event(
@@ -474,6 +477,7 @@ class AsyncMaintNotificationsConnectionHandler:
                 connection_name=self._get_pool_name(),
                 maint_notification=maint_notification,
                 relaxed=False,
+                otel_config=getattr(self.connection, "otel_config", None),
             )
 
         if was_relaxed:
@@ -494,7 +498,8 @@ class AsyncOSSMaintNotificationsHandler:
     Cluster-wide handler for OSS (open-source) cluster maintenance notifications.
 
     Reacts to SMIGRATED (slot migration completed) push notifications and
-    triggers topology re-initialization via nodes_manager.initialize().
+    triggers topology re-initialization via the client's _refresh_topology(),
+    which runs nodes_manager.initialize() and repoints the commands parser.
 
     Lock discipline: _lock is held across the whole pool mutation, including
     await initialize(), so the topology refresh and the subsequent connection
@@ -637,8 +642,11 @@ class AsyncOSSMaintNotificationsHandler:
                             (dest_host, int(dest_port))
                         )
             # Updates the cluster slots cache with the new slots mapping
-            # This will also update the nodes cache with the new nodes mapping
-            await self.cluster_client.nodes_manager.initialize(
+            # This will also update the nodes cache with the new nodes mapping,
+            # and point the commands parser at a node of the new topology: the
+            # parser asks its node for the keys of commands like XREAD, and the
+            # maintenance may have removed the node it asked so far
+            await self.cluster_client._refresh_topology(
                 additional_startup_nodes_info=additional_startup_nodes_info,
             )
 
@@ -659,7 +667,8 @@ class AsyncOSSMaintNotificationsHandler:
                             )
                             conn.mark_for_reconnect()
                     await record_connection_handoff(
-                        pool_name=f"{current_node.host}:{current_node.port}"
+                        pool_name=f"{current_node.host}:{current_node.port}",
+                        otel_config=self.cluster_client.otel_config,
                     )
                     handoff_recorded = True
                 else:
@@ -686,7 +695,8 @@ class AsyncOSSMaintNotificationsHandler:
                     )
                     if not handoff_recorded:
                         await record_connection_handoff(
-                            pool_name=f"{current_node.host}:{current_node.port}"
+                            pool_name=f"{current_node.host}:{current_node.port}",
+                            otel_config=self.cluster_client.otel_config,
                         )
 
             self._processed_notifications.add(notification)

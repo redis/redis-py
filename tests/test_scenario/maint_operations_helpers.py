@@ -8,18 +8,21 @@ async suite shares them. The async base class is in
 tests/test_asyncio/test_scenario/async_maint_operations_helpers.py.
 """
 
+import bisect
 import logging
 import os
 import time
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Literal
 
 import pytest
 
 from redis import Redis, RedisCluster
 from redis._parsers.base import DEMOTED_MASTER_UNBLOCKED_ERROR
+from redis.asyncio import Redis as AsyncRedis
 from redis.asyncio import RedisCluster as AsyncRedisCluster
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS
 from redis.exceptions import AuthenticationError
@@ -46,6 +49,7 @@ from tests.test_scenario.scenario_monitor import (
     ClientMonitor,
     ClientSnapshot,
     Operation,
+    TimedOutAttempt,
     Timeline,
     _Event,
     _mapped_slots,
@@ -56,8 +60,10 @@ from tests.test_scenario.scenario_monitor import (
     _slot_owners,
     _snapshot,
     bound_to,
+    clock,
     instrument,
     process_sockets_to,
+    relaxations,
     unattributed_events,
 )
 from tests.test_scenario.scenario_workloads import (
@@ -93,11 +99,23 @@ RECONNECT_QUIET_SECONDS = 10
 WORKERS = 10
 # The odd workers of the blocking workload, which block on BLPOP.
 BLOCKING_CONSUMERS = WORKERS // 2
+# Seconds after an operation during which a timeout fails the scenarios with
+# maintenance notifications on, even when the client's retry then ran the command;
+# see validate_errors_with_notifications.
+MAINTENANCE_TIMEOUT_MARGIN = 5
 # Starting thresholds, to be tightened from the numbers every run logs.
 MAX_TRANSITION_ERROR_RATIO = 0.005
 # A node that keeps its shards needs no new connection; this covers a worker that
 # happens to need one more connection to it while the load shifts.
 STABLE_NODE_DIAL_SLACK = WORKERS
+# The Redis Software version under test, which the scenario workflow exports.
+RS_VERSION = os.environ.get("RS_VERSION", "")
+# Redis Software 8.0.16 closes the connections that block on any shard at the end
+# of every failover drain, also on shards that do not move.
+CLOSES_BLOCKED_CONNECTIONS_ON_FAILOVER = RS_VERSION == "8.0.16"
+# A command the old topology routed can still dial a node after the client dropped
+# it, one per worker. Any more means the client keeps sending commands there.
+DROPPED_NODE_DIAL_SLACK = WORKERS
 # A node that joins starts with no connections, and each worker needs at most one.
 JOINING_NODE_MAX_DIALS = 2 * WORKERS + 5
 MAX_DIALS_PER_SECOND = 2 * WORKERS + 5
@@ -105,6 +123,10 @@ MAX_STEADY_DIALS = 2
 # The default topology_refresh_min_interval of the cluster clients.
 TOPOLOGY_REFRESH_MIN_INTERVAL = 1.0
 REFRESH_SLACK = 2
+# How long after a timeout the new connection of its retry and the topology refresh
+# it asks for can come. The retry of the app clients backs off up to 1 s, and the
+# refresh runs once due, TOPOLOGY_REFRESH_MIN_INTERVAL after the previous one.
+TIMEOUT_FOLLOW_UP = 1.0 + TOPOLOGY_REFRESH_MIN_INTERVAL
 # The connections the client holds. Each worker needs at most one connection per
 # node, so the client holds about WORKERS per node once it is warm; the warm-up
 # total is the baseline the whole scenario is held to.
@@ -175,16 +197,20 @@ def _should_skip_db_config(db_config: dict[str, Any]) -> bool:
     those lists, and leave out every config for which this returns True.
 
     A config is skipped if:
-    - it enforces mTLS (enforce_client_authentication is enabled), or
+    - it enforces mTLS (enforce_client_authentication is enabled),
     - it is a cluster database whose endpoints are not IPs, for example hostname
-      endpoints.
-    These do not change the reconnect logic under test, and every run of this
-    suite takes several minutes.
+      endpoints, or
+    - it is a cluster database with a single shard.
+    The first two do not change the reconnect logic under test, and every run of
+    this suite takes several minutes.
+    A single shard database lists one node, so the cluster client has no other
+    node to learn the new topology from.
 
     So the tests run against:
     - every standalone database (oss_cluster is False). It has no OSS Cluster API
       endpoint type. Its client connects by the endpoint's DNS name.
-    - every cluster database with IP endpoints, as the drill's client saw them.
+    - every cluster database with IP endpoints and more than one shard, as the
+      drill's client saw them.
     Both plain TCP and TLS are kept. The drill's application used TLS, which makes
     every reconnect a TLS handshake.
     """
@@ -192,6 +218,8 @@ def _should_skip_db_config(db_config: dict[str, Any]) -> bool:
         return True
     if db_config.get("oss_cluster") is False:
         return False
+    if db_config.get("shards_count", 1) == 1:
+        return True
     return db_config.get("oss_cluster_api_preferred_endpoint_type") != "ip"
 
 
@@ -263,6 +291,7 @@ def log_summary(
         logging.info(
             f"[{workload}] [{name}] {end - start:.1f}s: "
             f"dials {monitor.by_address('dial', start, end)}, "
+            f"marked for reconnect {monitor.by_address('marked', start, end)}, "
             f"dial failures {monitor.count('dial_failure', start=start, end=end)}, "
             f"connect failures {monitor.count('connect_failure', start=start, end=end)}, "
             f"MOVED by node {monitor.by_address('moved', start, end)}, "
@@ -280,16 +309,66 @@ def log_summary(
     )
 
 
+def _describe_stall(error: CommandError) -> str:
+    """The command's attempts that timed out, in wall-clock time (see clock), with
+    the TCP state of their sockets."""
+    return f"{error.command}: " + ", ".join(
+        f"timed out at {clock(attempt.at)}"
+        + (
+            ""
+            if attempt.sent is None
+            else f", {attempt.at - attempt.sent:.1f}s after it was sent"
+        )
+        + f" ({attempt.tcp or 'TCP: unknown'})"
+        for attempt in error.timeouts
+    )
+
+
+def lost_on_the_network(error: CommandError) -> bool:
+    """Whether the socket of every timed-out attempt of error shows that the
+    attempt was lost on the network; see TcpInfo.network_loss.
+
+    Such a timeout is no stall of the server, and no failure of the client.
+    """
+    return bool(error.timeouts) and all(a.network_loss for a in error.timeouts)
+
+
+def _log_network_losses(
+    errors: list[CommandError], describe: Callable[[CommandError], str]
+):
+    """Log the timeouts that lost_on_the_network leaves out of a check."""
+    if errors:
+        logging.warning(
+            f"{len(errors)} command(s) timed out because the network lost them, and "
+            f"succeeded on the retry: " + "; ".join(describe(e) for e in errors[:5])
+        )
+
+
 def validate_errors(
     stats: WorkloadStats,
     timeline: Timeline,
     expected: Callable[[CommandError], bool] | None = None,
 ):
-    """Check the app's errors.
+    """Check the app's errors, with maintenance notifications off.
 
+    No command may time out, even when the client's retry then ran it.
+    With notifications off, a timeout means that the server stalled for longer
+    than the client's socket timeout.
+    A command the retry ran again is logged and left out when the sockets of its
+    timeouts show that the network lost them (see lost_on_the_network).
     expected marks the errors a scenario causes on purpose. They are left out of
     every check here, and the scenario validates them itself.
     """
+    recovered = [e for e in stats.recovered if expected is None or not expected(e)]
+    _log_network_losses(
+        [e for e in recovered if lost_on_the_network(e)], _describe_stall
+    )
+    stalled = [e for e in recovered if not lost_on_the_network(e)]
+    assert not stalled, (
+        f"{len(stalled)} command(s) timed out and succeeded only on the retry: the "
+        f"server stalled for longer than the client's socket timeout. "
+        + "; ".join(_describe_stall(e) for e in stalled[:5])
+    )
     errors = [e for e in stats.errors if expected is None or not expected(e)]
     # RedisClusterUnreachableError is not a RedisError, so it lands here too.
     never_allowed = [e for e in errors if not e.is_redis_error or not e.is_transient]
@@ -337,6 +416,204 @@ def validate_expected_errors(
     )
 
 
+def is_best_effort_timeout(error: CommandError, timeline: Timeline) -> bool:
+    """Whether error is a timeout that maintenance notifications allow.
+
+    The client relaxes the timeout of a connection when it processes a
+    maintenance notification.
+    A command already sent on the connection may still time out: relaxing the
+    timeout of a command in flight is best effort.
+    So a TimeoutError is allowed if:
+    - it happens during an operation, and
+    - the client relaxed the connection of every attempt that timed out while the
+      attempt was in flight: after it was sent and before it timed out, during the
+      same operation.
+    A timeout is not allowed on a connection the client did not relax during the
+    operation, or for an attempt sent after the connection was relaxed.
+    A relax after the attempt timed out does not count either.
+    It could not help the attempt, which had already failed.
+    The attempt must also time out before the timeout of the first such relax
+    runs out.
+    Then the deadline that fired is the one set before the relax.
+    A timeout that the relaxed timeout let through is a real failure, even if the
+    client relaxed the connection again later.
+    The hooks of instrument() record the attempts.
+    The hooks of instrument_notifications() record the relaxations.
+    """
+    if error.error_type != "TimeoutError" or not error.timeouts:
+        return False
+    window = next(
+        (
+            (start, end)
+            for start, end in timeline.transition_windows()
+            if start <= error.at <= end
+        ),
+        None,
+    )
+    if window is None:
+        return False
+    start, end = window
+
+    def timed_out_before_relaxed_deadline(attempt: TimedOutAttempt) -> bool:
+        if attempt.sent is None:
+            return False
+        # relaxations are in the order the client made them, so this is the first
+        # relax while the attempt was in flight.
+        relax = next(
+            (
+                relax
+                for relax in relaxations.get(id(attempt.connection), ())
+                if max(start, attempt.sent) <= relax.at <= min(end, attempt.at)
+            ),
+            None,
+        )
+        return relax is not None and (
+            relax.timeout is None or attempt.at < relax.at + relax.timeout
+        )
+
+    return all(timed_out_before_relaxed_deadline(a) for a in error.timeouts)
+
+
+def _notified_before_timeout(attempt: TimedOutAttempt, timeline: Timeline) -> bool:
+    """Whether a maintenance notification relaxed the connection of attempt during
+    its operation, before the attempt timed out."""
+    start = next(
+        (s for s, e in timeline.transition_windows() if s <= attempt.at <= e),
+        timeline.started,
+    )
+    return any(
+        start <= relax.at <= attempt.at
+        for relax in relaxations.get(id(attempt.connection), ())
+    )
+
+
+def _unnotified(error: CommandError, timeline: Timeline) -> bool:
+    """Whether every attempt of error timed out before a maintenance notification
+    reached its connection: the server paused traffic without notifying first."""
+    return bool(error.timeouts) and not any(
+        _notified_before_timeout(attempt, timeline) for attempt in error.timeouts
+    )
+
+
+def _describe_error(error: CommandError, timeline: Timeline) -> str:
+    """The error, with its timed-out attempts and when their connections were
+    relaxed and to which timeout, in wall-clock time (see clock)."""
+    description = f"{error.command} {error.error_type}: {error.message}"
+    for attempt in error.timeouts:
+        sent = "never" if attempt.sent is None else clock(attempt.sent)
+        relaxed = [
+            f"{clock(relax.at)} to {relax.timeout}s"
+            for relax in relaxations.get(id(attempt.connection), ())
+        ]
+        description += (
+            f" (sent {sent}, timed out {clock(attempt.at)}, "
+            f"connection relaxed at {relaxed or 'never'}, "
+            f"{attempt.tcp or 'TCP: unknown'}"
+        )
+        if not _notified_before_timeout(attempt, timeline):
+            description += ", no maintenance notification before the timeout"
+        description += ")"
+    return description
+
+
+def maintenance_windows(timeline: Timeline) -> list[tuple[float, float]]:
+    """(start, end) of each operation: from the fault injector call until
+    MAINTENANCE_TIMEOUT_MARGIN seconds after the operation ended."""
+    return [
+        (op.started, op.end + MAINTENANCE_TIMEOUT_MARGIN) for op in timeline.operations
+    ]
+
+
+def validate_errors_with_notifications(
+    stats: WorkloadStats,
+    monitor: ClientMonitor,
+    timeline: Timeline,
+    expected: Callable[[CommandError], bool] | None = None,
+):
+    """Check the app's errors with maintenance notifications on.
+
+    No command may fail, apart from the timeouts is_best_effort_timeout allows.
+    During the maintenance windows (see maintenance_windows), a timeout fails the
+    check even when the client's retry then ran the command:
+    - no attempt of a command may time out, apart from the timeouts
+      is_best_effort_timeout allows.
+    - no connect may time out, apart from the connects of a topology refresh,
+      after which the client tries another node.
+    A command the retry ran again is logged and left out of the first check when
+    the sockets of its timeouts show that the network lost them (see
+    lost_on_the_network).
+    Outside these windows, the retry may hide a timeout.
+    expected marks the errors a scenario causes on purpose.
+    They are left out here, and the scenario validates them itself.
+    """
+    windows = maintenance_windows(timeline)
+
+    def in_maintenance(at: float) -> bool:
+        return any(start <= at <= end for start, end in windows)
+
+    best_effort: list[CommandError] = []
+    rejected: list[CommandError] = []
+    for error in stats.errors:
+        if expected is not None and expected(error):
+            continue
+        if is_best_effort_timeout(error, timeline):
+            best_effort.append(error)
+        else:
+            rejected.append(error)
+    recovered = [
+        error
+        for error in stats.recovered
+        if (expected is None or not expected(error))
+        and any(in_maintenance(attempt.at) for attempt in error.timeouts)
+    ]
+    recovered_rejected = [
+        error for error in recovered if not is_best_effort_timeout(error, timeline)
+    ]
+    _log_network_losses(
+        [e for e in recovered_rejected if lost_on_the_network(e)],
+        lambda e: _describe_error(e, timeline),
+    )
+    recovered_rejected = [e for e in recovered_rejected if not lost_on_the_network(e)]
+    connect_timeouts = [
+        event
+        for event in monitor.events("dial_failure")
+        if event.error == "TimeoutError"
+        and not event.in_refresh
+        and in_maintenance(event.at)
+    ]
+    logging.info(
+        f"{len(best_effort)} timeouts of commands in flight when the client relaxed "
+        f"their connection; {len(stats.recovered)} commands the retry ran again "
+        f"after a timeout, {len(recovered)} of them during the maintenance windows"
+    )
+    assert not rejected, (
+        f"{len(rejected)} error(s) besides the timeouts of commands in flight when "
+        f"the client relaxed their connection: "
+        + "; ".join(_describe_error(e, timeline) for e in rejected[:5])
+    )
+    unnotified = sum(1 for e in recovered_rejected if _unnotified(e, timeline))
+    assert not recovered_rejected, (
+        f"{len(recovered_rejected)} command(s) timed out during the maintenance "
+        f"windows, besides the commands in flight when the client relaxed their "
+        f"connection, and succeeded only on the retry. "
+        + (
+            f"{unnotified} of them timed out before any maintenance notification "
+            f"reached their connection: the server paused traffic without "
+            f"notifying the client first. "
+            if unnotified
+            else ""
+        )
+        + "; ".join(_describe_error(e, timeline) for e in recovered_rejected[:5])
+    )
+    assert not connect_timeouts, (
+        f"{len(connect_timeouts)} connect(s) timed out during the maintenance "
+        f"windows: "
+        + "; ".join(
+            f"{event.address} at {clock(event.at)}" for event in connect_timeouts[:5]
+        )
+    )
+
+
 def phases_at(timeline: Timeline, at: float) -> list[str]:
     """The phases of the timeline the one second that starts at at overlaps."""
     return [
@@ -356,6 +633,71 @@ def second_activity(monitor: ClientMonitor, at: float) -> str:
     )
 
 
+def timeouts_activity(
+    monitor: ClientMonitor, start: float, end: float, address: str | None = None
+) -> str:
+    """The timeouts between start and end, to address if given, each with what the
+    client did in the second after it, for a failure message."""
+    limit = 5
+    timeouts = monitor.events(
+        "timed_out",
+        start=start,
+        end=end,
+        addresses=None if address is None else {address},
+    )
+    if not timeouts:
+        return "no timeouts"
+    described = [
+        f"timeout at {clock(event.at)} on {event.address}, then "
+        + second_activity(monitor, event.at)
+        for event in timeouts[:limit]
+    ]
+    if len(timeouts) > limit:
+        described.append(f"{len(timeouts) - limit} more timeouts")
+    return "; ".join(described)
+
+
+def _peak_dial_second(
+    monitor: ClientMonitor,
+    start: float,
+    end: float,
+    skip: Callable[[_Event], bool] | None,
+) -> tuple[int, int, float]:
+    """The second between start and end with the most new connections beyond the
+    timeouts and reconnects that explain them.
+
+    Each timeout and each connection marked for reconnect from TIMEOUT_FOLLOW_UP
+    before the second to its end explains one new connection in it.
+    Returns the new connections of that second, the timeouts and reconnects that
+    explain them and when it starts.
+    The new connections skip accepts are left out.
+    """
+    dials = sorted(
+        event.at
+        for event in monitor.events("dial", start=start, end=end)
+        if skip is None or not skip(event)
+    )
+    explanations = sorted(
+        event.at
+        for kind in ("timed_out", "marked")
+        for event in monitor.events(kind, start=start - TIMEOUT_FOLLOW_UP, end=end)
+    )
+    excess, peak, peak_timeouts, peak_at = 0, 0, 0, start
+    first = 0
+    for last, at in enumerate(dials):
+        # The second that ends with this new connection
+        while at - dials[first] >= 1:
+            first += 1
+        count = last - first + 1
+        explained = bisect.bisect_right(explanations, at) - bisect.bisect_left(
+            explanations, dials[first] - TIMEOUT_FOLLOW_UP
+        )
+        if count - explained > excess or not peak:
+            excess = count - explained
+            peak, peak_timeouts, peak_at = count, explained, dials[first]
+    return peak, peak_timeouts, peak_at
+
+
 def validate_connections(
     monitor: ClientMonitor,
     timeline: Timeline,
@@ -366,6 +708,34 @@ def validate_connections(
     expected_dials marks the new connections a scenario causes on purpose.
     They are not counted against the stable nodes or in the peak per second.
     The scenario validates them itself.
+
+    Each timeout allows one more new connection to its node, and one more
+    topology refresh: the retry of the timed-out command needs a new connection,
+    and in a cluster the timeout asks for a refresh.
+    Requests merge, and whichever command finds the refresh due runs it, so the
+    refreshes are counted against the timeouts rather than by the command that ran
+    them.
+    The allowance covers the TIMEOUT_FOLLOW_UP after each timeout.
+    validate_errors and validate_errors_with_notifications bound the timeouts
+    themselves.
+
+    Each connection the client marks for reconnect allows one more new connection
+    to its node.
+    The SMIGRATED handler marks every in-use connection of each source node,
+    also when the node keeps other shards.
+    Each of them closes when it is released and connects again on its next use.
+
+    On Redis Software 8.0.16 (CLOSES_BLOCKED_CONNECTIONS_ON_FAILOVER), a stable
+    node may also get one new connection for each blocked connection to it that
+    dropped without a timeout.
+
+    A node that left the topology and came back starts again with no connections.
+    The client reconnects to it only when a worker next sends it a command, so the
+    reconnects can come after the steady window started: a consumer of the
+    blocking workload visits its queues one at a time.
+    In the steady window, the new connections to such a node are not counted up to
+    what the client still lacked to it then (see _lacking_to_returned_nodes). They
+    restore what it held after the warm-up.
     """
     after_warmup = timeline.warmed_up
     end = timeline.steady_done
@@ -373,21 +743,70 @@ def validate_connections(
     # The nodes that keep their shards must keep their connections. In the drill a
     # failed connect to a returning node tore down the healthy nodes' connections
     # too.
+    # The workers' new connections and the ones a topology refresh opens are
+    # bounded apart. A refresh asks CLUSTER SLOTS of one node at a time, and opens
+    # a connection to it when every worker holds one.
     stable = monitor.stable_nodes(after_warmup, end)
     stable_dials: dict[str, int] = defaultdict(int)
+    refresh_dials: dict[str, int] = defaultdict(int)
     for event in monitor.events("dial", start=after_warmup, end=end):
         if expected_dials is None or not expected_dials(event):
-            stable_dials[event.address or ""] += 1
+            dials = refresh_dials if event.in_refresh else stable_dials
+            dials[event.address or ""] += 1
+    refreshes = monitor.count("refresh", start=after_warmup, end=end)
+    timeouts = monitor.by_address(
+        "timed_out", start=after_warmup - TIMEOUT_FOLLOW_UP, end=end
+    )
+    marked = monitor.by_address(
+        "marked", start=after_warmup - TIMEOUT_FOLLOW_UP, end=end
+    )
+    # The blocked connections the server closed, which their workers reopen. A
+    # blocked connection that timed out is the client's own drop, which its timeout
+    # allows for.
+    closed_blocked: dict[str, int] = defaultdict(int)
+    if CLOSES_BLOCKED_CONNECTIONS_ON_FAILOVER:
+        for event in monitor.events("drop", start=after_warmup, end=end):
+            if event.in_blocking:
+                closed_blocked[event.address or ""] += 1
+        for event in monitor.events("timed_out", start=after_warmup, end=end):
+            if event.in_blocking:
+                closed_blocked[event.address or ""] -= 1
     for address in stable:
-        assert stable_dials.get(address, 0) <= STABLE_NODE_DIAL_SLACK, (
-            f"{stable_dials.get(address, 0)} new connections to node {address}, "
-            f"which kept its shards (at most {STABLE_NODE_DIAL_SLACK})"
+        closed = max(closed_blocked.get(address, 0), 0)
+        timed_out = timeouts.get(address, 0)
+        reconnects = marked.get(address, 0)
+        allowed = f"at most {STABLE_NODE_DIAL_SLACK}"
+        if timed_out:
+            allowed += f", plus {timed_out} for its timeouts"
+        if reconnects:
+            allowed += f", plus {reconnects} connections marked for reconnect"
+        if closed:
+            allowed += f", plus {closed} blocked connections the server closed"
+        dials = stable_dials.get(address, 0)
+        assert dials <= STABLE_NODE_DIAL_SLACK + timed_out + reconnects + closed, (
+            f"{dials} new connections to node {address}, which kept its shards "
+            f"({allowed}); " + timeouts_activity(monitor, after_warmup, end, address)
+        )
+        assert refresh_dials.get(address, 0) <= refreshes, (
+            f"{refresh_dials.get(address, 0)} new connections to node {address} "
+            f"from {refreshes} topology refreshes (at most one each)"
         )
 
-    peak, peak_at = monitor.peak_second("dial", after_warmup, end, expected_dials)
-    assert peak <= MAX_DIALS_PER_SECOND, (
-        f"{peak} new connections in one second (at most {MAX_DIALS_PER_SECOND}), "
-        f"at {peak_at - timeline.started:.1f}s, in "
+    # The client sends a node it dropped no new commands, so it opens no new
+    # connections to it beyond the commands in flight.
+    dropped_dials = _dials_to_dropped_nodes(monitor, after_warmup, end)
+    for address, dials in dropped_dials.items():
+        assert dials <= DROPPED_NODE_DIAL_SLACK, (
+            f"{dials} new connections to node {address} after the client dropped "
+            f"it from its topology (at most {DROPPED_NODE_DIAL_SLACK})"
+        )
+
+    peak, peak_timeouts, peak_at = _peak_dial_second(
+        monitor, after_warmup, end, expected_dials
+    )
+    assert peak <= MAX_DIALS_PER_SECOND + peak_timeouts, (
+        f"{peak} new connections in one second (at most {MAX_DIALS_PER_SECOND}, "
+        f"plus {peak_timeouts} for timeouts and reconnects), at {clock(peak_at)}, in "
         f"{', '.join(phases_at(timeline, peak_at)) or 'no phase'}: "
         + second_activity(monitor, peak_at)
     )
@@ -399,18 +818,41 @@ def validate_connections(
         f"{failed_after_settled} failed connects after the client recovered"
     )
 
-    steady_dials = monitor.count(
+    # A timeout just before the steady window can still dial and refresh in it.
+    steady_from = timeline.steady_started - TIMEOUT_FOLLOW_UP
+    steady_timeouts = monitor.count(
+        "timed_out", start=steady_from, end=timeline.steady_done
+    )
+    steady_dials_by_node = monitor.by_address(
         "dial", start=timeline.steady_started, end=timeline.steady_done
     )
-    assert steady_dials <= MAX_STEADY_DIALS, (
+    lacking = _lacking_to_returned_nodes(monitor, timeline)
+    restoring = sum(
+        min(steady_dials_by_node.get(node, 0), count) for node, count in lacking.items()
+    )
+    steady_dials = sum(steady_dials_by_node.values()) - restoring
+    restored = (
+        f", besides {restoring} that restored the connections the client lacked "
+        f"to the nodes that came back {lacking}"
+        if restoring
+        else ""
+    )
+    assert steady_dials <= MAX_STEADY_DIALS + steady_timeouts, (
         f"{steady_dials} new connections in the steady window "
-        f"(at most {MAX_STEADY_DIALS})"
+        f"(at most {MAX_STEADY_DIALS}, plus {steady_timeouts} for timeouts)"
+        f"{restored}; " + timeouts_activity(monitor, steady_from, timeline.steady_done)
+    )
+    # A failed refresh asks for another one.
+    steady_refresh_requests = steady_timeouts + monitor.count(
+        "refresh_failure", start=steady_from, end=timeline.steady_done
     )
     steady_refreshes = monitor.count(
         "refresh", start=timeline.steady_started, end=timeline.steady_done
     )
-    assert steady_refreshes == 0, (
-        f"{steady_refreshes} topology refreshes in the steady window"
+    assert steady_refreshes <= steady_refresh_requests, (
+        f"{steady_refreshes} topology refreshes in the steady window "
+        f"(at most {steady_refresh_requests}, one for each timeout or failed "
+        "refresh); " + timeouts_activity(monitor, steady_from, timeline.steady_done)
     )
     steady_changes = monitor.changes_between(
         timeline.steady_started, timeline.steady_done
@@ -425,6 +867,69 @@ def validate_connections(
         assert refreshes <= limit, (
             f"{refreshes} topology refreshes during {name} (at most {limit:.0f})"
         )
+
+
+def _lacking_to_returned_nodes(
+    monitor: ClientMonitor, timeline: Timeline
+) -> dict[str, int]:
+    """The connections the client lacked when the steady window started, to each
+    node that left its topology after the warm-up and came back.
+
+    That is what it held to the node at the end of the warm-up, less what it held
+    to it when the steady window started.
+    Nodes it lacked nothing to are left out.
+    """
+    warm = [s for s in monitor.snapshots if s.at <= timeline.warmed_up]
+    started = [s for s in monitor.snapshots if s.at <= timeline.steady_started]
+    if not warm or not started:
+        return {}
+    left = {
+        node
+        for change in monitor.changes_between(
+            timeline.warmed_up, timeline.steady_started
+        )
+        for node in change.removed
+    }
+    returned = left & warm[-1].primaries & started[-1].primaries
+    lacking = {
+        node: warm[-1].sockets.get(node, 0) - started[-1].sockets.get(node, 0)
+        for node in returned
+    }
+    return {node: count for node, count in lacking.items() if count > 0}
+
+
+def _dials_to_dropped_nodes(
+    monitor: ClientMonitor, start: float, end: float
+) -> dict[str, int]:
+    """Count, by node, the dials between start and end to a node the client dropped.
+
+    A dial counts when an earlier snapshot had its node, and neither snapshot
+    around the dial has it.
+    - The snapshot after the dial matters for a node that rejoins: the client
+      dials it before the sampler sees it back.
+    - The dials of a topology refresh do not count. A refresh dials the startup
+      nodes, a dropped one included, and the refreshes are bounded on their own.
+    """
+    snapshots = monitor.snapshots
+    times = [snapshot.at for snapshot in snapshots]
+    first_seen: dict[str, float] = {}
+    for snapshot in snapshots:
+        for name in snapshot.connections:
+            first_seen.setdefault(name, snapshot.at)
+    dials: dict[str, int] = defaultdict(int)
+    for event in monitor.events("dial", start=start, end=end):
+        address = event.address
+        if event.in_refresh or address not in first_seen:
+            continue
+        i = bisect.bisect_right(times, event.at)
+        if i == 0 or i == len(snapshots) or first_seen[address] > event.at:
+            continue
+        if (
+            address not in snapshots[i - 1].connections
+            and address not in snapshots[i].connections
+        ):
+            dials[address] += 1
+    return dict(dials)
 
 
 def reconnects_settled(monitor: ClientMonitor, node: str) -> bool:
@@ -455,11 +960,17 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
 
     The baseline is what the client held at the end of the warm-up. From then on,
     in every snapshot, the client holds at most the baseline plus slack in total,
-    and at most WORKERS plus slack per node. In the steady window it is back at
+    and at most WORKERS plus slack per node. In the steady window it holds at most
     the baseline, less what it held to the primaries that are no longer in its
-    topology, and stays there. And every new connection after the warm-up
+    topology, and the count stays put. And every new connection after the warm-up
     replaces one that was lost: a client that opens connections without losing
     any keeps more than it needs, whatever the timing.
+
+    The client may hold fewer connections in the steady window than after the
+    warm-up. Once it lost connections to a node, it opens to the node only as many
+    as its workers use at the same time. A node that gave slots away, or left and
+    came back, can need fewer than its warm-up connections. So no lower bound
+    applies here: validate_steady_throughput checks that the load is back.
 
     The warm-up can end before every worker has its connection to every primary:
     a worker connects to a node only when it sends the node a command, and a
@@ -469,12 +980,6 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     The limits also allow the connections to a primary that joined the topology for
     good, as an added node does. Each worker with a key on it needs one new
     connection, which replaces none.
-
-    A primary that left the topology and came back, as a node does on failback,
-    starts again with no connections.
-    The client then opens to it only as many as its workers use at the same time.
-    For the blocking workload that can be fewer than after the warm-up, so the
-    steady lower bound counts only the connections to the primaries that never left.
     """
     baseline_snapshots = [s for s in monitor.snapshots if s.at <= timeline.warmed_up]
     assert baseline_snapshots, "No snapshot of the client before the warm-up ended"
@@ -491,18 +996,6 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     removed = warm.primaries - steady[-1].primaries
     added = steady[-1].primaries - warm.primaries
     steady_baseline = baseline - sum(warm.sockets.get(n, 0) for n in removed)
-    # A node that left and came back holds only what the workers' concurrency
-    # needs, so its warm-up connections are not required back.
-    returned = (
-        warm.primaries
-        & steady[-1].primaries
-        & {
-            n
-            for c in monitor.changes_between(timeline.warmed_up, timeline.steady_done)
-            for n in c.removed
-        }
-    )
-    stayed_baseline = steady_baseline - sum(warm.sockets.get(n, 0) for n in returned)
     missing = missing_connections(warm, warm.primaries)
     steady_missing = missing_connections(warm, warm.primaries - removed)
     joining = WORKERS * len(added)
@@ -515,8 +1008,7 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     peak = max(run, key=lambda s: s.open_sockets)
     logging.info(
         f"Held connections: {baseline} after the warm-up ({steady_baseline} without "
-        f"the removed nodes {sorted(removed)}, {stayed_baseline} also without the "
-        f"returned nodes {sorted(returned)}), {missing} short of what the "
+        f"the removed nodes {sorted(removed)}), {missing} short of what the "
         f"workers need, up to {joining} to the added nodes {sorted(added)}, peak "
         f"{peak.open_sockets}, steady "
         f"{min(s.open_sockets for s in steady)}-"
@@ -529,7 +1021,7 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
     for snapshot in run:
         assert snapshot.open_sockets <= total_limit, (
             f"The client held {snapshot.open_sockets} connections at "
-            f"{snapshot.at - timeline.started:.1f}s, more than the "
+            f"{clock(snapshot.at)}, more than the "
             f"{baseline} it held after the warm-up, plus the {missing} the workers "
             f"still lacked, plus up to {joining} to the added nodes, plus "
             f"{TOTAL_CONNECTION_SLACK}"
@@ -537,19 +1029,18 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
         crowded = {n: c for n, c in snapshot.sockets.items() if c > node_limit}
         assert not crowded, (
             f"The client held more than {node_limit} connections to a node at "
-            f"{snapshot.at - timeline.started:.1f}s: {crowded}"
+            f"{clock(snapshot.at)}: {crowded}"
         )
 
     low = min(s.open_sockets for s in steady)
     high = max(s.open_sockets for s in steady)
-    assert stayed_baseline - TOTAL_CONNECTION_SLACK <= low and (
-        high <= steady_baseline + steady_missing + joining + TOTAL_CONNECTION_SLACK
-    ), (
-        f"The client held {low}-{high} connections in the steady window, not at "
-        f"least the {stayed_baseline} it held after the warm-up to the nodes that "
-        f"never left its topology, and not at most the {steady_baseline} to the "
-        f"nodes still in it, plus up to the {steady_missing} the workers still "
-        f"lacked to them, plus up to {joining} to the added nodes"
+    steady_limit = steady_baseline + steady_missing + joining + TOTAL_CONNECTION_SLACK
+    assert high <= steady_limit, (
+        f"The client held {low}-{high} connections in the steady window, more than "
+        f"the {steady_baseline} it held after the warm-up to the nodes still in its "
+        f"topology, plus up to the {steady_missing} the workers still lacked to "
+        f"them, plus up to {joining} to the added nodes, plus "
+        f"{TOTAL_CONNECTION_SLACK}"
     )
     assert high - low <= STEADY_CONNECTION_DRIFT, (
         f"The held connections still moved between {low} and {high} in the "
@@ -560,6 +1051,24 @@ def validate_held_connections(monitor: ClientMonitor, timeline: Timeline):
         f"{new} new connections after the warm-up, but only {lost} were lost, "
         f"the workers lacked {missing} and the added nodes need up to {joining}: "
         f"the client opened {new - lost - missing - joining} more than it needed"
+    )
+
+
+def validate_steady_throughput(
+    stats: WorkloadStats, baseline: float, timeline: Timeline
+):
+    """The load is back: in the steady window, the app runs at least
+    MIN_RECOVERED_THROUGHPUT_RATIO of the throughput it had after the warm-up.
+
+    The recovery wait checks the same ratio right after each operation, over a few
+    seconds. This check covers the whole steady window, so a client that recovered
+    and then lost its pace again fails too.
+    """
+    steady = stats.throughput(timeline.steady_started, timeline.steady_done)
+    assert steady >= MIN_RECOVERED_THROUGHPUT_RATIO * baseline, (
+        f"The load did not recover: {steady:.0f} commands/s in the steady window, "
+        f"less than {MIN_RECOVERED_THROUGHPUT_RATIO:.0%} of the {baseline:.0f}/s "
+        f"after the warm-up"
     )
 
 
@@ -595,7 +1104,7 @@ def validate_slot_coverage(monitor: ClientMonitor, timeline: Timeline):
             continue
         assert snapshot.mapped_slots == REDIS_CLUSTER_HASH_SLOTS, (
             f"The client mapped {snapshot.mapped_slots} of {REDIS_CLUSTER_HASH_SLOTS} "
-            f"slots at {snapshot.at - timeline.started:.1f}s"
+            f"slots at {clock(snapshot.at)}"
         )
 
 
@@ -635,7 +1144,7 @@ def validate_notifications_disabled(client: RedisCluster | AsyncRedisCluster):
     )
 
 
-def validate_standalone_notifications_disabled(client: Redis):
+def validate_standalone_notifications_disabled(client: Redis | AsyncRedis):
     """The standalone client runs without maintenance notifications."""
     pool = client.connection_pool
     assert not pool.maint_notifications_enabled(), (
@@ -693,14 +1202,27 @@ def validate_auth_outage(
 ):
     """The client rides out the AUTH outage without a reconnect loop.
 
-    The outage really happened for the client, the rejected handshakes stay within
-    what the app's commands need, and once AUTH works again the node gets only the
-    connections the app needs. Each command the app routes to the node while it
-    rejects AUTH dials it once and fails, so the app's command rate sets the dials
-    to it per second, and validate_connections leaves them out
-    (AuthOutage.expected_dial). A reconnect loop shows instead as more rejected
-    handshakes than failed commands. A topology refresh may try the node too and
-    fail over to the next one, so the handshakes a refresh makes are not counted.
+    The outage really happened for the client.
+    The rejected handshakes stay within what the app's commands need.
+    Once AUTH works again, the node gets only the connections the app needs.
+
+    Each command the app routes to the node while it rejects AUTH runs a handshake
+    and fails.
+    The client keeps the socket of a rejected handshake, so it dials the node only for
+    new connections (validate_outage_keeps_sockets).
+    validate_connections leaves the dials of the outage out (AuthOutage.expected_dial).
+    A command sent once runs one handshake.
+    A pipeline runs one for each command it sends: a cluster pipeline sends its
+    commands again one at a time after a failed attempt, and raises only the first
+    error.
+    AuthOutage counts the rejected handshakes of each app command.
+
+    A retry loop shows instead in one of two ways:
+    - handshakes that no failed command made: the client retries on its own.
+    - a command with more rejected handshakes than the commands it sends.
+
+    A topology refresh may try the node too and fail over to the next one.
+    So the handshakes a refresh makes are not counted.
     """
     started, ended = outage.started(monitor), outage.ended(monitor)
     assert started is not None and ended is not None, (
@@ -724,6 +1246,14 @@ def validate_auth_outage(
     rejections = [e for e in failed_connects if e.error == AuthenticationError.__name__]
     rejected = [e for e in rejections if not e.in_refresh]
     auth_errors = sum(1 for e in stats.errors if outage.expected_for(monitor, e))
+    # The failed commands whose handshakes the node rejected. A pipeline raises its
+    # first error, which need not be the AuthenticationError.
+    rejected_commands = [
+        e
+        for e in stats.errors
+        if e.auth_rejections and started <= e.at <= ended + TRANSITION_MARGIN
+    ]
+    of_failed_commands = sum(e.auth_rejections for e in rejected_commands)
     peak, peak_at = monitor.peak_second("dial", started, ended)
     logging.info(
         f"AUTH outage on {outage.node} for {monitor.name}: "
@@ -731,17 +1261,69 @@ def validate_auth_outage(
         f"commands and {len(rejections) - len(rejected)} of refreshes, "
         f"{len(failed_connects) - len(rejections)} other failed connects, peak "
         f"{peak} new connections per second, {auth_errors} commands failed with "
-        f"AuthenticationError; rejected by caller: {outage.callers(monitor)}"
+        f"AuthenticationError, {of_failed_commands} rejected handshakes made by "
+        f"{len(rejected_commands)} failed commands; rejected by caller: "
+        f"{outage.callers(monitor)}"
     )
-    assert len(rejected) <= auth_errors, (
+    assert len(rejected) <= of_failed_commands, (
         f"{len(rejected)} rejected handshakes to {outage.node} during the AUTH "
-        f"outage, outside topology refreshes, but only {auth_errors} commands failed "
-        f"with AuthenticationError: the client redials the node on its own. Rejected "
-        f"handshakes by caller: {outage.callers(monitor)}. Peak {peak} new "
-        f"connections per second, {peak_at - started:.1f}s into it: "
+        f"outage, outside topology refreshes, but the commands that failed made "
+        f"only {of_failed_commands} of them: the client retries the handshake on "
+        f"its own. Rejected handshakes by caller: {outage.callers(monitor)}. Peak "
+        f"{peak} new connections per second, at {clock(peak_at)}: "
         + second_activity(monitor, peak_at)
     )
+    redialed = [e for e in rejected_commands if e.auth_rejections > e.commands]
+    assert not redialed, (
+        f"{len(redialed)} command(s) had more rejected handshakes to "
+        f"{outage.node} than the commands they send: the client retries the "
+        f"handshake for the same command. "
+        + "; ".join(
+            f"{e.command} at {clock(e.at)}: {e.auth_rejections} rejected handshakes "
+            f"for {e.commands} command(s), failed with {e.error_type}"
+            for e in redialed[:5]
+        )
+    )
     validate_joining_node(monitor, ended, end, outage.node)
+
+
+def validate_outage_keeps_sockets(monitor: ClientMonitor, outage: AuthOutage):
+    """A rejected handshake leaves its socket open.
+
+    The client keeps the socket of a handshake the returning node rejects, and runs
+    the handshake on it again on its next use. So during the AUTH outage the client
+    closes none of its sockets to that node, and dials it only for new connections,
+    not once for every rejected handshake.
+
+    A topology refresh closes the clients it built for its queries, so the sockets
+    it closes are not counted.
+    """
+    started, ended = outage.started(monitor), outage.ended(monitor)
+    assert started is not None and ended is not None, (
+        f"The returning node {outage.node} never got a handshake from the client, "
+        f"so the AUTH outage never started for it"
+    )
+    addresses = {outage.node}
+    closed = [
+        e
+        for e in monitor.events("drop", start=started, end=ended, addresses=addresses)
+        if not e.in_refresh
+    ]
+    dials = [
+        e
+        for e in monitor.events("dial", start=started, end=ended, addresses=addresses)
+        if not e.in_refresh
+    ]
+    logging.info(
+        f"AUTH outage on {outage.node} for {monitor.name}: {len(dials)} dials and "
+        f"{len(closed)} closed sockets outside topology refreshes, for "
+        f"{outage.rejections(monitor)} rejected handshakes"
+    )
+    assert not closed, (
+        f"{len(closed)} socket(s) to {outage.node} closed during the AUTH outage, "
+        f"outside topology refreshes: a rejected handshake must keep its socket for "
+        f"the next handshake. Closed at: " + ", ".join(clock(e.at) for e in closed[:5])
+    )
 
 
 @dataclass
@@ -901,6 +1483,28 @@ def _connected_peers(client: Redis) -> frozenset[str]:
     return frozenset(_snapshot(client).peers)
 
 
+def _closed_peers(client: Redis) -> dict[str, int]:
+    return _snapshot(client).closed_peers
+
+
+def _peers_status(
+    client,
+    peers: frozenset[str],
+    connected_peers: Callable[[Any], frozenset[str]],
+    closed_peers: Callable[[Any], dict[str, int]],
+) -> str:
+    """Where the standalone client is connected, for a status or failure message.
+
+    It also names the sockets the server closed that the client still holds (see
+    ClientSnapshot.closed_peers).
+    """
+    status = f"connected to {sorted(connected_peers(client))}, before {sorted(peers)}"
+    closed = closed_peers(client)
+    if closed:
+        status += f", sockets the server closed, still in the pool: {closed}"
+    return status
+
+
 def _is_unblocked_by_failover(error: CommandError) -> bool:
     """Whether error is the UNBLOCKED reply of a master that was made a replica."""
     return error.error_type == "ResponseError" and error.message.startswith(
@@ -909,7 +1513,11 @@ def _is_unblocked_by_failover(error: CommandError) -> bool:
 
 
 def connections_kept_expectation(
-    peers: frozenset[str], timeline: Timeline, shards: int
+    peers: frozenset[str],
+    timeline: Timeline,
+    shards: int,
+    connected_peers: Callable[[Any], frozenset[str]] = _connected_peers,
+    closed_peers: Callable[[Any], dict[str, int]] = _closed_peers,
 ) -> Expectation:
     """The operation moves data behind the standalone endpoint, and the client
     keeps its connections.
@@ -918,7 +1526,13 @@ def connections_kept_expectation(
     The client must stay connected to them.
     timeline is not used. The parameter is there so that both standalone
     expectations take the same arguments.
-    shards is the number of shards behind the endpoint.
+    shards is the number of shards behind the endpoint before the operation.
+    connected_peers(client) returns the IPs the client is connected to, through
+    sockets the server still serves.
+    closed_peers(client) returns the sockets the server closed that the client still
+    holds, by IP. The status names them.
+    The defaults read a sync client.
+    The async suite passes its own.
 
     A moved shard's old master is made a replica.
     It answers UNBLOCKED to every command blocked on it, such as a BLPOP.
@@ -927,6 +1541,18 @@ def connections_kept_expectation(
     These errors are expected.
     Each consumer of the blocking workload is blocked on one queue at a time.
     So it gets at most one UNBLOCKED for each shard.
+
+    A command blocked on a moved shard can lose its connection instead.
+    The client sends the command again on a new connection.
+    These drops are bounded on their own: each consumer loses at most one
+    connection for each shard behind the endpoint after the operation.
+    A reshard multiplies the shards by the reshard_factor the fault injector
+    returns.
+    Every other drop counts against NODE_CONNECTION_SLACK.
+
+    A command that times out drops its connection.
+    Those drops are not counted: the scenario validates the timeouts themselves.
+    The hooks of instrument() record the timeouts.
     """
 
     def reached(client) -> bool:
@@ -934,16 +1560,29 @@ def connections_kept_expectation(
         return True
 
     def status(client) -> str:
-        return (
-            f"connected to {sorted(_connected_peers(client))}, before {sorted(peers)}"
-        )
+        return _peers_status(client, peers, connected_peers, closed_peers)
 
     def validate(monitor: ClientMonitor, timeline: Timeline):
         start, end = timeline.transition_windows()[-1]
-        drops = monitor.count("drop", start=start, end=end)
-        assert drops <= NODE_CONNECTION_SLACK, (
-            f"{drops} connections dropped during {timeline.operations[-1].name}, "
-            f"which keeps them (at most {NODE_CONNECTION_SLACK})"
+        operation = timeline.operations[-1]
+        drops = monitor.events("drop", start=start, end=end)
+        timeouts = monitor.events("timed_out", start=start, end=end)
+        blocked_drops = sum(event.in_blocking for event in drops)
+        blocked_timeouts = sum(event.in_blocking for event in timeouts)
+        other_drops = len(drops) - blocked_drops
+        other_timeouts = len(timeouts) - blocked_timeouts
+        assert other_drops - other_timeouts <= NODE_CONNECTION_SLACK, (
+            f"{other_drops} connections dropped during {operation.name} outside a "
+            f"blocking command, {other_timeouts} of them by a timeout, which keeps "
+            f"them (at most {NODE_CONNECTION_SLACK} more)"
+        )
+        shards_after = shards * operation.output.get("reshard_factor", 1)
+        max_blocked_drops = BLOCKING_CONSUMERS * shards_after
+        assert blocked_drops - blocked_timeouts <= max_blocked_drops, (
+            f"{blocked_drops} connections dropped during {operation.name} under a "
+            f"blocking command, {blocked_timeouts} of them by a timeout (at most "
+            f"{max_blocked_drops} more, one for each consumer and each of the "
+            f"{shards_after} shards)"
         )
         final = frozenset(monitor.snapshots[-1].peers)
         assert final == peers, (
@@ -960,7 +1599,12 @@ def connections_kept_expectation(
 
 
 def connections_moved_expectation(
-    peers: frozenset[str], timeline: Timeline, shards: int
+    peers: frozenset[str],
+    timeline: Timeline,
+    shards: int,
+    connected_peers: Callable[[Any], frozenset[str]] = _connected_peers,
+    closed_peers: Callable[[Any], dict[str, int]] = _closed_peers,
+    data_moves: bool = False,
 ) -> Expectation:
     """The operation moves the standalone endpoint to another node, and the client
     loses its connections.
@@ -968,20 +1612,35 @@ def connections_moved_expectation(
     peers is the set of IPs the client was connected to before the operation.
     The client reconnects through the endpoint's DNS name, which now points to the
     new node.
+    A socket the server closed does not count as connected to the old node.
+    An idle connection in the pool keeps such a socket until the client next uses
+    it, which can be long after the operation.
     The reconnects are expected dials: validate_connections does not count them,
     and validate checks that the client replaces each lost connection at most once.
-    shards is not used. The parameter is there so that both standalone
-    expectations take the same arguments.
+    shards is the number of shards behind the endpoint.
+    connected_peers(client) returns the IPs the client is connected to, through
+    sockets the server still serves.
+    closed_peers(client) returns the sockets the server closed that the client still
+    holds, by IP. The status names them.
+    The defaults read a sync client.
+    The async suite passes its own.
+
+    data_moves is set when the operation also moves data.
+    A trigger such as maintenance_mode then fails over the moved shards first.
+    A moved shard's old master is made a replica.
+    It answers UNBLOCKED to every command blocked on it, before the endpoint moves.
+    The standalone client raises the reply as a ResponseError.
+    These errors are expected, as in connections_kept_expectation.
+    Each consumer of the blocking workload gets at most one UNBLOCKED for each shard.
+    An operation that only moves the endpoint demotes no master, so it expects none.
     """
 
     def reached(client) -> bool:
-        current = _connected_peers(client)
+        current = connected_peers(client)
         return bool(current) and not current & peers
 
     def status(client) -> str:
-        return (
-            f"connected to {sorted(_connected_peers(client))}, before {sorted(peers)}"
-        )
+        return _peers_status(client, peers, connected_peers, closed_peers)
 
     def expected_dials(event: _Event) -> bool:
         start, end = timeline.transition_windows()[-1]
@@ -1004,13 +1663,22 @@ def connections_moved_expectation(
             f"{MAX_DIALS_PER_SECOND}), {peak_at - start:.1f}s into it: "
             + second_activity(monitor, peak_at)
         )
-        final = frozenset(monitor.snapshots[-1].peers)
+        last = monitor.snapshots[-1]
+        final = frozenset(last.peers)
         assert final and not final & peers, (
             f"The client ends connected to {sorted(final)}, expected only nodes "
-            f"other than {sorted(peers)} after the endpoint moved"
+            f"other than {sorted(peers)} after the endpoint moved; sockets the "
+            f"server closed, still in the pool: {last.closed_peers}"
         )
 
-    return Expectation(reached, status, validate, expected_dials=expected_dials)
+    return Expectation(
+        reached,
+        status,
+        validate,
+        expected_dials=expected_dials,
+        expected_errors=_is_unblocked_by_failover if data_moves else None,
+        max_expected_errors=BLOCKING_CONSUMERS * shards if data_moves else 0,
+    )
 
 
 # The effect scenarios: each fault injector effect and the expectation the client
@@ -1029,13 +1697,13 @@ CLUSTER_EFFECT_EXPECTATIONS: dict[
 CLUSTER_EFFECTS = [*CLUSTER_EFFECT_EXPECTATIONS, SlotMigrateEffects.SLOT_SHUFFLE]
 STANDALONE_EFFECT_EXPECTATIONS: dict[
     TopologyChangeStandaloneEffects,
-    Callable[[frozenset[str], Timeline, int], Expectation],
+    Callable[..., Expectation],
 ] = {
     TopologyChangeStandaloneEffects.DATA_MOVEMENT_NO_CONN_DROP: (
         connections_kept_expectation
     ),
-    TopologyChangeStandaloneEffects.DATA_MOVEMENT_CONN_DROP: (
-        connections_moved_expectation
+    TopologyChangeStandaloneEffects.DATA_MOVEMENT_CONN_DROP: partial(
+        connections_moved_expectation, data_moves=True
     ),
     TopologyChangeStandaloneEffects.CONN_DROP: connections_moved_expectation,
 }
@@ -1070,8 +1738,8 @@ def collect_failure(failures: list[str], workload: str, check: Callable[[], None
 class MaintScenarioBase(TestPushNotificationsBase):
     """Runs a scenario: the app in the background, operations in the main thread.
 
-    The app runs every workload of SCENARIO_WORKLOADS at the same time, each on a
-    client and with a monitor of its own, so each client is validated on its own.
+    The app runs every workload of workloads at the same time, each on a client and
+    with a monitor of its own, so each client is validated on its own.
     A scenario calls _start_app, runs its operations on self._timeline, then calls
     _finish, which runs the steady window, the shared validations and the close.
     _run_operation does all of that after _start_app, for a scenario of one
@@ -1083,7 +1751,14 @@ class MaintScenarioBase(TestPushNotificationsBase):
     - _worker_keys picks the keys of each worker.
     - _validate_client_state checks the client at the end.
     - _effect_expectation says what the client must see after an effect.
+
+    A suite with maintenance notifications on changes the class attributes, the
+    hooks (_instrument) and the error checks (_validate_errors).
     """
+
+    # The workloads the app runs, and how long it keeps running after an effect.
+    workloads: list[str] = SCENARIO_WORKLOADS
+    operate_seconds: float = OPERATE_SECONDS
 
     @pytest.fixture(autouse=True)
     def setup_and_cleanup(self, fault_injector_client_oss_api: FaultInjectorClient):
@@ -1158,8 +1833,8 @@ class MaintScenarioBase(TestPushNotificationsBase):
 
         # The hooks go in first, so each monitor also sees its client's first
         # connects and refresh.
-        instrument(monkeypatch)
-        for name in SCENARIO_WORKLOADS:
+        self._instrument(monkeypatch)
+        for name in self.workloads:
             self._runs.append(self._new_run(name, **client_kwargs))
 
         self._timeline = Timeline()
@@ -1197,6 +1872,18 @@ class MaintScenarioBase(TestPushNotificationsBase):
                 f"Warm-up extended by {_now() - started:.0f}s; connections the "
                 f"workers still lack: {missing}"
             )
+
+    def _instrument(self, monkeypatch):
+        """Install the hooks that feed the monitors; see instrument()."""
+        instrument(monkeypatch)
+
+    def _validate_errors(
+        self,
+        run: WorkloadRun,
+        expected_errors: Callable[[CommandError], bool] | None,
+    ):
+        """Check the app's errors; see validate_errors."""
+        validate_errors(run.app.stats, self._timeline, expected_errors)
 
     def _new_client(self, **client_kwargs) -> Redis | RedisCluster:
         """A client of the database with maintenance notifications disabled."""
@@ -1324,10 +2011,11 @@ class MaintScenarioBase(TestPushNotificationsBase):
 
             def check(run=run):
                 with bound_to(run.monitor):
-                    validate_errors(run.app.stats, timeline, expected_errors)
+                    self._validate_errors(run, expected_errors)
                     run.app.validate()
                     validate_connections(run.monitor, timeline, expected_dials)
                     validate_held_connections(run.monitor, timeline)
+                    validate_steady_throughput(run.app.stats, run.baseline, timeline)
                     self._validate_client_state(run)
                 if validate_run is not None:
                     validate_run(run)
@@ -1436,7 +2124,7 @@ class MaintScenarioBase(TestPushNotificationsBase):
         return output
 
     def _run_operation(self, name: str, operate: Callable[[set[str]], Expectation]):
-        """Run one operation, keep the app running for OPERATE_SECONDS, and finish
+        """Run one operation, keep the app running for operate_seconds, and finish
         the scenario.
 
         Call _start_app first, so the app is running.
@@ -1458,8 +2146,8 @@ class MaintScenarioBase(TestPushNotificationsBase):
         )
         for run in self._runs:
             logging.info(f"[{run.name}] After {name}: {expectation.status(run.client)}")
-        logging.info(f"Operating for {OPERATE_SECONDS}s")
-        time.sleep(OPERATE_SECONDS)
+        logging.info(f"Operating for {self.operate_seconds}s")
+        time.sleep(self.operate_seconds)
 
         def validate_run(run: WorkloadRun):
             expectation.validate(run.monitor, timeline)
@@ -1489,7 +2177,7 @@ class MaintScenarioBase(TestPushNotificationsBase):
             # Built before the trigger runs, so it records what the client saw
             # before the effect.
             expectation = self._effect_expectation(effect, before)
-            self._run_trigger(effect, trigger)
+            self._timeline.operations[-1].output = self._run_trigger(effect, trigger)
             return expectation
 
         self._run_operation(f"{effect.value} by {trigger}", operate)

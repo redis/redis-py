@@ -6,12 +6,14 @@ client instance. Each workload runs the same commands as its sync counterpart.
 import asyncio
 from typing import Awaitable, Callable
 
-from redis.asyncio import RedisCluster
+from redis.asyncio import Redis, RedisCluster
 from tests.test_scenario.scenario_monitor import (
     ClientMonitor,
     _now,
+    blocking_command,
     bound_to,
     counting_drops,
+    tracking_attempts,
 )
 from tests.test_scenario.scenario_workloads import (
     BLOCKING_PRODUCER_PAUSE_SECONDS,
@@ -113,17 +115,19 @@ class AsyncMixedWorkload(AsyncWorkload):
                 continue
         if iteration % 5 == 4:
             try:
-                await run("EXISTS", lambda c: c.exists(*keys))
+                # A cluster client sends one EXISTS for each key's slot
+                await run("EXISTS", lambda c: c.exists(*keys), commands=len(keys))
                 await run("PING", lambda c: c.ping())
+                pipe_keys = keys[:3]
 
                 async def pipeline(c):
                     pipe = c.pipeline(transaction=False)
-                    for key in keys[:3]:
+                    for key in pipe_keys:
                         pipe.set(f"{key}:pipe", "value")
                         pipe.get(f"{key}:pipe")
                     return await pipe.execute()
 
-                await run("PIPELINE", pipeline)
+                await run("PIPELINE", pipeline, commands=2 * len(pipe_keys))
             except Exception:
                 pass
 
@@ -169,7 +173,7 @@ class AsyncBlockingWorkload(AsyncWorkload):
         for key in keys:
             queue = BlockingWorkload.queue(key)
             started = _now()
-            with counting_drops() as drops:
+            with counting_drops() as drops, blocking_command():
                 try:
                     reply = await app.run(
                         "BLPOP", lambda c: c.blpop([queue], timeout=BLOCKING_TIMEOUT)
@@ -193,9 +197,7 @@ class AsyncBlockingWorkload(AsyncWorkload):
                 v.decode() if isinstance(v, bytes) else v
                 for v in await app.client.lrange(queue, 0, -1)
             ]
-            problem = validate_queue(
-                queue, remaining, queues, app.monitor, app.stats.started_at
-            )
+            problem = validate_queue(queue, remaining, queues, app.monitor)
             if problem:
                 problems.append(problem)
         assert not problems, "; ".join(problems[:5])
@@ -214,7 +216,7 @@ class AsyncScenarioApp:
 
     def __init__(
         self,
-        client: RedisCluster,
+        client: Redis | RedisCluster,
         workload: AsyncWorkload,
         keys: list[list[str]],
         monitor: ClientMonitor,
@@ -239,17 +241,35 @@ class AsyncScenarioApp:
         await asyncio.gather(*self._tasks)
         self._tasks = []
 
-    async def run(self, command: str, call: Callable[[RedisCluster], Awaitable]):
-        try:
-            result = await call(self.client)
-            self.stats.ok()
-            return result
-        except Exception as e:
-            self.stats.failed(command, e)
-            raise
+    async def run(
+        self,
+        command: str,
+        call: Callable[[Redis | RedisCluster], Awaitable],
+        commands: int = 1,
+    ):
+        """Run call as the app's command named command.
+
+        commands is how many commands call sends: more than one for a pipeline,
+        which a cluster client may send one at a time.
+        """
+        with tracking_attempts() as attempts:
+            try:
+                result = await call(self.client)
+                if attempts.timed_out:
+                    self.stats.recovered_after_timeouts(command, attempts.timed_out)
+                self.stats.ok()
+                return result
+            except Exception as e:
+                self.stats.failed(
+                    command, e, attempts.timed_out, attempts.auth_rejections, commands
+                )
+                raise
 
     async def counted(
-        self, command: str, counter: str, call: Callable[[RedisCluster], Awaitable]
+        self,
+        command: str,
+        counter: str,
+        call: Callable[[Redis | RedisCluster], Awaitable],
     ):
         """Run an increment of counter and record whether it was acknowledged.
 

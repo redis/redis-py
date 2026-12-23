@@ -1,4 +1,6 @@
 from contextlib import closing
+import socket
+import time
 from unittest import mock
 
 import pytest
@@ -120,6 +122,55 @@ class TestPipeline:
         assert leased not in pool._in_use_connections
 
     @pytest.mark.onlynoncluster
+    def test_reset_releases_connection_when_unwatch_times_out(self, r):
+        """
+        A timeout on the UNWATCH reply propagates out of reset(), but the
+        connection must still go back to the pool and the watch state cleared.
+        """
+        r["a"] = 0
+
+        pool = r.connection_pool
+        pipe = r.pipeline()
+        pipe.watch("a")
+        leased = pipe.connection
+
+        with mock.patch.object(
+            leased._parser, "read_response", side_effect=socket.timeout
+        ):
+            with pytest.raises(redis.TimeoutError):
+                pipe.reset()
+
+        assert not leased.is_connected
+        assert pipe.watching is False
+        assert pipe.connection is None
+        assert leased not in pool._in_use_connections
+        assert r.get("a") == b"0"
+
+    @pytest.mark.onlynoncluster
+    def test_reset_disconnects_when_unwatch_returns_an_error(self, r):
+        """
+        An error reply to UNWATCH means the WATCH may still be active, so the
+        connection is dropped before it goes back to the pool.
+        """
+        r["a"] = 0
+
+        pool = r.connection_pool
+        pipe = r.pipeline()
+        pipe.watch("a")
+        leased = pipe.connection
+
+        with mock.patch.object(
+            leased, "read_response", side_effect=redis.ResponseError("ERR")
+        ):
+            with pytest.raises(redis.ResponseError):
+                pipe.reset()
+
+        assert not leased.is_connected
+        assert pipe.watching is False
+        assert pipe.connection is None
+        assert leased not in pool._in_use_connections
+
+    @pytest.mark.onlynoncluster
     def test_pipeline_no_transaction_watch_failure(self, r):
         r["a"] = 0
 
@@ -214,6 +265,21 @@ class TestPipeline:
         with r.pipeline() as pipe:
             # the zrem is invalid because we don't pass any keys to it
             pipe.set("a", 1).zrem("b").set("b", 2)
+            with pytest.raises(redis.ResponseError) as ex:
+                pipe.execute()
+
+            assert str(ex.value).startswith(
+                "Command # 2 (ZREM b) of pipeline caused error: "
+            )
+
+            # make sure the pipe was restored to a working state
+            assert pipe.set("z", "zzz").execute() == [True]
+            assert r["z"] == b"zzz"
+
+    @pytest.mark.onlynoncluster
+    def test_parse_error_raised_after_empty_response(self, r):
+        with r.pipeline() as pipe:
+            pipe.mget([]).zrem("b").set("b", 2)
             with pytest.raises(redis.ResponseError) as ex:
                 pipe.execute()
 
@@ -1081,3 +1147,80 @@ class TestPipelineRetryChecker:
 
         assert not pipeline.watching
         assert connection.disconnected
+
+
+@pytest.mark.fixed_client
+class TestPipelineAuthErrorDrain:
+    """
+    An auth error keeps the socket, so every reply of the batch is read
+    before it is raised.
+    """
+
+    COMMANDS = [(("SET", "a", "1"), {}), (("GET", "a"), {})]
+
+    @staticmethod
+    def _pipeline(replies):
+        pipe = redis.Redis().pipeline()
+        pipe.parse_response = mock.Mock(side_effect=replies)
+        connection = mock.Mock()
+        return pipe, connection
+
+    def test_pipeline_reads_every_reply(self):
+        auth_error = redis.AuthenticationError("NOAUTH")
+        pipe, connection = self._pipeline([auth_error, b"OK"])
+
+        with pytest.raises(redis.AuthenticationError) as excinfo:
+            pipe._execute_pipeline(connection, self.COMMANDS, raise_on_error=False)
+
+        assert excinfo.value is auth_error
+        assert pipe.parse_response.call_count == 2
+        connection.disconnect.assert_not_called()
+
+    def test_transaction_reads_every_reply_up_to_the_exec(self):
+        # NOAUTH on the MULTI, on every queued command and on the EXEC
+        auth_error = redis.AuthenticationError("NOAUTH")
+        replies = [auth_error] + [redis.AuthenticationError("NOAUTH")] * 3
+        pipe, connection = self._pipeline(replies)
+
+        with pytest.raises(redis.AuthenticationError) as excinfo:
+            pipe._execute_transaction(connection, self.COMMANDS, raise_on_error=True)
+
+        assert excinfo.value is auth_error
+        assert pipe.parse_response.call_count == 4
+        connection.disconnect.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "callback",
+        ["_on_execute_failure", "_on_immediate_command_failure"],
+    )
+    def test_auth_error_while_watching_disconnects(self, callback):
+        pipe = redis.Redis().pipeline()
+        pipe.watching = True
+        conn = mock.Mock(retry=Retry(NoBackoff(), 1))
+
+        with pytest.raises(redis.WatchError):
+            getattr(pipe, callback)(
+                conn, redis.AuthenticationError("NOAUTH"), 1, time.monotonic(), "GET"
+            )
+
+        conn.disconnect.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "callback",
+        ["_on_execute_failure", "_on_immediate_command_failure"],
+    )
+    @pytest.mark.parametrize(
+        "error",
+        [
+            redis.AuthenticationError("NOAUTH"),
+            redis.exceptions.ExternalAuthProviderError("problem with ENTRAID service"),
+        ],
+        ids=["auth", "external_auth_provider"],
+    )
+    def test_auth_error_without_watch_keeps_the_socket(self, callback, error):
+        pipe = redis.Redis().pipeline()
+        conn = mock.Mock(retry=Retry(NoBackoff(), 1))
+
+        getattr(pipe, callback)(conn, error, 1, time.monotonic(), "GET")
+
+        conn.disconnect.assert_not_called()

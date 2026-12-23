@@ -80,6 +80,7 @@ from redis.exceptions import (
     CrossSlotTransactionError,
     DataError,
     ExecAbortError,
+    ExternalAuthProviderError,
     MaxClientsReachedError,
     MaxConnectionsError,
     MovedError,
@@ -7427,21 +7428,28 @@ class TestTopologyRefreshPacing:
 
 class TestPipelineNonNodeFailureErrors:
     """
-    A full client pool, a server at its maxclients limit or rejected
-    credentials are not node failures: commands, pipelines and transactions
-    re-raise them without refreshing the topology and without a retry.
+    A full client pool, a server at its maxclients limit, rejected credentials
+    or a failed external auth provider are not node failures: commands,
+    pipelines and transactions re-raise them without refreshing the topology.
+    Pipelines and transactions retry only the provider error.
     """
 
     ERRORS = [
         MaxConnectionsError("pool exhausted"),
         MaxClientsReachedError("max number of clients reached"),
         AuthenticationError("invalid password"),
+        ExternalAuthProviderError("problem with ENTRAID service"),
     ]
-    IDS = ["max_connections", "max_clients_reached", "authentication"]
+    IDS = [
+        "max_connections",
+        "max_clients_reached",
+        "authentication",
+        "external_auth_provider",
+    ]
 
     @pytest.mark.fixed_client
     @pytest.mark.parametrize("transaction", [False, True], ids=["pipeline", "tx"])
-    @pytest.mark.parametrize("error", ERRORS, ids=IDS)
+    @pytest.mark.parametrize("error", ERRORS[:-1], ids=IDS[:-1])
     def test_pipeline_does_not_refresh_or_retry(self, error, transaction):
         r = get_mocked_redis_client(host=default_host, port=default_port)
         with (
@@ -7453,6 +7461,30 @@ class TestPipelineNonNodeFailureErrors:
 
         assert checkout.call_count == 1
         initialize.assert_not_called()
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("transaction", [False, True], ids=["pipeline", "tx"])
+    def test_pipeline_retries_external_auth_provider_error_without_refresh(
+        self, transaction
+    ):
+        """
+        An external auth provider that failed can recover, so pipelines and
+        transactions retry the error, but a topology refresh cannot repair it.
+        """
+        r = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 2)
+        )
+        error = ExternalAuthProviderError("problem with ENTRAID service")
+        with (
+            patch("redis.cluster.get_connection", side_effect=error) as checkout,
+            patch.object(NodesManager, "initialize", autospec=True) as initialize,
+        ):
+            with pytest.raises(ExternalAuthProviderError):
+                r.pipeline(transaction=transaction).get("foo").execute()
+
+        assert checkout.call_count == 3
+        initialize.assert_not_called()
+        assert r.nodes_manager._refresh_requested is False
 
     @pytest.mark.fixed_client
     @pytest.mark.parametrize("error", ERRORS, ids=IDS)
@@ -7936,6 +7968,7 @@ class TestNodesManager:
         "error_type, raised_type",
         [
             (ConnectionError, RedisClusterUnreachableError),
+            (ExternalAuthProviderError, RedisClusterUnreachableError),
             (AuthenticationError, RedisClusterException),
         ],
     )
@@ -9584,6 +9617,55 @@ class TestClusterPubSubWithMocks:
         pubsub.disconnect()
 
         active_pubsub.connection.disconnect.assert_called_once()
+
+    def test_reset_takes_the_pubsub_lock_before_the_shard_state_lock(self):
+        """
+        reset() must take _lock first. The re-auth listener takes the two in
+        that order: it holds _lock, and a reconnect while sending AUTH replays
+        the shard channels through on_connect -> ssubscribe, which waits for
+        _shard_state_lock. Taking them the other way round in reset() deadlocks
+        a close() against a token rotation.
+        """
+        cluster = Mock()
+        pubsub = self._make_pubsub(cluster)
+        real_lock = pubsub._lock
+        blocked = threading.Event()
+
+        class _ReportingLock:
+            """Delegates to the real RLock, reporting a blocking acquire."""
+
+            def acquire(self, *args, **kwargs):
+                if real_lock.acquire(False):
+                    return True
+                blocked.set()
+                return real_lock.acquire(*args, **kwargs)
+
+            def release(self):
+                real_lock.release()
+
+            def __enter__(self):
+                self.acquire()
+                return True
+
+            def __exit__(self, *exc_info):
+                self.release()
+
+        pubsub._lock = _ReportingLock()
+
+        # Stand in for the re-auth, which holds _lock first
+        with pubsub._lock:
+            resetter = threading.Thread(target=pubsub.reset)
+            resetter.start()
+            # reset() cannot get past _lock while it is held here
+            assert blocked.wait(timeout=5.0)
+            # The re-auth's second lock: free, unless reset() took it first
+            acquired = pubsub._shard_state_lock.acquire(timeout=5.0)
+            if acquired:
+                pubsub._shard_state_lock.release()
+
+        resetter.join(timeout=5.0)
+        assert acquired, "reset() waits for _lock while holding _shard_state_lock"
+        assert not resetter.is_alive()
 
 
 @pytest.mark.onlycluster
@@ -11249,3 +11331,77 @@ def test_cluster_shards_slots_shape_is_protocol_agnostic():
     assert parse_cluster_shards([]) == []
     assert parse_cluster_shards_unified([]) == []
     assert parse_cluster_shards_with_str_keys([]) == []
+
+
+@pytest.mark.fixed_client
+def test_node_commands_read_drains_the_replies_after_an_auth_error():
+    """
+    An auth error keeps the socket, so the node's remaining replies are read
+    and every command of the node fails with that error.
+    """
+    connection = Mock()
+    auth_error = AuthenticationError("NOAUTH")
+    parse_response = Mock(side_effect=[auth_error, b"OK", b"value"])
+    node_commands = redis.cluster.NodeCommands(parse_response, Mock(), connection)
+    for args in (("GET", "a"), ("SET", "a", "1"), ("GET", "a")):
+        node_commands.append(redis.cluster.PipelineCommand(args))
+
+    node_commands.write()
+    node_commands.read()
+
+    assert parse_response.call_count == 3
+    assert all(c.result is auth_error for c in node_commands.commands)
+    connection.disconnect.assert_not_called()
+
+
+@pytest.mark.fixed_client
+class TestClusterOnConnectAuthError:
+    """
+    Cluster connections always run RedisCluster.on_connect. Without a user
+    redis_connect_func, it runs only redis-py's own handshake, so an auth
+    error from it keeps the socket. With one, any error disconnects, as
+    before.
+    """
+
+    @pytest.fixture(autouse=True)
+    def _disconnect_after_the_test(self):
+        # A kept socket outlives the test otherwise. A connection freed later by
+        # the garbage collector disconnects then, inside another test that may
+        # count the closes it records.
+        self._connections = []
+        yield
+        for conn in self._connections:
+            conn.disconnect()
+
+    def _connection(self, **cluster_kwargs):
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, **cluster_kwargs
+        )
+        connect_func = rc.nodes_manager.connection_kwargs["redis_connect_func"]
+        conn = Connection(retry=Retry(NoBackoff(), 0), redis_connect_func=connect_func)
+        self._connections.append(conn)
+        sock = Mock()
+        conn._connect = Mock(return_value=sock)
+        conn.on_connect_check_health = Mock(
+            side_effect=AuthenticationError("WRONGPASS")
+        )
+        return conn, sock
+
+    def test_auth_error_keeps_the_socket_without_a_user_connect_func(self):
+        conn, sock = self._connection()
+
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+
+        assert conn._sock is sock
+        assert conn._needs_auth
+
+    def test_auth_error_disconnects_with_a_user_connect_func(self):
+        user_on_connect = Mock()
+        conn, _ = self._connection(redis_connect_func=user_on_connect)
+
+        with pytest.raises(AuthenticationError):
+            conn.connect()
+
+        assert conn._sock is None
+        user_on_connect.assert_not_called()
