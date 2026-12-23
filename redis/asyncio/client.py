@@ -2595,7 +2595,22 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 and _is_reset_command(args)
                 and not isinstance(response, Exception)
             ):
-                await connection._after_reset()
+                try:
+                    await connection._after_reset()
+                except Exception:
+                    # The batch has already executed and every reply
+                    # was read, so its results stand. Letting a
+                    # handshake-only failure escape would hand it to
+                    # the retry policy in execute(), which would send
+                    # the whole batch again and run its non-idempotent
+                    # commands a second time. Drop the connection
+                    # instead, so it is never reused in the reset
+                    # state; the next use opens a fresh socket and
+                    # surfaces any handshake error then.
+                    try:
+                        await connection.disconnect(nowait=True)
+                    except Exception:
+                        pass
                 return
 
     def raise_first_error(self, commands: CommandStackT, response: Iterable[Any]):

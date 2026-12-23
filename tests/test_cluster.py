@@ -1413,6 +1413,79 @@ class TestRedisClusterObjMocked:
             with pytest.raises(ConnectionError):
                 checkout()
 
+    @pytest.mark.fixed_client
+    def test_reset_to_a_node_rehandshakes_that_connection(self):
+        # RESET returns the node connection's server-side session to
+        # its defaults (RESP2, the default user, no client name). The
+        # cluster executor sends and parses the command itself, so it
+        # must re-run the handshake before the connection goes back to
+        # the node's pool, as the standalone client does.
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            protocol=3,
+            username="user",
+            password="pass",
+            client_name="ana",
+        )
+        node = rc.get_default_node()
+        redis_node = node.redis_connection
+        sent = []
+        conn = Connection(
+            host=node.host,
+            port=node.port,
+            protocol=3,
+            username="user",
+            password="pass",
+            client_name="ana",
+        )
+        conn._sock = Mock()
+        conn._needs_auth = False
+        conn._parser = Mock()
+        conn.can_read = Mock(return_value=False)
+        conn.send_command = Mock(side_effect=lambda *args, **kwargs: sent.append(args))
+        replies = iter([b"RESET", {b"proto": 3}, b"OK", b"OK", b"OK"])
+        conn.read_response = Mock(side_effect=lambda *a, **kw: next(replies))
+        pool = redis_node.connection_pool
+        try:
+            with patch.object(pool, "get_connection", return_value=conn):
+                assert rc.execute_command("RESET", target_nodes=node) == b"RESET"
+            assert not conn._needs_auth
+        finally:
+            conn.disconnect()
+            rc.close()
+
+        assert sent[0] == ("RESET",)
+        assert sent[1] == ("HELLO", 3, "AUTH", "user", "pass")
+        assert ("CLIENT", "SETNAME", "ana") in sent
+
+    @pytest.mark.fixed_client
+    def test_failed_reset_to_a_node_does_not_rehandshake(self):
+        rc = get_mocked_redis_client(host=default_host, port=default_port, protocol=3)
+        node = rc.get_default_node()
+        redis_node = node.redis_connection
+        sent = []
+        conn = Connection(host=node.host, port=node.port, protocol=3)
+        conn._sock = Mock()
+        conn._needs_auth = False
+        conn._parser = Mock()
+        conn.can_read = Mock(return_value=False)
+        conn.send_command = Mock(side_effect=lambda *args, **kwargs: sent.append(args))
+        conn.read_response = Mock(
+            side_effect=ResponseError("ERR unknown command 'RESET'")
+        )
+        pool = redis_node.connection_pool
+        try:
+            with patch.object(pool, "get_connection", return_value=conn):
+                with pytest.raises(ResponseError):
+                    rc.execute_command("RESET", target_nodes=node)
+        finally:
+            conn.disconnect()
+            rc.close()
+
+        # Nothing was reset, so no re-handshake ran
+        assert sent == [("RESET",)]
+
     def test_empty_startup_nodes(self):
         """
         Test that exception is raised when empty providing empty startup_nodes
@@ -11352,6 +11425,35 @@ def test_node_commands_read_drains_the_replies_after_an_auth_error():
     assert parse_response.call_count == 3
     assert all(c.result is auth_error for c in node_commands.commands)
     connection.disconnect.assert_not_called()
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("handshake_fails", [False, True])
+def test_node_commands_read_rehandshakes_after_a_successful_reset(handshake_fails):
+    """
+    A RESET queued in a cluster pipeline resets that node's connection
+    session, so reading its reply must re-run the handshake before the
+    connection is released. The node's batch has already executed, so
+    a handshake failure drops the connection instead of failing (and
+    retrying) commands whose results are already known.
+    """
+    connection = Mock()
+    if handshake_fails:
+        connection._after_reset.side_effect = ConnectionError("transient")
+    parse_response = Mock(side_effect=[1, b"RESET"])
+    node_commands = redis.cluster.NodeCommands(parse_response, Mock(), connection)
+    for args in (("INCR", "counter"), ("RESET",)):
+        node_commands.append(redis.cluster.PipelineCommand(args))
+
+    node_commands.write()
+    node_commands.read()
+
+    assert [c.result for c in node_commands.commands] == [1, b"RESET"]
+    connection._after_reset.assert_called_once_with()
+    if handshake_fails:
+        connection.disconnect.assert_called_once_with()
+    else:
+        connection.disconnect.assert_not_called()
 
 
 @pytest.mark.fixed_client

@@ -67,6 +67,7 @@ from redis.connection import (
     ConnectionPool,
     SSLConnection,
     _builtin_connect_func,
+    _is_reset_command,
     parse_url,
 )
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
@@ -2957,6 +2958,18 @@ class RedisCluster(
                         ),
                         **kwargs,
                     )
+                    if _is_reset_command(args):
+                        # RESET succeeded, so this node's connection is
+                        # back to the server-side defaults (RESP2, the
+                        # default user, no client name) while it is
+                        # still configured for the handshaken session.
+                        # Re-run the handshake before the connection is
+                        # released to the node's pool, as the standalone
+                        # client does, or the next command on it would
+                        # silently run in the reset state. A failed
+                        # RESET raises from parse_response above and
+                        # never gets here.
+                        connection._after_reset()
 
                     # Remove keys entry, it needs only for cache.
                     kwargs.pop("keys", None)
@@ -6547,6 +6560,29 @@ class NodeCommands:
             # and sends all commands of the node again. That path is left as
             # it is on purpose.
             connection.disconnect(error=unblocked)
+            return
+        # A RESET that succeeded in this node's batch returned the
+        # connection's server-side session to its defaults, so re-run
+        # the handshake before the connection is released to the pool,
+        # as the standalone pipeline does. This node's batch has
+        # already executed and its replies were read, so a
+        # handshake-only failure must not fail its commands: the
+        # pipeline retry would send them again. Drop the connection
+        # instead, so it is never reused in the reset state.
+        for c in self.commands:
+            if (
+                EMPTY_RESPONSE not in c.options
+                and _is_reset_command(c.args)
+                and not isinstance(c.result, Exception)
+            ):
+                try:
+                    connection._after_reset()
+                except Exception:
+                    try:
+                        connection.disconnect()
+                    except Exception:
+                        pass
+                break
 
 
 class ExecutionStrategy(ABC):

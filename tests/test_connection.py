@@ -6037,3 +6037,44 @@ class TestResetRehandshake:
         # The connection is disconnected or marked for a new handshake,
         # never returned to the pool as if it were still handshaken
         assert not conn.is_connected or conn._needs_auth
+
+    @pytest.mark.parametrize("transaction", [False, True])
+    def test_pipeline_handshake_failure_after_reset_does_not_replay_batch(
+        self, transaction
+    ):
+        # The batch has already executed and its replies were read when
+        # the re-handshake after RESET fails. Retrying the batch would
+        # run its non-idempotent commands a second time (INCR would
+        # count twice), so the completed results are returned and the
+        # connection is dropped instead.
+        if transaction:
+            replies = iter(
+                [
+                    b"OK",
+                    b"QUEUED",
+                    b"QUEUED",
+                    [1, b"RESET"],
+                    # A replayed batch would read these and return 2.
+                    b"OK",
+                    b"QUEUED",
+                    b"QUEUED",
+                    [2, b"RESET"],
+                ]
+            )
+        else:
+            replies = iter([1, b"RESET", 2, b"RESET"])
+        client, conn, pool, sent = self._client(replies=replies, db=2, protocol=3)
+        conn.retry = Retry(NoBackoff(), 3)
+        conn.send_packed_command = mock.Mock()
+        conn._after_reset = mock.Mock(
+            side_effect=[ConnectionError("transient handshake failure"), None]
+        )
+
+        pipe = client.pipeline(transaction=transaction)
+        pipe.incr("counter")
+        pipe.execute_command("RESET")
+
+        assert pipe.execute() == [1, b"RESET"]
+        assert conn.send_packed_command.call_count == 1
+        # The failed handshake leaves no reusable reset-state connection
+        assert not conn.is_connected or conn._needs_auth

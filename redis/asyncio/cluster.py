@@ -134,7 +134,11 @@ from redis.commands.metadata import (
     _block_time_seconds,
 )
 from redis.commands.policies import AsyncPolicyResolver, AsyncStaticPolicyResolver
-from redis.connection import _builtin_connect_func, _re_auth_checkout_wait
+from redis.connection import (
+    _builtin_connect_func,
+    _is_reset_command,
+    _re_auth_checkout_wait,
+)
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
 from redis.credentials import CredentialProvider, ReAuthCredentialsT, _re_auth_args
 from redis.driver_info import DriverInfo, resolve_driver_info
@@ -3046,7 +3050,7 @@ class ClusterNode:
                 )
             else:
                 callback_name = command
-            return await self.parse_response(
+            response = await self.parse_response(
                 connection,
                 callback_name,
                 _block_time=(
@@ -3056,6 +3060,18 @@ class ClusterNode:
                 ),
                 **kwargs,
             )
+            if _is_reset_command(args):
+                # RESET succeeded, so this node's connection is back
+                # to the server-side defaults (RESP2, the default
+                # user, no client name) while it is still configured
+                # for the handshaken session. Re-run the handshake
+                # before the connection is released to the node's
+                # free queue, as the standalone client does, or the
+                # next command on it would silently run in the reset
+                # state. A failed RESET raises from parse_response
+                # above and never gets here.
+                await connection._after_reset()
+            return response
         except ResponseError as e:
             if _is_unblocked_by_failover(e):
                 # The server closes the connection after this reply
@@ -3152,6 +3168,37 @@ class ClusterNode:
             if unblocked is not None:
                 # The server closes the connection after the UNBLOCKED reply
                 await connection.disconnect(nowait=True, error=unblocked)
+            else:
+                # A RESET that succeeded in this node's batch returned
+                # the connection's server-side session to its
+                # defaults, so re-run the handshake before the
+                # connection is released to the free queue, as the
+                # standalone pipeline does. This node's batch has
+                # already executed and its replies were read, so a
+                # handshake-only failure must not fail its commands:
+                # the pipeline retry would send them again. Drop the
+                # connection instead, so it is never reused in the
+                # reset state. An auth error needs no help here, as
+                # it already marks the connection for a new handshake
+                # before its next use.
+                auth_error = any(
+                    isinstance(cmd.result, _AUTH_ERRORS) for cmd in commands
+                )
+                for cmd in commands:
+                    if (
+                        not auth_error
+                        and EMPTY_RESPONSE not in cmd.kwargs
+                        and _is_reset_command(cmd.args)
+                        and not isinstance(cmd.result, Exception)
+                    ):
+                        try:
+                            await connection._after_reset()
+                        except Exception:
+                            try:
+                                await connection.disconnect(nowait=True)
+                            except Exception:
+                                pass
+                        break
 
             return ret
         finally:
