@@ -352,6 +352,9 @@ class ConnectionInterface:
     def check_health(self):
         pass
 
+    def check_health_once(self):
+        """Like check_health(), but raise instead of reconnecting"""
+
     @abstractmethod
     def send_packed_command(self, command, check_health=True):
         pass
@@ -1833,9 +1836,17 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             error=error, failure_count=failure_count, health_check_failed=True
         )
 
+    def _health_check_due(self):
+        return self.health_check_interval and time.monotonic() > self.next_health_check
+
+    def check_health_once(self):
+        """Like check_health(), but raise instead of reconnecting"""
+        if self._health_check_due():
+            self._send_ping()
+
     def check_health(self):
         """Check the health of the connection with a PING/PONG"""
-        if self.health_check_interval and time.monotonic() > self.next_health_check:
+        if self._health_check_due():
             # An auth error is raised at once: it keeps the socket, and a
             # retry here could start a handshake from inside a handshake.
             # The caller's retry runs the handshake again.
@@ -2532,6 +2543,9 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
     def check_health(self):
         self._conn.check_health()
 
+    def check_health_once(self):
+        self._conn.check_health_once()
+
     def send_packed_command(self, command, check_health=True):
         # TODO: Investigate if it's possible to unpack command
         #  or extract keys from packed command
@@ -2546,7 +2560,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         self._pending_caching_reply = False
         self._skip_next_caching = False
         self._pending_cache_hit = _NO_PENDING_HIT
-        self._conn.send_packed_command(command)
+        self._conn.send_packed_command(command, check_health=check_health)
 
     def send_command(self, *args, **kwargs):
         # Before anything else, so a refused command leaves no state behind.

@@ -963,7 +963,13 @@ class Redis(
             # returns its arity error instead of a client-side IndexError here.
             key, fieldset_name, values = himport_set
             return await self._himport_execute_set(conn, key, fieldset_name, values)
-        await conn.send_command(*args)
+        watching = getattr(self, "watching", False)
+        if watching:
+            # A reconnect would silently drop the WATCH
+            if not conn.is_connected:
+                raise ConnectionError("Watched connection was lost")
+            await conn.check_health_once()
+        await conn.send_command(*args, check_health=not watching)
         return await self.parse_response(
             conn,
             command_name,
@@ -2369,7 +2375,12 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             connection,
             [args for args, options in cmds if EMPTY_RESPONSE not in options],
         )
-        await connection.send_packed_command(all_cmds)
+        if self.watching:
+            # A reconnect would silently drop the WATCH
+            if not connection.is_connected:
+                raise ConnectionError("Watched connection was lost")
+            await connection.check_health_once()
+        await connection.send_packed_command(all_cmds, check_health=not self.watching)
         response_inserts = []
         first_error = None
         may_yield = len(commands) >= _PIPELINE_YIELD_MIN_COMMANDS

@@ -1254,6 +1254,9 @@ class TestAsyncPipelineRetryChecker:
         def is_connected(self):
             return not self.disconnected
 
+        async def check_health_once(self):
+            pass
+
         async def send_command(self, *args, **kwargs):
             if args[0] == "GET":
                 raise redis.TimeoutError("boom")
@@ -1378,3 +1381,33 @@ class TestPipelineAuthErrorDrain:
         await getattr(pipe, callback)(conn, error, 1, time.monotonic(), "GET")
 
         conn.disconnect.assert_not_called()
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.parametrize("lost_by", ["server", "client"])
+@pytest.mark.parametrize("command", ["get", "execute"])
+async def test_lost_connection_while_watching_raises_watch_error(
+    r, create_redis, lost_by, command
+):
+    client = await create_redis(health_check_interval=30, retry=Retry(NoBackoff(), 1))
+    await r.set("stock", 10)
+    async with client.pipeline() as pipe:
+        await pipe.watch("stock")
+        client_id = await pipe.client_id()
+        await r.set("stock", 0)
+        if lost_by == "server":
+            await r.client_kill_filter(_id=client_id)
+            # The next command is due a health check, which can reconnect.
+            pipe.connection.next_health_check = time.monotonic() - 1
+        else:
+            await pipe.connection.disconnect()
+
+        with pytest.raises(redis.WatchError):
+            if command == "get":
+                await pipe.get("stock")
+            pipe.multi()
+            pipe.set("stock", 9)
+            await pipe.execute()
+
+    assert await r.get("stock") in (b"0", "0")
+    assert await client.ping()
