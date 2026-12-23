@@ -564,6 +564,8 @@ class SearchCommands:
                     item["extra_attributes"] = decoded
                 results.append(item)
             res["results"] = results
+        if "format" in res:
+            res["format"] = str_if_bytes(res["format"])
         if "warning" in res:
             res["warning"] = [str_if_bytes(w) for w in res["warning"]]
         return res
