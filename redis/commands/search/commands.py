@@ -1556,14 +1556,17 @@ class SearchCommands:
         else:
             cursor = None
 
+        total = 0
         if isinstance(query, AggregateRequest) and query._with_schema:
             schema = raw[0]
             rows = raw[2:]
         else:
             schema = None
+            # RESP2 replies start with the count RESP3 sends as ``total_results``.
+            total = raw[0]
             rows = raw[1:]
 
-        return AggregateResult(rows, cursor, schema)
+        return AggregateResult(rows, cursor, schema, total=total)
 
     def _mk_profile_args(
         self,

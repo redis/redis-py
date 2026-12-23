@@ -196,10 +196,9 @@ class AggregateRequest:
         `Query(...).paging(0, 0)` with `FT.SEARCH`. To count inside an
         aggregation, use `group_by([], reducers.count())`.
 
-        When redis-py returns an `AggregateResult`, its `total` is populated
-        from RESP3 replies but remains 0 for RESP2 replies because the RESP2
-        parser does not populate it. Do not rely on `AggregateResult.total`
-        for counting.
+        `AggregateResult.total` is the count the server reports for the
+        reply. Do not rely on it for counting: with a cursor it is the
+        size of the current page.
 
 
         Example of sorting the initial results:
