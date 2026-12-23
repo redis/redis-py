@@ -1260,6 +1260,8 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         self.handshake_metadata = None
         self._resp2_fallback = False
         self._client_side_caching = False
+        # Set by CacheProxyConnection while a PubSub reads from this connection
+        self._subscribed = False
         self._sock = None
         # When the server stops blocking, on the ``time.monotonic()`` clock, while the
         # reply to a blocking command is read: ``math.inf`` for a block time of 0, None
@@ -2393,6 +2395,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
     DUMMY_CACHE_VALUE = b"foo"
     MIN_ALLOWED_VERSION = "7.4.0"
     DEFAULT_SERVER_NAME = "redis"
+    SUBSCRIBE_COMMANDS = frozenset({"SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE"})
 
     def __init__(
         self,
@@ -2528,6 +2531,8 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         if isinstance(self._conn, MaintNotificationsAbstractConnection):
             self._complete_maintenance_on_disconnect()
         self._conn.disconnect(*args, **kwargs)
+        # A PubSub that keeps this connection subscribes again when it reconnects
+        self._conn._subscribed = False
 
     def check_health(self):
         self._conn.check_health()
@@ -2569,11 +2574,14 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
             return
 
         command = args[0]
-        if isinstance(command, str) and command.upper() == "ASKING":
+        command_name = command.upper() if isinstance(command, str) else None
+        if command_name == "ASKING":
             # The cluster executor sends ASKING as its own command on this connection right
             # before the redirected attempt, so observing it here is all the notice needed -
             # no kwarg threading, and the flag mirrors the server's own one-shot semantics.
             self._skip_next_caching = True
+        elif command_name in self.SUBSCRIBE_COMMANDS:
+            self._leave_reading_to_subscriber()
 
         # Eligibility, keyability and intent are three separate questions, and all three must
         # be answered yes before a reply may be stored. The command metadata answers the
@@ -3085,6 +3093,19 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
     def _get_parser(self) -> BaseParser:
         return self._conn._get_parser()
 
+    # Used by PubSub
+    @property
+    def _parser(self) -> BaseParser:
+        return self._conn._parser
+
+    @property
+    def health_check_interval(self) -> int:
+        return self._conn.health_check_interval
+
+    @property
+    def next_health_check(self) -> float:
+        return self._conn.next_health_check
+
     def _get_maint_notifications_connection_instance(
         self, connection
     ) -> MaintNotificationsAbstractConnection:
@@ -3197,7 +3218,23 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         self._connected_once = True
         conn._parser.set_invalidation_push_handler(self._on_invalidation_callback)
 
+    def _leave_reading_to_subscriber(self) -> None:
+        """
+        Stop draining this connection, because a PubSub reads from it now.
+
+        A drain would drop the messages it reads. The PubSub handles invalidations too,
+        but only when it reads, so the entries this connection cached before are dropped:
+        a hit on one relies on a drain of its owner. The pool lock waits for a drain that
+        another connection has already started.
+        """
+        with self._pool_lock, self._cache_lock:
+            if getattr(self._conn, "_subscribed", False) is not True:
+                self._conn._subscribed = True
+                self._cache.flush()
+
     def _drain_invalidations(self, conn: ConnectionInterface):
+        if getattr(conn, "_subscribed", False) is True:
+            return
         while conn.can_read():
             try:
                 conn.read_response(
