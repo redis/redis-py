@@ -1260,3 +1260,11 @@ def test_lost_connection_while_watching_raises_watch_error(
 
     assert r.get("stock") in (b"0", "0")
     assert client.ping()
+
+
+@pytest.mark.onlynoncluster
+def test_check_health_option_is_passed_on(r):
+    assert r.execute_command("PING", check_health=False)
+    with r.pipeline() as pipe:
+        pipe.watch("stock")
+        assert pipe.immediate_execute_command("PING", check_health=True)

@@ -948,13 +948,14 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             # returns its arity error instead of a client-side IndexError here.
             key, fieldset_name, values = himport_set
             return self._himport_execute_set(conn, key, fieldset_name, values)
-        watching = getattr(self, "watching", False)
-        if watching:
+        if getattr(self, "watching", False):
             # A reconnect would silently drop the WATCH
             if not conn.is_connected:
                 raise ConnectionError("Watched connection was lost")
             conn.check_health_once()
-        conn.send_command(*args, check_health=not watching, **options)
+            conn.send_command(*args, **{**options, "check_health": False})
+        else:
+            conn.send_command(*args, **options)
         return self.parse_response(
             conn,
             command_name,

@@ -1836,8 +1836,10 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
             error=error, failure_count=failure_count, health_check_failed=True
         )
 
-    def _health_check_due(self):
-        return self.health_check_interval and time.monotonic() > self.next_health_check
+    def _health_check_due(self) -> bool:
+        return bool(
+            self.health_check_interval and time.monotonic() > self.next_health_check
+        )
 
     def check_health_once(self):
         """Like check_health(), but raise instead of reconnecting"""
