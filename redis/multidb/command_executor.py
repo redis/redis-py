@@ -56,6 +56,7 @@ class BaseCommandExecutor(CommandExecutor):
     @auto_fallback_interval.setter
     def auto_fallback_interval(self, auto_fallback_interval: int) -> None:
         self._auto_fallback_interval = auto_fallback_interval
+        self._schedule_next_fallback()
 
     def _schedule_next_fallback(self) -> None:
         if self._auto_fallback_interval < 0:
