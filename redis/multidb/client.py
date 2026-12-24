@@ -678,7 +678,9 @@ class MultiDBClient(RedisModuleCommands, CoreCommands):
 
 
 def _half_open_circuit(circuit: CircuitBreaker):
-    circuit.state = CBState.HALF_OPEN
+    # A health check may have closed the circuit before its grace period ended
+    if circuit.state == CBState.OPEN:
+        circuit.state = CBState.HALF_OPEN
 
 
 class Pipeline(RedisModuleCommands, CoreCommands):
