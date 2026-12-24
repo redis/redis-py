@@ -6,7 +6,7 @@ import pytest
 
 from redis._parsers import Encoder
 from redis.asyncio import ConnectionPool
-from redis.asyncio.multidb.client import MultiDBClient
+from redis.asyncio.multidb.client import MultiDBClient, _half_open_circuit
 from redis.asyncio.multidb.config import InitialHealthCheck
 from redis.asyncio.multidb.database import AsyncDatabase
 from redis.asyncio.multidb.failover import WeightBasedFailoverStrategy
@@ -847,6 +847,56 @@ class TestMultiDbClient:
                     timeout=5.0,
                     error_message="Timeout waiting for cb1 to close after its grace period",
                 )
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_recovered_circuit_is_not_half_opened_when_its_grace_period_ends(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        """
+        Validates that a circuit closed by a health check before its grace period
+        ends stays closed. The timer left over from the opening must not
+        half-open it, which would take a healthy database out of use.
+        """
+        cb1 = PBCircuitBreakerAdapter(pybreaker.CircuitBreaker(reset_timeout=0.1))
+        cb1.database = mock_db1
+        mock_db1.circuit = cb1
+        states = []
+
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+
+        grace_period_ended = asyncio.Event()
+
+        def half_open_circuit(circuit):
+            _half_open_circuit(circuit)
+            grace_period_ended.set()
+
+        with (
+            patch.object(mock_multi_db_config, "databases", return_value=databases),
+            patch("redis.asyncio.multidb.client._half_open_circuit", half_open_circuit),
+        ):
+            mock_db1.client.execute_command = AsyncMock(return_value="OK1")
+
+            async with MultiDBClient(mock_multi_db_config) as client:
+                assert await client.set("key", "value") == "OK1"
+                cb1.on_state_changed(lambda cb, old, new: states.append(new))
+
+                cb1.state = CBState.OPEN
+                cb1.state = CBState.CLOSED
+
+                await asyncio.wait_for(grace_period_ended.wait(), timeout=5.0)
+                assert states == [CBState.OPEN, CBState.CLOSED]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
