@@ -4148,6 +4148,30 @@ class TestPipeline(SearchTestsBase):
         assert isinstance(res[0], set)
         assert res[0] == {"alias1", "alias2"}
 
+        client_callbacks = client.response_callbacks.copy()
+        p = client.pipeline()
+        p.ft("aliaslistpipeidx")
+        p.execute_command("FT.ALIASLIST", "aliaslistpipeidx")
+        p.execute_command("ping")
+        assert p.execute() == [{"alias1", "alias2"}, True]
+        assert client.response_callbacks == client_callbacks
+
+        p.set_response_callback("FT.ALIASLIST", len)
+        p.ft("aliaslistpipeidx")
+        p.execute_command("FT.ALIASLIST", "aliaslistpipeidx")
+        assert p.execute() == [2]
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
+    def test_search_while_watching(self, client):
+        client.ft().create_index((TextField("txt"),))
+        client.hset("doc1", mapping={"txt": "hello"})
+        with client.pipeline() as pipe:
+            pipe.watch("doc1")
+            result = pipe.ft().search("hello")
+            _assert_search_result(client, result, ["doc1"])
+
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.4.0")
     def test_hybrid_search_query_with_pipeline(self, client):

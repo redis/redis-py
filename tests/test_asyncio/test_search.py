@@ -2926,6 +2926,30 @@ class TestPipeline(AsyncSearchTestsBase):
         assert isinstance(res[0], set)
         assert res[0] == {"alias1", "alias2"}
 
+        client_callbacks = decoded_r.response_callbacks.copy()
+        p = decoded_r.pipeline()
+        p.ft("aliaslistpipeidx")
+        p.execute_command("FT.ALIASLIST", "aliaslistpipeidx")
+        p.execute_command("ping")
+        assert await p.execute() == [{"alias1", "alias2"}, True]
+        assert decoded_r.response_callbacks == client_callbacks
+
+        p.set_response_callback("FT.ALIASLIST", len)
+        p.ft("aliaslistpipeidx")
+        p.execute_command("FT.ALIASLIST", "aliaslistpipeidx")
+        assert await p.execute() == [2]
+
+    @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
+    async def test_search_while_watching(self, decoded_r: redis.Redis):
+        await decoded_r.ft().create_index((TextField("txt"),))
+        await decoded_r.hset("doc1", mapping={"txt": "hello"})
+        async with decoded_r.pipeline() as pipe:
+            await pipe.watch("doc1")
+            result = await pipe.ft().search("hello")
+            _assert_search_result(decoded_r, result, ["doc1"])
+
     @pytest.mark.redismod
     @skip_if_server_version_lt("8.3.224")
     async def test_hybrid_search_query_with_pipeline(self, decoded_r: redis.Redis):

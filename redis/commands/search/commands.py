@@ -226,6 +226,12 @@ class SearchCommands:
             return res
         protocol = get_protocol_version(self.client)
         legacy = get_legacy_responses(self.client)
+        if (
+            isinstance(self.client, _PIPELINE_TYPES)
+            and cmd in self.client.response_callbacks
+        ):
+            # Between WATCH and MULTI the pipeline has already parsed the reply.
+            return res
         if legacy:
             if protocol in (3, "3"):
                 if cmd == PROFILE_CMD:
@@ -262,6 +268,8 @@ class SearchCommands:
 
     def _pipeline_parse_search_resp3_to_legacy(self, res, **kwargs):
         """Convert RESP3 FT.SEARCH pipeline output to raw RESP2 pipeline shape."""
+        if self.client.watching and not self.client.explicit_transaction:
+            return self._parse_search_resp3(res, **kwargs)
         query = kwargs.get("query")
         if query is None or not isinstance(res, dict):
             return res
@@ -283,6 +291,8 @@ class SearchCommands:
 
     def _pipeline_parse_hybrid_search_resp3_to_legacy(self, res, **kwargs):
         """Convert RESP3 FT.HYBRID pipeline output to raw RESP2 pipeline shape."""
+        if self.client.watching and not self.client.explicit_transaction:
+            return self._parse_hybrid_search_resp3(res, **kwargs)
         if not isinstance(res, dict):
             return res
         res = {str_if_bytes(key): value for key, value in res.items()}
