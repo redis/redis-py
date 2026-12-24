@@ -2029,6 +2029,23 @@ class TestPubSubUnansweredHealthCheck:
         assert send.call_count > 1
         assert conn._sock is sock
 
+    @skip_if_resp_version(2)
+    def test_listen_waits_for_the_rest_of_a_message(self, pubsub):
+        """
+        A message can arrive in parts, with pauses longer than the interval and
+        the socket timeout. That is no reason to reconnect, which would drop it.
+        """
+        conn = pubsub.connection
+        conn.health_check_interval = 0.1
+        pubsub.push_handler_func = lambda message: message
+        conn._parser.set_pubsub_push_handler(pubsub.push_handler_func)
+        with self._silence(conn) as peer:
+            peer.sendall(b">3\r\n$7\r\nmessage\r\n$3\r\nfoo\r\n$5\r\nhe")
+            timer = threading.Timer(0.5, peer.sendall, (b"llo\r\n",))
+            timer.start()
+            assert next(pubsub.listen()) == make_message("message", "foo", "hello")
+            timer.join()
+
     def test_late_reader_finds_the_reply(self, pubsub):
         """The reply is not overdue if it is waiting in the socket."""
         conn = pubsub.connection

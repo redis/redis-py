@@ -1872,14 +1872,34 @@ class PubSub:
         started before any subscription finishes without yielding anything.
         """
         while self.subscribed:
-            # An endless read could neither send a health check nor notice that
-            # the last one was not answered, so read for one interval at most
-            interval = getattr(self.connection, "health_check_interval", 0)
-            response = self.handle_message(
-                self.parse_response(block=not interval, timeout=interval)
-            )
+            if not self._wait_for_data():
+                continue
+            response = self.handle_message(self.parse_response(block=True))
             if response is not None:
                 yield response
+
+    def _wait_for_data(self) -> bool:
+        """
+        Wait for something to read, for one health check interval at most, and
+        return whether there is something.
+
+        An endless read could neither send a health check nor notice that the
+        last one was not answered. Only the wait for a message has a limit, not
+        the read: a message that arrives in parts may take longer.
+        """
+        conn = self.connection
+        if conn is None or not conn.health_check_interval:
+            return True
+
+        self.check_health()
+
+        def try_wait():
+            if conn.can_read(timeout=conn.health_check_interval):
+                return True
+            self._raise_if_health_check_failed(conn)
+            return False
+
+        return self._execute(conn, try_wait)
 
     def get_message(
         self, ignore_subscribe_messages: bool = False, timeout: float = 0.0

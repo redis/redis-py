@@ -45,6 +45,7 @@ from tests.conftest import (
     get_protocol_version,
     is_redis_enterprise_cluster,
     skip_if_redis_enterprise,
+    skip_if_resp_version,
     skip_if_server_version_lt,
 )
 
@@ -1671,6 +1672,26 @@ class TestPubSubUnansweredHealthCheck:
         await task
         assert send.call_count > 1
         assert conn._writer is writer
+
+    @skip_if_resp_version(2)
+    async def test_listen_waits_for_the_rest_of_a_message(self, pubsub):
+        """
+        A message can arrive in parts, with pauses longer than the interval and
+        the socket timeout. That is no reason to reconnect, which would drop it.
+        """
+
+        async def push_handler(message):
+            return message
+
+        conn = pubsub.connection
+        conn.health_check_interval = 0.1
+        pubsub.push_handler_func = push_handler
+        conn._parser.set_pubsub_push_handler(push_handler)
+        with await self._silence(conn) as peer:
+            peer.sendall(b">3\r\n$7\r\nmessage\r\n$3\r\nfoo\r\n$5\r\nhe")
+            asyncio.get_running_loop().call_later(0.5, peer.sendall, b"llo\r\n")
+            async with aclosing(pubsub.listen()) as messages:
+                assert await anext(messages) == make_message("message", "foo", "hello")
 
     async def test_late_reader_finds_the_reply(self, pubsub):
         """The reply is not overdue if the event loop was busy when it came."""
