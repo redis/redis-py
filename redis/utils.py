@@ -609,7 +609,15 @@ def truncate_text(txt, max_length=100):
 
 # Commands whose arguments can carry credentials.
 _CREDENTIAL_COMMANDS = frozenset(
-    {"AUTH", "HELLO", "MIGRATE", "ACL SETUSER", "CONFIG SET", "SENTINEL SET"}
+    {
+        "AUTH",
+        "HELLO",
+        "MIGRATE",
+        "ACL SETUSER",
+        "CONFIG SET",
+        "SENTINEL SET",
+        "SENTINEL CONFIG SET",
+    }
 )
 
 
@@ -617,17 +625,17 @@ def command_text(command):
     """
     Render a command for an error message, replacing the arguments of commands
     that can carry credentials (AUTH, HELLO, MIGRATE, ACL SETUSER, CONFIG SET,
-    SENTINEL SET) with a placeholder, so passwords do not end up in exceptions
-    and logs.
+    SENTINEL SET, SENTINEL CONFIG SET) with a placeholder, so passwords do not
+    end up in exceptions and logs.
     """
     parts = [safe_str(arg) for arg in command]
     name_len = 0
-    if parts:
-        name = parts[0].upper()
-        if name in _CREDENTIAL_COMMANDS:
-            name_len = 1
-        elif len(parts) > 1 and f"{name} {parts[1].upper()}" in _CREDENTIAL_COMMANDS:
-            name_len = 2
+    # The command name may arrive as one argument ("CONFIG SET") or split
+    # across several ("CONFIG", "SET"), so match on up to three words.
+    for words in range(1, min(len(parts), 3) + 1):
+        if " ".join(parts[:words]).upper() in _CREDENTIAL_COMMANDS:
+            name_len = words
+            break
     if name_len and len(parts) > name_len:
         parts[name_len:] = ["<REDACTED>"]
     return " ".join(parts)

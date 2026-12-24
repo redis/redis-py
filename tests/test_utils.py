@@ -812,6 +812,22 @@ class TestCommandText:
                 ("SENTINEL SET", "mymaster", "auth-pass", "secret"),
                 "SENTINEL SET <REDACTED>",
             ),
+            (
+                ("SENTINEL CONFIG SET", "sentinel-pass", "secret"),
+                "SENTINEL CONFIG SET <REDACTED>",
+            ),
+            (
+                (
+                    "SENTINEL",
+                    "CONFIG",
+                    "SET",
+                    "sentinel-user",
+                    "u",
+                    "sentinel-pass",
+                    "s",
+                ),
+                "SENTINEL CONFIG SET <REDACTED>",
+            ),
         ],
     )
     def test_credential_command_arguments_redacted(self, command, expected):
@@ -824,6 +840,10 @@ class TestCommandText:
     def test_other_acl_and_config_subcommands_show_arguments(self):
         assert command_text(("ACL", "GETUSER", "user")) == "ACL GETUSER user"
         assert command_text(("CONFIG GET", "maxmemory")) == "CONFIG GET maxmemory"
+        assert (
+            command_text(("SENTINEL", "CONFIG", "GET", "sentinel-user"))
+            == "SENTINEL CONFIG GET sentinel-user"
+        )
 
     def test_empty_command(self):
         assert command_text(()) == ""
