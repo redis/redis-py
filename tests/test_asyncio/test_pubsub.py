@@ -906,6 +906,7 @@ class TestPubSubResubscribeMocked:
         conn.retry = Retry(NoBackoff(), 3)
         conn.health_check_interval = 0
         conn.is_connected = True
+        conn._needs_auth = False
         conn.connect = AsyncMock()
         conn.disconnect = AsyncMock()
         encoder = Encoder(
@@ -937,6 +938,7 @@ class TestPubSubResubscribeMocked:
         conn.retry = Retry(NoBackoff(), 3)
         conn.health_check_interval = 0
         conn.is_connected = True
+        conn._needs_auth = False
         conn.disconnect = AsyncMock()
         encoder = Encoder(
             encoding="utf-8", encoding_errors="strict", decode_responses=False

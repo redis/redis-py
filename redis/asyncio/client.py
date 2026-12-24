@@ -1665,7 +1665,9 @@ class PubSub:
 
         await self.check_health()
 
-        if not conn.is_connected:
+        # After an auth error during a reconnect, the socket is still open, but
+        # the handshake and the subscriptions are missing
+        if not conn.is_connected or conn._needs_auth:
             await conn.connect()
 
         # Block=True: signal "no timeout" to conn.read_response via
