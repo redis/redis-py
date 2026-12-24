@@ -3622,6 +3622,26 @@ class TestStaticMetadataRouting:
             assert pipe._execution_strategy._pipe._policy_resolver is resolver
 
     @pytest.mark.fixed_client
+    @pytest.mark.parametrize("module", ["json", "ts"])
+    def test_a_module_pipeline_uses_the_clients_settings(self, module):
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=7000,
+            load_balancing_strategy=LoadBalancingStrategy.ROUND_ROBIN_REPLICAS,
+            retry=Retry(NoBackoff(), 2),
+        )
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            pipe = getattr(rc, module)().pipeline()
+
+        assert pipe.load_balancing_strategy is rc.load_balancing_strategy
+        assert pipe.retry is rc.retry
+        assert pipe._policy_resolver is rc._policy_resolver
+        assert pipe._metadata_resolver is rc._metadata_resolver
+        assert pipe._event_dispatcher is rc._event_dispatcher
+
+    @pytest.mark.fixed_client
     def test_a_directly_built_pipeline_still_gets_a_default(self):
         rc = get_mocked_redis_client(host=default_host, port=7000)
 
