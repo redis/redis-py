@@ -1981,10 +1981,15 @@ class TestPubSubUnansweredHealthCheck:
             p.connection.next_health_check = 0
             yield p
 
-    def _silence(self, conn):
-        """Move conn to a socket whose other end, returned here, never answers."""
+    def _silent_socket(self):
+        """Return a socket whose other end, returned too, never answers."""
         silent, peer = socket.socketpair()
         silent.settimeout(self.SOCKET_TIMEOUT)
+        return silent, peer
+
+    def _silence(self, conn):
+        """Move conn to a silent socket and return the other end."""
+        silent, peer = self._silent_socket()
         conn._sock.close()
         conn._sock = silent
         conn._parser.on_connect(conn)
@@ -1995,11 +2000,28 @@ class TestPubSubUnansweredHealthCheck:
             assert wait_for_message(pubsub, timeout=5) == make_message(
                 "subscribe", "foo", 1
             )
-            assert peer.recv(65536).count(b"PING") == 1
+            assert b"PING" in peer.recv(65536)
+        # The new connection does not wait for replies to the old one
         assert pubsub.health_check_response_counter == 0
+        assert pubsub._health_check_sent_at is None
 
         r.publish("foo", "hello")
         assert wait_for_message(pubsub) == make_message("message", "foo", "hello")
+
+    def test_reconnects_if_the_first_attempt_fails(self, pubsub):
+        """The server may still hang when the connection is opened again."""
+        conn = pubsub.connection
+        silent, peer = self._silent_socket()
+        sockets = iter([silent])
+        connect = conn._connect
+        with self._silence(conn), peer:
+            with mock.patch.object(
+                conn, "_connect", side_effect=lambda: next(sockets, None) or connect()
+            ) as attempts:
+                assert wait_for_message(pubsub, timeout=5) == make_message(
+                    "subscribe", "foo", 1
+                )
+        assert attempts.call_count == 2
 
     def test_next_get_message_reconnects_if_timeouts_are_not_retried(self, pubsub):
         """The connections of cluster nodes have such a retry policy."""
@@ -2011,41 +2033,6 @@ class TestPubSubUnansweredHealthCheck:
                 wait_for_message(pubsub, timeout=5)
             assert wait_for_message(pubsub) == make_message("subscribe", "foo", 1)
 
-    def test_listen_reconnects(self, pubsub):
-        pubsub.connection.health_check_interval = self.SOCKET_TIMEOUT
-        with self._silence(pubsub.connection):
-            assert next(pubsub.listen()) == make_message("subscribe", "foo", 1)
-
-    def test_listen_checks_health_while_waiting(self, r, pubsub):
-        """A quiet channel is checked, and the checks are not yielded."""
-        conn = pubsub.connection
-        conn.health_check_interval = 0.1
-        sock = conn._sock
-        timer = threading.Timer(0.5, r.publish, ("foo", "hello"))
-        with mock.patch.object(conn, "send_command", wraps=conn.send_command) as send:
-            timer.start()
-            assert next(pubsub.listen()) == make_message("message", "foo", "hello")
-        timer.join()
-        assert send.call_count > 1
-        assert conn._sock is sock
-
-    @skip_if_resp_version(2)
-    def test_listen_waits_for_the_rest_of_a_message(self, pubsub):
-        """
-        A message can arrive in parts, with pauses longer than the interval and
-        the socket timeout. That is no reason to reconnect, which would drop it.
-        """
-        conn = pubsub.connection
-        conn.health_check_interval = 0.1
-        pubsub.push_handler_func = lambda message: message
-        conn._parser.set_pubsub_push_handler(pubsub.push_handler_func)
-        with self._silence(conn) as peer:
-            peer.sendall(b">3\r\n$7\r\nmessage\r\n$3\r\nfoo\r\n$5\r\nhe")
-            timer = threading.Timer(0.5, peer.sendall, (b"llo\r\n",))
-            timer.start()
-            assert next(pubsub.listen()) == make_message("message", "foo", "hello")
-            timer.join()
-
     def test_late_reader_finds_the_reply(self, pubsub):
         """The reply is not overdue if it is waiting in the socket."""
         conn = pubsub.connection
@@ -2054,6 +2041,22 @@ class TestPubSubUnansweredHealthCheck:
         for _ in range(4):
             assert pubsub.get_message() is None
             time.sleep(self.SOCKET_TIMEOUT + 0.1)
+        assert conn._sock is sock
+
+    def test_reply_that_comes_while_the_process_is_busy(self, pubsub):
+        """The process can be stopped between a read and the look at the clock."""
+        conn = pubsub.connection
+        sock = conn._sock
+        can_read = conn.can_read
+
+        def busy_after_the_wait(timeout):
+            if timeout == 0:
+                return can_read(timeout=0)
+            time.sleep(self.SOCKET_TIMEOUT + 0.1)
+            return False
+
+        with mock.patch.object(conn, "can_read", busy_after_the_wait):
+            assert pubsub.get_message(timeout=0.1) is None
         assert conn._sock is sock
 
 

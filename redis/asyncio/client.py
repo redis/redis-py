@@ -1715,45 +1715,46 @@ class PubSub:
         if (
             conn.health_check_interval
             and asyncio.get_running_loop().time() > conn.next_health_check
-            and self._pending_health_check_age(conn) is None
         ):
             await conn.send_command(
                 "PING", self.HEALTH_CHECK_MESSAGE, check_health=False
             )
-            self._health_check_sent_at = asyncio.get_running_loop().time()
+            if self._unanswered_health_check_age(conn) is None:
+                self._health_check_sent_at = asyncio.get_running_loop().time()
 
-    def _pending_health_check_age(self, conn) -> float | None:
+    def _unanswered_health_check_age(self, conn) -> float | None:
         """
-        Return for how many seconds the last health check has been waiting for
-        its reply, or None if there is no reply to wait for.
+        Return the seconds since a health check was sent, or None if something
+        was read after it.
         """
         sent_at = self._health_check_sent_at
-        # Everything read from the connection moves next_health_check ahead
-        if sent_at is None or conn.next_health_check > sent_at:
+        # Everything that is read moves next_health_check ahead
+        if sent_at is None or sent_at < conn.next_health_check:
             return None
         return asyncio.get_running_loop().time() - sent_at
 
     async def _raise_if_health_check_failed(self, conn) -> None:
         """
-        Close the connection and raise TimeoutError if the reply to the last
-        health check is overdue.
+        Close the connection and raise TimeoutError if the reply to a health
+        check is overdue.
 
-        A connection can be dead without any error on its socket, for example
+        A connection can be dead without an error on its socket, for example
         when the server hangs or its machine is gone. The retry layer or, if it
         does not cover timeouts, the next read opens a new connection, and
         on_connect() restores the subscriptions.
         """
-        age = self._pending_health_check_age(conn)
-        if (
-            age is None
-            or age < (conn.socket_timeout or conn.health_check_interval)
-            # The reply can arrive just after the read gave up
-            or await conn.can_read()
-        ):
+        age = self._unanswered_health_check_age(conn)
+        if age is None or age < (conn.socket_timeout or conn.health_check_interval):
             return
+        # The event loop may have been busy, so give the reply a moment to come in.
+        # uvloop may even have sent the health check only now.
+        await asyncio.sleep(0.01)
+        if conn is not self.connection or await conn.can_read():
+            return
+        error = TimeoutError("Timeout waiting for the reply to a health check")
         # nowait: closing a TLS connection waits for the server otherwise
-        await conn.disconnect(nowait=True)
-        raise TimeoutError("Timeout waiting for the reply to a health check")
+        await conn.disconnect(nowait=True, error=error, health_check_failed=True)
+        raise error
 
     def _normalize_keys(self, data: _NormalizeKeysT) -> _NormalizeKeysT:
         """
@@ -1888,12 +1889,7 @@ class PubSub:
         started before any subscription finishes without yielding anything.
         """
         while self.subscribed:
-            # An endless read could neither send a health check nor notice that
-            # the last one was not answered, so read for one interval at most
-            interval = getattr(self.connection, "health_check_interval", 0)
-            response = await self.handle_message(
-                await self.parse_response(block=not interval, timeout=interval)
-            )
+            response = await self.handle_message(await self.parse_response(block=True))
             if response is not None:
                 yield response
 

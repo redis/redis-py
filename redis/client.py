@@ -1691,41 +1691,42 @@ class PubSub:
                 "did you forget to call subscribe() or psubscribe()?"
             )
 
-        if (
-            conn.health_check_interval
-            and time.monotonic() > conn.next_health_check
-            and self._pending_health_check_age(conn) is None
-        ):
+        if conn.health_check_interval and time.monotonic() > conn.next_health_check:
             conn.send_command("PING", self.HEALTH_CHECK_MESSAGE, check_health=False)
             self.health_check_response_counter += 1
-            self._health_check_sent_at = time.monotonic()
+            if self._unanswered_health_check_age(conn) is None:
+                self._health_check_sent_at = time.monotonic()
 
-    def _pending_health_check_age(self, conn) -> float | None:
+    def _unanswered_health_check_age(self, conn) -> float | None:
         """
-        Return for how many seconds the last health check has been waiting for
-        its reply, or None if there is no reply to wait for.
+        Return the seconds since a health check was sent, or None if something
+        was read after it.
         """
         sent_at = self._health_check_sent_at
-        # Everything read from the connection moves next_health_check ahead
-        if sent_at is None or conn.next_health_check > sent_at:
+        # Everything that is read moves next_health_check ahead
+        if sent_at is None or sent_at < conn.next_health_check:
             return None
         return time.monotonic() - sent_at
 
     def _raise_if_health_check_failed(self, conn) -> None:
         """
-        Close the connection and raise TimeoutError if the reply to the last
-        health check is overdue.
+        Close the connection and raise TimeoutError if the reply to a health
+        check is overdue.
 
-        A connection can be dead without any error on its socket, for example
+        A connection can be dead without an error on its socket, for example
         when the server hangs or its machine is gone. The retry layer or, if it
         does not cover timeouts, the next read opens a new connection, and
         on_connect() restores the subscriptions.
         """
-        age = self._pending_health_check_age(conn)
+        age = self._unanswered_health_check_age(conn)
         if age is None or age < (conn.socket_timeout or conn.health_check_interval):
             return
-        conn.disconnect()
-        raise TimeoutError("Timeout waiting for the reply to a health check")
+        # The reply may have arrived while this process was busy
+        if conn.can_read(timeout=0):
+            return
+        error = TimeoutError("Timeout waiting for the reply to a health check")
+        conn.disconnect(error=error, health_check_failed=True)
+        raise error
 
     def _normalize_keys(self, data) -> Dict:
         """
@@ -1872,34 +1873,9 @@ class PubSub:
         started before any subscription finishes without yielding anything.
         """
         while self.subscribed:
-            if not self._wait_for_data():
-                continue
             response = self.handle_message(self.parse_response(block=True))
             if response is not None:
                 yield response
-
-    def _wait_for_data(self) -> bool:
-        """
-        Wait for something to read, for one health check interval at most, and
-        return whether there is something.
-
-        An endless read could neither send a health check nor notice that the
-        last one was not answered. Only the wait for a message has a limit, not
-        the read: a message that arrives in parts may take longer.
-        """
-        conn = self.connection
-        if conn is None or not conn.health_check_interval:
-            return True
-
-        self.check_health()
-
-        def try_wait():
-            if conn.can_read(timeout=conn.health_check_interval):
-                return True
-            self._raise_if_health_check_failed(conn)
-            return False
-
-        return self._execute(conn, try_wait)
 
     def get_message(
         self, ignore_subscribe_messages: bool = False, timeout: float = 0.0

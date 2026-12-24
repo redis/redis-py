@@ -45,7 +45,6 @@ from tests.conftest import (
     get_protocol_version,
     is_redis_enterprise_cluster,
     skip_if_redis_enterprise,
-    skip_if_resp_version,
     skip_if_server_version_lt,
 )
 
@@ -1619,11 +1618,16 @@ class TestPubSubUnansweredHealthCheck:
             p.connection.next_health_check = 0
             yield p
 
-    async def _silence(self, conn):
-        """Move conn to a socket whose other end, returned here, never answers."""
+    async def _use_silent_socket(self, conn):
+        """Give conn a socket whose other end, returned here, never answers."""
         silent, peer = socket.socketpair()
-        conn._writer.close()
         conn._reader, conn._writer = await asyncio.open_connection(sock=silent)
+        return peer
+
+    async def _silence(self, conn):
+        """Move conn to a silent socket and return the other end."""
+        conn._writer.close()
+        peer = await self._use_silent_socket(conn)
         conn._parser.on_connect(conn)
         return peer
 
@@ -1632,10 +1636,34 @@ class TestPubSubUnansweredHealthCheck:
             assert await wait_for_message(pubsub, timeout=5) == make_message(
                 "subscribe", "foo", 1
             )
-            assert peer.recv(65536).count(b"PING") == 1
+            assert b"PING" in peer.recv(65536)
+        # The new connection does not wait for replies to the old one
+        assert pubsub._health_check_sent_at is None
 
         await r.publish("foo", "hello")
         assert await wait_for_message(pubsub) == make_message("message", "foo", "hello")
+
+    async def test_reconnects_if_the_first_attempt_fails(self, pubsub):
+        """The server may still hang when the connection is opened again."""
+        conn = pubsub.connection
+        connect = conn._connect
+        peers = []
+
+        async def first_attempt_fails():
+            if peers:
+                await connect()
+            else:
+                peers.append(await self._use_silent_socket(conn))
+
+        with await self._silence(conn):
+            with mock.patch.object(
+                conn, "_connect", side_effect=first_attempt_fails
+            ) as attempts:
+                assert await wait_for_message(pubsub, timeout=5) == make_message(
+                    "subscribe", "foo", 1
+                )
+        peers[0].close()
+        assert attempts.call_count == 2
 
     async def test_next_get_message_reconnects_if_timeouts_are_not_retried(
         self, pubsub
@@ -1649,50 +1677,6 @@ class TestPubSubUnansweredHealthCheck:
                 await wait_for_message(pubsub, timeout=5)
             assert await wait_for_message(pubsub) == make_message("subscribe", "foo", 1)
 
-    async def test_listen_reconnects(self, pubsub):
-        pubsub.connection.health_check_interval = self.SOCKET_TIMEOUT
-        with await self._silence(pubsub.connection):
-            async with aclosing(pubsub.listen()) as messages:
-                assert await anext(messages) == make_message("subscribe", "foo", 1)
-
-    async def test_listen_checks_health_while_waiting(self, r: redis.Redis, pubsub):
-        """A quiet channel is checked, and the checks are not yielded."""
-        conn = pubsub.connection
-        conn.health_check_interval = 0.1
-        writer = conn._writer
-
-        async def publish_after_delay():
-            await asyncio.sleep(0.5)
-            await r.publish("foo", "hello")
-
-        with mock.patch.object(conn, "send_command", wraps=conn.send_command) as send:
-            task = create_task(publish_after_delay())
-            async with aclosing(pubsub.listen()) as messages:
-                assert await anext(messages) == make_message("message", "foo", "hello")
-        await task
-        assert send.call_count > 1
-        assert conn._writer is writer
-
-    @skip_if_resp_version(2)
-    async def test_listen_waits_for_the_rest_of_a_message(self, pubsub):
-        """
-        A message can arrive in parts, with pauses longer than the interval and
-        the socket timeout. That is no reason to reconnect, which would drop it.
-        """
-
-        async def push_handler(message):
-            return message
-
-        conn = pubsub.connection
-        conn.health_check_interval = 0.1
-        pubsub.push_handler_func = push_handler
-        conn._parser.set_pubsub_push_handler(push_handler)
-        with await self._silence(conn) as peer:
-            peer.sendall(b">3\r\n$7\r\nmessage\r\n$3\r\nfoo\r\n$5\r\nhe")
-            asyncio.get_running_loop().call_later(0.5, peer.sendall, b"llo\r\n")
-            async with aclosing(pubsub.listen()) as messages:
-                assert await anext(messages) == make_message("message", "foo", "hello")
-
     async def test_late_reader_finds_the_reply(self, pubsub):
         """The reply is not overdue if the event loop was busy when it came."""
         conn = pubsub.connection
@@ -1701,6 +1685,19 @@ class TestPubSubUnansweredHealthCheck:
         for _ in range(4):
             assert await pubsub.get_message() is None
             time.sleep(self.SOCKET_TIMEOUT + 0.1)
+        assert conn._writer is writer
+
+    async def test_reply_that_comes_while_the_event_loop_is_busy(self, pubsub):
+        """The event loop can be busy between a read and the look at the clock."""
+        conn = pubsub.connection
+        writer = conn._writer
+
+        async def busy_after_the_wait(**kwargs):
+            await asyncio.sleep(0)  # uvloop sends the health check here
+            time.sleep(self.SOCKET_TIMEOUT + 0.1)
+
+        with mock.patch.object(conn, "read_response", busy_after_the_wait):
+            assert await pubsub.get_message(timeout=0.1) is None
         assert conn._writer is writer
 
 
