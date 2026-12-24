@@ -1724,6 +1724,33 @@ class TestPubSubUnansweredHealthCheck:
             assert await pubsub.get_message(timeout=0.1) is None
         assert conn._writer is writer
 
+    @pytest.mark.parametrize("action", ["aclose", "reconnect", "read"])
+    async def test_another_task_uses_the_connection(self, pubsub, action):
+        """It can happen while the reader gives the reply a last chance."""
+        conn = pubsub.connection
+        pool = pubsub.connection_pool
+        writers = []
+
+        async def act_meanwhile(delay):
+            if action == "aclose":
+                await pubsub.aclose()
+                assert await pool.get_connection() is conn
+            elif action == "reconnect":
+                await conn.disconnect()
+                await conn.connect()
+            else:
+                peer.send(b"$5\r\nreply\r\n")
+                assert await conn.read_response()
+            writers.append(conn._writer)
+
+        with (
+            await self._silence(conn) as peer,
+            mock.patch.object(asyncio, "sleep", act_meanwhile),
+        ):
+            timeout = self.SOCKET_TIMEOUT + 0.1
+            assert await pubsub.get_message(timeout=timeout) is None
+        assert writers == [conn._writer]
+
 
 @pytest.mark.onlynoncluster
 class TestPubSubTimeouts:

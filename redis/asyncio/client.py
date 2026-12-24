@@ -1736,6 +1736,12 @@ class PubSub:
             return None
         return asyncio.get_running_loop().time() - sent_at
 
+    def _health_check_overdue(self, conn) -> bool:
+        age = self._unanswered_health_check_age(conn)
+        return age is not None and age >= (
+            conn.socket_timeout or conn.health_check_interval
+        )
+
     async def _disconnect_if_health_check_failed(self, conn) -> None:
         """
         Close the connection if the reply to a health check is overdue.
@@ -1744,13 +1750,17 @@ class PubSub:
         when the server hangs or its machine is gone. The next read opens a new
         connection, and on_connect() restores the subscriptions.
         """
-        age = self._unanswered_health_check_age(conn)
-        if age is None or age < (conn.socket_timeout or conn.health_check_interval):
+        if not self._health_check_overdue(conn):
             return
+        writer = conn._writer
         # The event loop may have been busy, so give the reply a moment to come in.
         # uvloop may even have sent the health check only now.
         await asyncio.sleep(0.01)
-        if conn is not self.connection or await conn.can_read():
+        # Another task may have closed or replaced the connection meanwhile, or
+        # read the reply
+        if conn._writer is not writer or not self._health_check_overdue(conn):
+            return
+        if await conn.can_read():
             return
         error = TimeoutError("Timeout waiting for the reply to a health check")
         # nowait: closing a TLS connection waits for the server otherwise

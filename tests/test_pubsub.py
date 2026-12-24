@@ -2086,6 +2086,39 @@ class TestPubSubUnansweredHealthCheck:
             assert pubsub.get_message(timeout=0.1) is None
         assert conn._sock is sock
 
+    @pytest.mark.parametrize("action", ["close", "reconnect", "read"])
+    def test_another_thread_uses_the_connection(self, pubsub, action):
+        """It can happen right after the reader has looked at the clock."""
+        conn = pubsub.connection
+        pool = pubsub.connection_pool
+        unanswered_age = pubsub._unanswered_health_check_age
+        sockets = []
+
+        def act_after_the_look(conn):
+            age = unanswered_age(conn)
+            if age is not None and age >= self.SOCKET_TIMEOUT and not sockets:
+                if action == "close":
+                    pubsub.close()
+                    assert pool.get_connection() is conn
+                elif action == "reconnect":
+                    conn.disconnect()
+                    conn.connect()
+                    assert conn.read_response(push_request=True)
+                else:
+                    peer.send(b"$5\r\nreply\r\n")
+                    assert conn.read_response()
+                sockets.append(conn._sock)
+            return age
+
+        with (
+            self._silence(conn) as peer,
+            mock.patch.object(
+                pubsub, "_unanswered_health_check_age", act_after_the_look
+            ),
+        ):
+            assert pubsub.get_message(timeout=self.SOCKET_TIMEOUT + 0.1) is None
+        assert sockets == [conn._sock]
+
 
 class TestPubSubTimeouts:
     def test_get_message_with_timeout_returns_none(self, r):
