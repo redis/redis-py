@@ -51,6 +51,7 @@ from tests.conftest import (
     skip_if_resp_version,
     skip_if_server_version_lt,
 )
+from tests.test_pubsub import wait_for_message
 
 # A record for a command a resolver must report as ineligible, used to prove that eligibility
 # comes from the resolver the config holds rather than from the config itself.
@@ -1523,6 +1524,97 @@ class TestCache:
         assert reply[1] == b"job"
         assert r.get_cache().size == 0
 
+    @pytest.mark.parametrize("r", [{"cache_config": CacheConfig()}], indirect=True)
+    def test_a_subscriber_loses_no_message_to_its_own_commands(self, r, r2):
+        """
+        A command sent on a cached connection first reads the invalidations that arrived
+        on it. On the connection of a subscriber that would drop its messages.
+        """
+        with r.pubsub(ignore_subscribe_messages=True) as pubsub:
+            pubsub.subscribe("cache:news")
+            assert wait_for_message(pubsub) is None
+            for number in range(3):
+                assert r2.publish("cache:news", number) == 1
+            assert pubsub.connection.can_read(timeout=1)
+
+            pubsub.subscribe("cache:sport")
+
+            messages = [wait_for_message(pubsub) for _ in range(3)]
+            assert [message["data"] for message in messages] == [b"0", b"1", b"2"]
+
+    @pytest.mark.parametrize(
+        "r",
+        [{"cache_config": CacheConfig(), "kwargs": {"health_check_interval": 60}}],
+        indirect=True,
+    )
+    def test_a_subscriber_loses_no_message_to_its_health_check(self, r, r2):
+        with r.pubsub(ignore_subscribe_messages=True) as pubsub:
+            pubsub.subscribe("cache:news")
+            assert wait_for_message(pubsub) is None
+            assert r2.publish("cache:news", "hello") == 1
+            assert pubsub.connection.can_read(timeout=1)
+
+            # The next read sends the PING
+            pubsub.connection._conn.next_health_check = 0
+
+            assert wait_for_message(pubsub)["data"] == b"hello"
+            assert pubsub.health_check_response_counter == 1
+
+    @pytest.mark.parametrize("r", [{"cache_config": CacheConfig()}], indirect=True)
+    def test_a_subscriber_loses_no_message_to_a_cache_hit(self, r, r2):
+        """
+        A cache hit first reads the invalidations of the connection that cached the
+        entry. That connection may belong to a subscriber by now.
+        """
+        r2.set("cache:key", "value")
+        assert r.get("cache:key") == b"value"
+        assert r.get_cache().size == 1
+
+        with r.pubsub(ignore_subscribe_messages=True) as pubsub:
+            # The pool has only the connection that cached the entry
+            pubsub.subscribe("cache:news")
+            assert wait_for_message(pubsub) is None
+            assert r2.publish("cache:news", "hello") == 1
+            assert pubsub.connection.can_read(timeout=1)
+
+            assert r.get("cache:key") == b"value"
+
+            assert wait_for_message(pubsub)["data"] == b"hello"
+            # It is cached again, by a connection that can be drained
+            r2.set("cache:key", "other")
+            assert r.get("cache:key") == b"other"
+
+    @pytest.mark.parametrize("r", [{"cache_config": CacheConfig()}], indirect=True)
+    def test_the_connection_of_a_closed_subscriber_caches_again(self, r, r2):
+        r2.set("cache:key", "value")
+        with r.pubsub() as pubsub:
+            pubsub.subscribe("cache:news")
+            connection = pubsub.connection
+
+        assert r.get("cache:key") == b"value"
+        (entry,) = r.get_cache().collection.values()
+        assert entry.connection_ref is connection._conn
+
+        # Taken from the pool, so that the next read has to drain it from another one
+        assert r.connection_pool.get_connection() is connection
+        try:
+            r2.set("cache:key", "other")
+            assert connection.can_read(timeout=1)
+            assert r.get("cache:key") == b"other"
+        finally:
+            r.connection_pool.release(connection)
+
+    @pytest.mark.parametrize("r", [{"cache_config": CacheConfig()}], indirect=True)
+    def test_a_subscriber_can_have_a_push_handler(self, r, r2):
+        messages = []
+        with r.pubsub(push_handler_func=messages.append) as pubsub:
+            pubsub.subscribe("cache:news")
+            assert wait_for_message(pubsub) is None
+            assert r2.publish("cache:news", "hello") == 1
+            assert wait_for_message(pubsub) is None
+
+        assert messages[-1] == [b"message", b"cache:news", b"hello"]
+
 
 @pytest.mark.onlycluster
 @skip_if_resp_version(2)
@@ -1765,6 +1857,19 @@ class TestClusterCache:
         assert primaries, "no primaries to check"
         for node in primaries:
             assert tracking_flags(node.redis_connection) == expected_flags, node.name
+
+    @pytest.mark.parametrize("r", [{"cache_config": CacheConfig()}], indirect=True)
+    @pytest.mark.onlycluster
+    def test_a_subscriber_loses_no_message_to_its_own_commands(self, r):
+        with r.pubsub(ignore_subscribe_messages=True) as pubsub:
+            pubsub.subscribe("cache:news")
+            assert wait_for_message(pubsub) is None
+            r.publish("cache:news", "hello")
+            assert pubsub.connection.can_read(timeout=1)
+
+            pubsub.subscribe("cache:sport")
+
+            assert wait_for_message(pubsub)["data"] == b"hello"
 
     @pytest.mark.parametrize(
         "r",
