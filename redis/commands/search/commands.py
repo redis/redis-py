@@ -192,11 +192,46 @@ class SearchCommands:
             self._parse_hybrid_search_resp3_unified
         )
 
+    def _get_pipeline_callbacks(self):
+        """Return the module callbacks for the pipeline that runs the commands."""
+        # Pipeline post-processing matches the pre-migration behavior:
+        # legacy mode returns raw pipeline responses like v8.0.0b1.  The
+        # default connection now uses RESP3 on the wire, so it gets a small
+        # adapter for the old raw RESP2 pipeline shape; explicit RESP3 keeps
+        # the previous native shape, with HYBRID's experimental normalizer.
+        # Only ``legacy_responses=False`` registers the unified parsers that
+        # post-process every response.
+        protocol = get_protocol_version(self.client)
+        if get_legacy_responses(self.client):
+            if protocol is None:
+                cmd_callbacks = self._RESP3_TO_RESP2_LEGACY_PIPELINE_CALLBACKS
+            elif check_protocol_version(protocol, 3):
+                cmd_callbacks = self._RESP3_MODULE_CALLBACKS
+            else:
+                cmd_callbacks = self._RESP2_LEGACY_PIPELINE_CALLBACKS
+        else:
+            if check_protocol_version(protocol, 3):
+                cmd_callbacks = self._RESP3_UNIFIED_MODULE_CALLBACKS
+            else:
+                cmd_callbacks = self._RESP2_UNIFIED_MODULE_CALLBACKS
+        cmd_callbacks = dict(cmd_callbacks)
+        # ``FT.CURSOR`` shares the AGGREGATE parser but isn't in the maps.
+        agg_cb = cmd_callbacks.get(AGGREGATE_CMD)
+        if agg_cb is not None:
+            cmd_callbacks[CURSOR_CMD] = agg_cb
+        return cmd_callbacks
+
     def _parse_results(self, cmd, res, **kwargs):
         if cmd in self._QUERY_REQUIRED_CMDS and "query" not in kwargs:
             return res
         protocol = get_protocol_version(self.client)
         legacy = get_legacy_responses(self.client)
+        if (
+            isinstance(self.client, _PIPELINE_TYPES)
+            and cmd in self.client.response_callbacks
+        ):
+            # Between WATCH and MULTI the pipeline has already parsed the reply.
+            return res
         if legacy:
             if protocol in (3, "3"):
                 if cmd == PROFILE_CMD:
@@ -233,6 +268,8 @@ class SearchCommands:
 
     def _pipeline_parse_search_resp3_to_legacy(self, res, **kwargs):
         """Convert RESP3 FT.SEARCH pipeline output to raw RESP2 pipeline shape."""
+        if self.client.watching and not self.client.explicit_transaction:
+            return self._parse_search_resp3(res, **kwargs)
         query = kwargs.get("query")
         if query is None or not isinstance(res, dict):
             return res
@@ -254,6 +291,8 @@ class SearchCommands:
 
     def _pipeline_parse_hybrid_search_resp3_to_legacy(self, res, **kwargs):
         """Convert RESP3 FT.HYBRID pipeline output to raw RESP2 pipeline shape."""
+        if self.client.watching and not self.client.explicit_transaction:
+            return self._parse_hybrid_search_resp3(res, **kwargs)
         if not isinstance(res, dict):
             return res
         res = {str_if_bytes(key): value for key, value in res.items()}
@@ -504,6 +543,9 @@ class SearchCommands:
     def _parse_config_get_unified(self, res, **kwargs):
         if not res:
             return {}
+        if not isinstance(res, list):
+            # FT.CONFIG SET shares this pipeline callback and replies with OK.
+            return res
         return {str_if_bytes(kvs[0]): str_if_bytes(kvs[1]) for kvs in res}
 
     def _parse_syndump_unified(self, res, **kwargs):
@@ -1000,6 +1042,9 @@ class SearchCommands:
         """Parse RESP3 FT.CONFIG GET response, normalising bytes to strings."""
         if not res:
             return {}
+        if not isinstance(res, dict):
+            # FT.CONFIG SET shares this pipeline callback and replies with OK.
+            return res
         return {str_if_bytes(k): str_if_bytes(v) for k, v in res.items()}
 
     def _parse_config_get_resp3_to_legacy(self, res, **kwargs):
@@ -1391,7 +1436,7 @@ class SearchCommands:
         # embeddings), so always request raw bytes from the wire and let the
         # search-layer parsers decode per-field.  Mirrors ``hybrid_search``.
         options = {NEVER_DECODE: True}
-        if isinstance(self, Pipeline):
+        if isinstance(self.client, _PIPELINE_TYPES):
             options["query"] = query
             options["duration"] = 0
 
@@ -1533,7 +1578,7 @@ class SearchCommands:
         cmd += self.get_params_args(query_params)
 
         options = {}
-        if isinstance(self, Pipeline):
+        if isinstance(self.client, _PIPELINE_TYPES):
             options["query"] = query
             options["has_cursor"] = has_cursor
         raw = self.execute_command(*cmd, **options)
@@ -1616,7 +1661,7 @@ class SearchCommands:
         cmd = self._mk_profile_args(query, limited, query_params)
 
         options = {}
-        if isinstance(self, Pipeline):
+        if isinstance(self.client, _PIPELINE_TYPES):
             options["query"] = query
             options["duration"] = 0
         res = self.execute_command(*cmd, **options)
@@ -2069,7 +2114,7 @@ class AsyncSearchCommands(SearchCommands):
         # embeddings), so always request raw bytes from the wire and let the
         # search-layer parsers decode per-field.  Mirrors ``hybrid_search``.
         options = {NEVER_DECODE: True}
-        if isinstance(self, Pipeline):
+        if isinstance(self.client, _PIPELINE_TYPES):
             options["query"] = query
             options["duration"] = 0
 
@@ -2196,7 +2241,7 @@ class AsyncSearchCommands(SearchCommands):
         cmd += self.get_params_args(query_params)
 
         options = {}
-        if isinstance(self, Pipeline):
+        if isinstance(self.client, _PIPELINE_TYPES):
             options["query"] = query
             options["has_cursor"] = has_cursor
         raw = await self.execute_command(*cmd, **options)

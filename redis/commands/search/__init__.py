@@ -3,11 +3,8 @@ from typing import Literal
 from redis.client import Pipeline as RedisPipeline
 
 from ...asyncio.client import Pipeline as AsyncioPipeline
-from ...utils import check_protocol_version
-from ..helpers import get_legacy_responses, get_protocol_version
 from .commands import (
-    AGGREGATE_CMD,
-    CURSOR_CMD,
+    _PIPELINE_TYPES,
     AsyncSearchCommands,
     SearchCommands,
 )
@@ -98,6 +95,15 @@ class Search(SearchCommands):
         self.execute_command = client.execute_command
         self._pipeline = client.pipeline
         self._init_module_callbacks()
+        if (
+            isinstance(client, _PIPELINE_TYPES)
+            and not isinstance(client, Pipeline)
+            and not getattr(client, "_search_callbacks_registered", False)
+        ):
+            # Core pipelines initially share their parent's callback table.
+            client.response_callbacks = client.response_callbacks.copy()
+            client.response_callbacks.update(self._get_pipeline_callbacks())
+            client._search_callbacks_registered = True
 
     def pipeline(self, transaction=True, shard_hint=None):
         """Creates a pipeline for the SEARCH module, that can be used for executing
@@ -186,32 +192,7 @@ class Pipeline(SearchCommands, RedisPipeline):
         self._register_module_callbacks()
 
     def _register_module_callbacks(self):
-        # Pipeline post-processing matches the pre-migration behavior:
-        # legacy mode returns raw pipeline responses like v8.0.0b1.  The
-        # default connection now uses RESP3 on the wire, so it gets a small
-        # adapter for the old raw RESP2 pipeline shape; explicit RESP3 keeps
-        # the previous native shape, with HYBRID's experimental normalizer.
-        # Only ``legacy_responses=False`` registers the unified parsers that
-        # post-process every response.
-        protocol = get_protocol_version(self)
-        if get_legacy_responses(self):
-            if protocol is None:
-                cmd_callbacks = self._RESP3_TO_RESP2_LEGACY_PIPELINE_CALLBACKS
-            elif check_protocol_version(protocol, 3):
-                cmd_callbacks = self._RESP3_MODULE_CALLBACKS
-            else:
-                cmd_callbacks = self._RESP2_LEGACY_PIPELINE_CALLBACKS
-        else:
-            if check_protocol_version(protocol, 3):
-                cmd_callbacks = self._RESP3_UNIFIED_MODULE_CALLBACKS
-            else:
-                cmd_callbacks = self._RESP2_UNIFIED_MODULE_CALLBACKS
-        for cmd, cb in cmd_callbacks.items():
-            self.response_callbacks[cmd] = cb
-        # ``FT.CURSOR`` shares the AGGREGATE parser but isn't in the maps.
-        agg_cb = cmd_callbacks.get(AGGREGATE_CMD)
-        if agg_cb is not None:
-            self.response_callbacks[CURSOR_CMD] = agg_cb
+        self.response_callbacks.update(self._get_pipeline_callbacks())
 
     @property
     def client(self):
