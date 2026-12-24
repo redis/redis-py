@@ -151,10 +151,14 @@ class _TimeSeriesBase(TimeSeriesCommands):
                 startup_nodes=self.client.nodes_manager.startup_nodes,
                 result_callbacks=self.client.result_callbacks,
                 cluster_response_callbacks=self.client.cluster_response_callbacks,
-                cluster_error_retry_attempts=self.client.retry.get_retries(),
                 read_from_replicas=self.client.read_from_replicas,
+                load_balancing_strategy=self.client.load_balancing_strategy,
                 reinitialize_steps=self.client.reinitialize_steps,
+                retry=self.client.retry,
                 lock=self.client._lock,
+                policy_resolver=self.client._policy_resolver,
+                metadata_resolver=self.client._metadata_resolver,
+                event_dispatcher=self.client._event_dispatcher,
             )
 
         else:
