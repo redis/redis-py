@@ -1310,6 +1310,34 @@ class TestAuthErrorKeepsTheSocket:
         finally:
             await client.aclose()
 
+    async def test_pubsub_recovers_from_an_auth_error_on_reconnect(
+        self, request, r, user, connects
+    ):
+        client = self._client(request, username=user, password="secret")
+        p = client.pubsub()
+        try:
+            await p.subscribe("auth-error-channel")
+            message = await p.get_message(timeout=1)
+            assert message["type"] == "subscribe"
+
+            await r.acl_setuser(user, enabled=True, passwords=["-secret"])
+            await r.client_kill_filter(user=user)
+            # Every read tries to log in again, instead of waiting for messages
+            # that cannot come
+            for _ in range(2):
+                with pytest.raises(AuthenticationError):
+                    await p.get_message(timeout=1)
+
+            await r.acl_setuser(user, enabled=True, passwords=["+secret"])
+            message = await p.get_message(timeout=1)
+            assert message["type"] == "subscribe"
+            assert (await r.pubsub_numsub("auth-error-channel"))[0][1] == 1
+            # One connection before the auth error, and one after it
+            assert len(connects) == 2
+        finally:
+            await p.aclose()
+            await client.aclose()
+
     async def test_rejected_pubsub_auth_ends_the_subscriptions(self, request, r, user):
         client = self._client(request, username=user, password="secret", protocol=3)
         p = client.pubsub()
