@@ -1633,8 +1633,6 @@ class TestPubSubUnansweredHealthCheck:
         return peer
 
     async def test_get_message_reconnects(self, r: redis.Redis, pubsub):
-        # On RESP2 the handshake then reads nothing that could count as a reply
-        pubsub.connection.driver_info = None
         with await self._silence(pubsub.connection) as peer:
             assert await wait_for_message(pubsub, timeout=5) == make_message(
                 "subscribe", "foo", 1
@@ -1644,18 +1642,21 @@ class TestPubSubUnansweredHealthCheck:
         await r.publish("foo", "hello")
         assert await wait_for_message(pubsub) == make_message("message", "foo", "hello")
 
-    @pytest.mark.parametrize("use_connect_func", [False, True])
-    async def test_reconnects_if_the_first_attempt_fails(
-        self, pubsub, use_connect_func
-    ):
+    @pytest.mark.parametrize(
+        "attributes",
+        [
+            {},
+            {"redis_connect_func": redis.Connection.on_connect},
+            # On RESP2 the handshake then reads no reply
+            {"driver_info": None},
+        ],
+        ids=["default", "connect_func", "no_driver_info"],
+    )
+    async def test_reconnects_if_the_first_attempt_fails(self, pubsub, attributes):
         """The server may still hang when the connection is opened again."""
-
-        async def connect_func(conn):
-            await conn.on_connect()
-
         conn = pubsub.connection
-        if use_connect_func:
-            conn.redis_connect_func = connect_func
+        for name, value in attributes.items():
+            setattr(conn, name, value)
         connect = conn._connect
         peers = []
 
@@ -1665,6 +1666,7 @@ class TestPubSubUnansweredHealthCheck:
             else:
                 peers.append(await self._use_silent_socket(conn))
 
+        start = time.monotonic()
         with await self._silence(conn):
             with mock.patch.object(
                 conn, "_connect", side_effect=first_attempt_fails
@@ -1674,6 +1676,8 @@ class TestPubSubUnansweredHealthCheck:
                 )
         peers[0].close()
         assert attempts.call_count == 2
+        # The health check of the old connection did not count for the new one
+        assert time.monotonic() - start >= 2 * self.SOCKET_TIMEOUT
 
     async def test_reconnects_without_retries(self, pubsub):
         """Clients from from_url() have no retries. They need none for this."""
