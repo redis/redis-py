@@ -345,7 +345,7 @@ class Sentinel(AsyncSentinelCommands):
                 f"{sentinel.connection_pool.connection_kwargs['port']}"
             )
         return (
-            f"<{self.__class__}.{self.__class__.__name__}"
+            f"<{self.__class__.__module__}.{self.__class__.__name__}"
             f"(sentinels=[{','.join(sentinel_addresses)}])>"
         )
 

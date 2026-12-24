@@ -711,3 +711,11 @@ def test_re_auth_disconnects_a_connection_to_a_replaced_master(master_changed):
 
     assert connection.disconnect.call_count == (1 if master_changed else 0)
     assert pool._available_connections == [connection]
+
+
+def test_repr_shows_class_path_and_sentinel_addresses():
+    sentinel = Sentinel([("foo", 26379), ("bar", 26380)])
+
+    assert (
+        repr(sentinel) == "<redis.sentinel.Sentinel(sentinels=[foo:26379,bar:26380])>"
+    )
