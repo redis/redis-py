@@ -891,7 +891,7 @@ def parse_xclaim(response, **options):
 
 def parse_xautoclaim(response, **options):
     if options.get("parse_justid", False):
-        return response[1]
+        return response if options.get("full_reply", False) else response[1]
     response[1] = parse_stream_list(response[1])
     return response
 

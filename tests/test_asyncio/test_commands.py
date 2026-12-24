@@ -6215,6 +6215,81 @@ class TestRedisCommands:
         await r.xadd(stream, {"foo": "bar"}, maxlen=2, approximate=False)
         assert await r.xlen(stream) == 2
 
+    @skip_if_server_version_lt("7.0.0")
+    async def test_xautoclaim_justid_full_reply(self, r: redis.Redis):
+        stream = "stream"
+        group = "group"
+        message_ids = [await r.xadd(stream, {"i": i}) for i in range(3)]
+        await r.xgroup_create(stream, group, 0)
+        await r.xreadgroup(group, "consumer1", streams={stream: ">"})
+        # only the last message is idle for long enough to be claimed
+        await r.xclaim(
+            stream, group, "consumer1", 0, [message_ids[2]], idle=600000, justid=True
+        )
+        args = (stream, group, "consumer2", 300000)
+
+        assert await r.xautoclaim(*args, justid=True, full_reply=True) == [
+            b"0-0",
+            [message_ids[2]],
+            [],
+        ]
+
+        # the default reply is still the list of claimed ids
+        assert await r.xautoclaim(*args[:3], 0, justid=True) == message_ids
+
+        # without justid the reply is always complete
+        assert await r.xautoclaim(*args, full_reply=True) == [b"0-0", [], []]
+
+    @skip_if_server_version_lt("7.0.0")
+    async def test_xautoclaim_justid_full_reply_empty_page(self, r: redis.Redis):
+        stream = "stream"
+        group = "group"
+        message_ids = [await r.xadd(stream, {"i": i}) for i in range(11)]
+        await r.xgroup_create(stream, group, 0)
+        await r.xreadgroup(group, "consumer1", streams={stream: ">"})
+        await r.xclaim(
+            stream, group, "consumer1", 0, [message_ids[10]], idle=600000, justid=True
+        )
+        args = (stream, group, "consumer2", 300000)
+
+        # COUNT 1 examines at most 10 entries, none of which can be claimed, and
+        # the cursor shows that the scan is not complete
+        cursor, claimed, deleted = await r.xautoclaim(
+            *args, count=1, justid=True, full_reply=True
+        )
+        assert (cursor, claimed, deleted) == (message_ids[10], [], [])
+
+        assert await r.xautoclaim(
+            *args, start_id=cursor, count=1, justid=True, full_reply=True
+        ) == [b"0-0", [message_ids[10]], []]
+
+    @skip_if_server_version_lt("7.0.0")
+    async def test_xautoclaim_justid_full_reply_deleted_ids(self, r: redis.Redis):
+        stream = "stream"
+        group = "group"
+        message_id1 = await r.xadd(stream, {"john": "wick"})
+        message_id2 = await r.xadd(stream, {"johny": "deff"})
+        await r.xgroup_create(stream, group, 0)
+        await r.xreadgroup(group, "consumer1", streams={stream: ">"})
+        await r.xdel(stream, message_id1)
+
+        assert await r.xautoclaim(
+            stream, group, "consumer2", 0, justid=True, full_reply=True
+        ) == [b"0-0", [message_id2], [message_id1]]
+
+    @skip_if_server_version_lt("7.0.0")
+    async def test_xautoclaim_justid_full_reply_pipeline(self, r: redis.Redis):
+        stream = "stream"
+        group = "group"
+        message_id = await r.xadd(stream, {"john": "wick"})
+        await r.xgroup_create(stream, group, 0)
+        await r.xreadgroup(group, "consumer1", streams={stream: ">"})
+
+        pipe = r.pipeline()
+        pipe.xautoclaim(stream, group, "consumer2", 0, justid=True)
+        pipe.xautoclaim(stream, group, "consumer2", 0, justid=True, full_reply=True)
+        assert await pipe.execute() == [[message_id], [b"0-0", [message_id], []]]
+
     @skip_if_server_version_lt("6.2.0")
     async def test_xautoclaim_negative(self, r: redis.Redis):
         stream = "stream"
