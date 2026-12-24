@@ -1114,3 +1114,188 @@ class TestOCSPCertificateBinding:
         assert "//" in request and "+" in request
         loaded = ocsp.load_der_ocsp_request(base64.b64decode(request))
         assert loaded.serial_number == cert.serial_number
+
+    @staticmethod
+    def _make_key(key_type):
+        from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+
+        if key_type == "rsa":
+            return rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        if key_type == "ed25519":
+            return ed25519.Ed25519PrivateKey.generate()
+        return ec.generate_private_key(ec.SECP256R1())
+
+    @classmethod
+    def _make_typed_certificate(
+        cls, common_name, serial, key_type="ec", signing_key=None, ca=False, eku=None
+    ):
+        pytest.importorskip("cryptography")
+
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        from cryptography.x509.oid import NameOID
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        key = cls._make_key(key_type)
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(
+                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, common_name)])
+            )
+            .issuer_name(
+                x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "Test CA")])
+            )
+            .public_key(key.public_key())
+            .serial_number(serial)
+            .not_valid_before(now - datetime.timedelta(days=1))
+            .not_valid_after(now + datetime.timedelta(days=365))
+        )
+        if ca:
+            builder = builder.add_extension(
+                x509.BasicConstraints(ca=True, path_length=None), critical=True
+            )
+        if eku is not None:
+            builder = builder.add_extension(x509.ExtendedKeyUsage(eku), critical=False)
+        signer_key = signing_key or key
+        sign_algo = (
+            None
+            if isinstance(signer_key, ed25519.Ed25519PrivateKey)
+            else hashes.SHA256()
+        )
+        return builder.sign(signer_key, sign_algo), key
+
+    @staticmethod
+    def _good_by_key_response(ca, ca_key, target, responder=None):
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import ed25519
+        from cryptography.x509 import ocsp
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        signer, signer_key = responder or (ca, ca_key)
+        builder = (
+            ocsp.OCSPResponseBuilder()
+            .add_response(
+                cert=target,
+                issuer=ca,
+                algorithm=hashes.SHA256(),
+                cert_status=ocsp.OCSPCertStatus.GOOD,
+                this_update=now - datetime.timedelta(hours=1),
+                next_update=now + datetime.timedelta(hours=1),
+                revocation_time=None,
+                revocation_reason=None,
+            )
+            .responder_id(ocsp.OCSPResponderEncoding.HASH, signer)
+        )
+        if responder is not None:
+            builder = builder.certificates([signer])
+        sign_algo = (
+            None
+            if isinstance(signer_key, ed25519.Ed25519PrivateKey)
+            else hashes.SHA256()
+        )
+        return builder.sign(signer_key, sign_algo).public_bytes(
+            serialization.Encoding.DER
+        )
+
+    @pytest.mark.parametrize("key_type", ["ec", "rsa", "ed25519"])
+    def test_check_certificate_accepts_direct_by_key_responder(self, key_type):
+        # RFC 6960 §4.2.1 defines ResponderID.byKey as the SHA-1 hash of the
+        # responder's public key regardless of the CertID hash algorithm. A
+        # SHA-256 CertID (as sent by OCSPVerifier.build_certificate_url) signed
+        # directly by the CA using byKey must still match the issuer certificate.
+        from redis.ocsp import _check_certificate
+
+        ca, ca_key = self._make_typed_certificate(
+            "Test CA", 1, key_type=key_type, ca=True
+        )
+        cert, _ = self._make_typed_certificate("node", 111, signing_key=ca_key)
+        response = self._good_by_key_response(ca, ca_key, cert)
+
+        assert _check_certificate(ca, cert, response) is True
+
+    @pytest.mark.parametrize("key_type", ["ec", "rsa", "ed25519"])
+    def test_check_certificate_accepts_delegated_by_key_responder(self, key_type):
+        from cryptography.x509.oid import ExtendedKeyUsageOID
+
+        from redis.ocsp import _check_certificate
+
+        ca, ca_key = self._make_typed_certificate("Test CA", 1, ca=True)
+        cert, _ = self._make_typed_certificate("node", 111, signing_key=ca_key)
+        responder = self._make_typed_certificate(
+            "Test OCSP",
+            5,
+            key_type=key_type,
+            signing_key=ca_key,
+            eku=[ExtendedKeyUsageOID.OCSP_SIGNING],
+        )
+        response = self._good_by_key_response(ca, ca_key, cert, responder=responder)
+
+        assert _check_certificate(ca, cert, response) is True
+
+    def test_check_certificate_rejects_delegated_responder_without_eku(self):
+        # A delegated responder certificate with no ExtendedKeyUsage extension
+        # must fail with ConnectionError rather than leaking ExtensionNotFound.
+        from redis.ocsp import _check_certificate
+
+        now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+        ca, ca_key = self._make_certificate("Test CA", 1, ca=True)
+        cert, _ = self._make_certificate("node", 111, signing_key=ca_key)
+        responder = self._make_certificate(
+            "No EKU Responder", 5, signing_key=ca_key, ocsp_signing=False
+        )
+        response = self._good_response(
+            ca,
+            ca_key,
+            cert,
+            now - datetime.timedelta(days=1),
+            now + datetime.timedelta(days=1),
+            responder=responder,
+        )
+
+        with pytest.raises(ConnectionError) as e:
+            _check_certificate(ca, cert, response)
+        assert "not authorized for ocsp signing" in str(e.value)
+
+    def test_check_certificate_rejects_delegated_responder_without_ocsp_signing_eku(
+        self,
+    ):
+        from cryptography.x509.oid import ExtendedKeyUsageOID
+
+        from redis.ocsp import _check_certificate
+
+        ca, ca_key = self._make_typed_certificate("Test CA", 1, ca=True)
+        cert, _ = self._make_typed_certificate("node", 111, signing_key=ca_key)
+        responder = self._make_typed_certificate(
+            "Wrong EKU Responder",
+            6,
+            signing_key=ca_key,
+            eku=[ExtendedKeyUsageOID.SERVER_AUTH],
+        )
+        response = self._good_by_key_response(ca, ca_key, cert, responder=responder)
+
+        with pytest.raises(ConnectionError) as e:
+            _check_certificate(ca, cert, response)
+        assert "not authorized for ocsp signing" in str(e.value)
+
+    def test_check_certificate_by_key_fips_sha1_policy(self, monkeypatch):
+        # Under a FIPS OpenSSL provider that rejects security-default SHA-1,
+        # computing ResponderID.byKey hashes must pass usedforsecurity=False.
+        import hashlib
+
+        from redis.ocsp import _check_certificate
+
+        ca, ca_key = self._make_typed_certificate("Test CA", 1, key_type="rsa", ca=True)
+        cert, _ = self._make_typed_certificate("node", 111, signing_key=ca_key)
+        response = self._good_by_key_response(ca, ca_key, cert)
+
+        real_sha1 = hashlib.sha1
+
+        def fips_sha1(data=b"", *, usedforsecurity=True):
+            if usedforsecurity:
+                raise ValueError("[digital envelope routines] unsupported")
+            return real_sha1(data, usedforsecurity=False)
+
+        monkeypatch.setattr(hashlib, "sha1", fips_sha1)
+
+        assert _check_certificate(ca, cert, response) is True

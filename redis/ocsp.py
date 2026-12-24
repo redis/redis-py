@@ -1,5 +1,6 @@
 import base64
 import datetime
+import hashlib
 import ssl
 from urllib.parse import quote, urlparse
 
@@ -8,12 +9,11 @@ import requests
 from cryptography import hazmat, x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat import backends
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.dsa import DSAPublicKey
 from cryptography.hazmat.primitives.asymmetric.ec import ECDSA, EllipticCurvePublicKey
 from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-from cryptography.hazmat.primitives.hashes import SHA1, Hash
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from cryptography.x509 import ocsp
 
 from redis.exceptions import AuthorizationError, ConnectionError
@@ -97,14 +97,18 @@ def _check_certificate(issuer_cert, cert, ocsp_bytes, validate=True):
         raise ConnectionError("ocsp certificate has invalid update - in the past")
 
     responder_name = ocsp_response.responder_name
-    issuer_hash = ocsp_response.issuer_key_hash
     responder_hash = ocsp_response.responder_key_hash
 
     cert_to_validate = issuer_cert
+    # Per RFC 6960 §4.2.1, ResponderID.byKey is always the SHA-1 hash of the
+    # responder's public key, regardless of the CertID hash algorithm (which
+    # OCSPVerifier sets to SHA-256). Compare against the issuer certificate's
+    # SHA-1 key hash rather than ocsp_response.issuer_key_hash.
     if (
         responder_name is not None
         and responder_name == issuer_cert.subject
-        or responder_hash == issuer_hash
+        or responder_hash is not None
+        and responder_hash == _get_pubkey_hash(issuer_cert)
     ):
         cert_to_validate = issuer_cert
     else:
@@ -118,8 +122,13 @@ def _check_certificate(issuer_cert, cert, ocsp_bytes, validate=True):
         except IndexError:
             raise ConnectionError("no certificates found for the responder")
 
-        ext = responder_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
-        if ext is None or x509.oid.ExtendedKeyUsageOID.OCSP_SIGNING not in ext.value:
+        try:
+            ext = responder_cert.extensions.get_extension_for_class(
+                x509.ExtendedKeyUsage
+            )
+        except x509.ExtensionNotFound:
+            raise ConnectionError("delegate not authorized for ocsp signing")
+        if x509.oid.ExtendedKeyUsageOID.OCSP_SIGNING not in ext.value:
             raise ConnectionError("delegate not authorized for ocsp signing")
         # A delegate normally carries id-pkix-ocsp-nocheck, so it is never
         # checked for revocation and its validity period is all that bounds
@@ -166,20 +175,43 @@ def _get_certificates(certs, issuer_cert, responder_name, responder_hash):
     return certificates
 
 
-def _get_pubkey_hash(certificate):
-    pubkey = certificate.public_key()
-
-    # https://stackoverflow.com/a/46309453/600498
-    if isinstance(pubkey, RSAPublicKey):
-        h = pubkey.public_bytes(Encoding.DER, PublicFormat.PKCS1)
-    elif isinstance(pubkey, EllipticCurvePublicKey):
-        h = pubkey.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
+def _read_der_tlv(data, offset):
+    tag = data[offset]
+    pos = offset + 1
+    first = data[pos]
+    pos += 1
+    if first < 0x80:
+        length = first
     else:
-        h = pubkey.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
+        num_bytes = first & 0x7F
+        length = int.from_bytes(data[pos : pos + num_bytes], "big")
+        pos += num_bytes
+    end = pos + length
+    return tag, data[pos:end], end
 
-    sha1 = Hash(SHA1(), backend=backends.default_backend())
-    sha1.update(h)
-    return sha1.finalize()
+
+def _get_pubkey_hash(certificate):
+    # Compute the RFC 5280 §4.2.1.2 / RFC 6960 §4.2.1 SHA-1 hash of the
+    # subjectPublicKey BIT STRING from SubjectPublicKeyInfo DER, passing
+    # usedforsecurity=False so identifier matching works under FIPS builds
+    # (cryptography's SubjectKeyIdentifier.from_public_key uses security-default
+    # hashlib.sha1 on supported older releases such as 41.0.7).
+    spki = certificate.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    seq_tag, seq_body, _ = _read_der_tlv(spki, 0)
+    alg_tag, _, next_pos = _read_der_tlv(seq_body, 0)
+    bit_tag, bit_body, _ = _read_der_tlv(seq_body, next_pos)
+    if (
+        seq_tag != 0x30
+        or alg_tag != 0x30
+        or bit_tag != 0x03
+        or not bit_body
+        or bit_body[0] != 0
+    ):
+        raise ValueError("invalid SubjectPublicKeyInfo DER")
+    return hashlib.sha1(bit_body[1:], usedforsecurity=False).digest()
 
 
 def ocsp_staple_verifier(con, ocsp_bytes, expected=None):
