@@ -4,7 +4,8 @@ import uuid
 import pytest
 import pytest_asyncio
 import redis.asyncio.lock as lock_module
-from redis.asyncio.lock import Lock
+from redis.asyncio import ConnectionPool, Redis
+from redis.asyncio.lock import Lock, _mark_lock_set_dispatch
 from redis.exceptions import LockError, LockNotOwnedError
 
 
@@ -471,6 +472,277 @@ class TestLock:
         else:
             # Release completed before cancel took effect
             assert await lock.locked() is False
+
+    async def test_acquire_cancelled_during_set_does_not_orphan_key(self, r):
+        """
+        Cancelling acquire() after Redis has run SET NX must not leave the
+        lock key held with no owner. Regression for GitHub issue #4702.
+        """
+        lock = self.get_lock(r, "foo")
+        started = asyncio.Event()
+        resume = asyncio.Event()
+        real_set = r.set
+
+        async def delayed_set(*args, **kwargs):
+            # Apply SET first so the key exists, then delay the reply.
+            result = await real_set(*args, **kwargs)
+            started.set()
+            await resume.wait()
+            return result
+
+        r.set = delayed_set
+        try:
+            task = asyncio.ensure_future(lock.acquire(blocking=False))
+            await started.wait()
+            assert await r.get("foo") is not None
+            assert lock.local.token is None
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            resume.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            r.set = real_set
+            resume.set()
+
+        assert lock.local.token is None
+        assert await r.get("foo") is None
+        assert await lock.acquire(blocking=False)
+        await lock.release()
+
+
+@pytest.mark.fixed_client
+class TestLockAcquireCancellation:
+    async def test_pool_checkout_is_cancellable(self, monkeypatch):
+        waiting = asyncio.Event()
+        checkout_cancelled = asyncio.Event()
+        pool = ConnectionPool()
+
+        async def checkout():
+            waiting.set()
+            try:
+                await asyncio.Future()
+            finally:
+                checkout_cancelled.set()
+
+        monkeypatch.setattr(pool, "get_connection", checkout)
+        async with Redis(connection_pool=pool) as client:
+            lock = client.lock("lock")
+            task = asyncio.create_task(lock.acquire())
+            try:
+                await asyncio.wait_for(waiting.wait(), 1)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                assert checkout_cancelled.is_set()
+                assert lock.local.token is None
+            finally:
+                task.cancel()
+
+    async def test_swallowed_checkout_cancel_completes_acquisition(self, monkeypatch):
+        """
+        Python 3.11's asyncio.wait_for() can swallow a cancellation when its
+        inner read has already completed (handle_pending_push_notifications()
+        during pool checkout). If SET NX still runs and succeeds, acquire()
+        must keep the lock and record the token instead of raising while
+        holding it.
+        """
+        checkout_started = asyncio.Event()
+        released = []
+
+        async def set_lock(name, token, **kwargs):
+            checkout_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # Mirror Python 3.11 wait_for(): the completed read wins and
+                # the cancellation is swallowed, so checkout continues.
+                pass
+            _mark_lock_set_dispatch(("SET", name, token))
+            return True
+
+        async with Redis() as client:
+            monkeypatch.setattr(client, "set", set_lock)
+            lock = client.lock("lock")
+
+            async def release(token):
+                released.append(token)
+
+            monkeypatch.setattr(lock, "do_release", release)
+            task = asyncio.create_task(lock.acquire(token=b"tok"))
+            try:
+                await asyncio.wait_for(checkout_started.wait(), 1)
+                task.cancel()
+                assert await asyncio.wait_for(task, 1) is True
+                assert lock.local.token == b"tok"
+                assert released == []
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.wait([task], timeout=1)
+
+            await lock.release()
+            assert lock.local.token is None
+            assert released == [b"tok"]
+
+    @pytest.mark.parametrize("blocked", ["reply", "release"])
+    async def test_pending_command_is_bounded(self, monkeypatch, blocked):
+        pending = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def wait_for_transport():
+            pending.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        async def set_lock(name, token, **kwargs):
+            _mark_lock_set_dispatch(("SET", name, token))
+            if blocked == "reply":
+                await wait_for_transport()
+            else:
+                # Let the caller cancel before a successful SET reply arrives.
+                pending.set()
+                await asyncio.sleep(0)
+            return True
+
+        async with Redis() as client:
+            monkeypatch.setattr(lock_module, "_CANCEL_WAIT", 0.02)
+            monkeypatch.setattr(client, "set", set_lock)
+            lock = client.lock("lock")
+
+            async def release(_):
+                await wait_for_transport()
+
+            monkeypatch.setattr(lock, "do_release", release)
+            task = asyncio.create_task(lock.acquire())
+            try:
+                await asyncio.wait_for(pending.wait(), 1)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                await asyncio.wait_for(cancelled.wait(), 1)
+                assert lock.local.token is None
+            finally:
+                task.cancel()
+                if not task.done():
+                    await asyncio.wait([task], timeout=1)
+
+    async def test_abandoned_dispatched_set_is_released(self, monkeypatch):
+        """
+        After SET NX is dispatched, if the cancellation wait expires and the
+        SET task is abandoned, a late success (cancellation swallowed, e.g.
+        Python 3.11 asyncio.wait_for()) must still be released through
+        compare-and-delete so a no-expiry lock is not left held.
+        """
+        dispatched = asyncio.Event()
+        reply = asyncio.Event()
+        released = asyncio.Event()
+        released_tokens = []
+
+        async def set_lock(name, token, **kwargs):
+            _mark_lock_set_dispatch(("SET", name, token))
+            dispatched.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                pass
+            await reply.wait()
+            return True
+
+        async with Redis() as client:
+            monkeypatch.setattr(lock_module, "_CANCEL_WAIT", 0.02)
+            monkeypatch.setattr(client, "set", set_lock)
+            lock = client.lock("lock")
+
+            async def release(token):
+                released_tokens.append(token)
+                released.set()
+
+            monkeypatch.setattr(lock, "do_release", release)
+            task = asyncio.create_task(lock.acquire(token=b"tok"))
+            try:
+                await asyncio.wait_for(dispatched.wait(), 1)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                assert lock.local.token is None
+                assert released_tokens == []
+                reply.set()
+                await asyncio.wait_for(released.wait(), 1)
+                assert released_tokens == [b"tok"]
+                assert lock.local.token is None
+            finally:
+                reply.set()
+                task.cancel()
+                if not task.done():
+                    await asyncio.wait([task], timeout=1)
+
+    async def test_abandoned_checkout_set_is_released(self, monkeypatch):
+        """
+        If cancellation is swallowed during checkout (Python 3.11 wait_for),
+        SET NX can still be sent after the undispatched branch starts waiting.
+        If that SET outlives _CANCEL_WAIT and later succeeds (second
+        cancellation swallowed, e.g. wait_for in send_packed_command()), it
+        must still be released through compare-and-delete so a no-expiry lock
+        is not left held.
+        """
+        checkout_started = asyncio.Event()
+        reply = asyncio.Event()
+        released = asyncio.Event()
+        released_tokens = []
+
+        async def set_lock(name, token, **kwargs):
+            checkout_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # First cancel swallowed during checkout (wait_for race).
+                pass
+            _mark_lock_set_dispatch(("SET", name, token))
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # Second cancel swallowed in send_packed_command wait_for.
+                pass
+            await reply.wait()
+            return True
+
+        async with Redis() as client:
+            monkeypatch.setattr(lock_module, "_CANCEL_WAIT", 0.02)
+            monkeypatch.setattr(client, "set", set_lock)
+            lock = client.lock("lock")
+
+            async def release(token):
+                released_tokens.append(token)
+                released.set()
+
+            monkeypatch.setattr(lock, "do_release", release)
+            task = asyncio.create_task(lock.acquire(token=b"tok"))
+            try:
+                await asyncio.wait_for(checkout_started.wait(), 1)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                assert lock.local.token is None
+                assert released_tokens == []
+                reply.set()
+                await asyncio.wait_for(released.wait(), 1)
+                assert released_tokens == [b"tok"]
+                assert lock.local.token is None
+            finally:
+                reply.set()
+                task.cancel()
+                if not task.done():
+                    await asyncio.wait([task], timeout=1)
 
 
 @pytest.mark.onlynoncluster
