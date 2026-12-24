@@ -73,6 +73,9 @@ from redis.commands.metadata import (
     ResponsePolicy,
 )
 from redis.commands.policies import AsyncStaticPolicyResolver
+from redis.commands.search.aggregation import AggregateRequest
+from redis.commands.search.field import TextField
+from redis.commands.search.query import Query
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
 from redis.credentials import StreamingCredentialProvider
 from redis.event import (
@@ -11909,9 +11912,65 @@ class TestClusterConnectionErrorHandling:
                         disconnect_free.assert_not_called()
 
 
+def _search_replies_ok(res, info):
+    """Check the raw FT.SEARCH and FT.INFO replies of a cluster pipeline.
+
+    Like ``r.pipeline().ft()`` on one node, a cluster pipeline returns the raw
+    replies: lists with RESP2, maps with RESP3. ``search`` asks for raw bytes.
+    """
+
+    def decoded(value):
+        if isinstance(value, bytes):
+            return value.decode()
+        if isinstance(value, list):
+            return [decoded(item) for item in value]
+        if isinstance(value, dict):
+            return {decoded(k): decoded(v) for k, v in value.items()}
+        return value
+
+    res, info = decoded(res), decoded(info)
+    if isinstance(res, list):
+        assert res[:2] == [1, "doc1"]
+        info = dict(zip(info[::2], info[1::2]))
+    else:
+        assert res["total_results"] == 1
+        assert res["results"][0]["id"] == "doc1"
+    assert info["index_name"] == "idx"
+
+
 @pytest.mark.onlycluster
 class TestClusterPipeline:
     """Tests for the ClusterPipeline class."""
+
+    async def test_search_commands_are_queued(self, r: RedisCluster) -> None:
+        pipe = r.pipeline()
+        pipe.set("a", 1)
+        ft = pipe.ft("idx")
+        # ``profile`` and ``syndump`` queue synchronously on pipelines. Awaiting the
+        # pipeline they return would empty its queue.
+        queued = [
+            await ft.search(Query("foo")),
+            await ft.info(),
+            await ft.aliaslist(),
+            await ft.aggregate(AggregateRequest("*")),
+            ft.profile(Query("foo")),
+            await ft.spellcheck("foo"),
+            await ft.config_get("TIMEOUT"),
+            await ft.config_set("TIMEOUT", "100"),
+            ft.syndump(),
+            await ft.sugget("ac", "he"),
+        ]
+        assert all(res is pipe for res in queued)
+        assert len(pipe) == len(queued) + 1
+
+    @skip_if_server_version_lt("8.0.0")
+    async def test_search_commands_execute(self, r: RedisCluster) -> None:
+        await r.ft().create_index((TextField("txt"),))
+        await r.hset("doc1", mapping={"txt": "foo bar"})
+        pipe = r.pipeline()
+        await pipe.ft().search(Query("foo"))
+        await pipe.ft().info()
+        _search_replies_ok(*await pipe.execute())
 
     @pytest.mark.parametrize("dynamic_startup_nodes", [False, True])
     @pytest.mark.parametrize("use_default_node", [False, True])
