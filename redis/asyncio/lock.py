@@ -37,6 +37,12 @@ def _mark_lock_set_dispatch(args: Sequence) -> None:
         state.dispatched = True
 
 
+def _retrieve_lock_task(task: asyncio.Future) -> None:
+    _stopping_tasks.discard(task)
+    if not task.cancelled():
+        task.exception()
+
+
 async def _wait_for_lock_task(fut: asyncio.Future) -> bool:
     """Wait for completion or a deadline, even on repeated caller cancellation."""
     if fut.done():
@@ -67,15 +73,44 @@ async def _wait_for_lock_task(fut: asyncio.Future) -> bool:
 
 def _cancel_lock_task(fut: asyncio.Future) -> None:
     """Cancel without waiting past the deadline, and retrieve the eventual result."""
-
-    def done(task):
-        _stopping_tasks.discard(task)
-        if not task.cancelled():
-            task.exception()
-
     _stopping_tasks.add(fut)
-    fut.add_done_callback(done)
+    fut.add_done_callback(_retrieve_lock_task)
     fut.cancel()
+
+
+async def _bounded_release(lock: "Lock", token: Union[str, bytes]) -> None:
+    """Release with compare-and-delete, bounded by the cancellation deadline."""
+    release_task = ensure_future(lock.do_release(token))
+    if not await _wait_for_lock_task(release_task):
+        _cancel_lock_task(release_task)
+        logger.warning("Lock release timed out after cancellation")
+        return
+    if release_task.cancelled():
+        return
+    error = release_task.exception()
+    if error is not None and not isinstance(error, LockNotOwnedError):
+        logger.warning(
+            "Lock acquire cleanup failed after cancellation",
+            exc_info=error,
+        )
+
+
+def _schedule_abandoned_set_cleanup(
+    set_task: asyncio.Future, lock: "Lock", token: Union[str, bytes]
+) -> None:
+    """If an abandoned SET NX later succeeds, release through compare-and-delete."""
+
+    def on_done(task: asyncio.Future) -> None:
+        if task.cancelled():
+            return
+        error = task.exception()
+        if error is not None or not task.result():
+            return
+        cleanup = ensure_future(_bounded_release(lock, token))
+        _stopping_tasks.add(cleanup)
+        cleanup.add_done_callback(_retrieve_lock_task)
+
+    set_task.add_done_callback(on_done)
 
 
 class Lock:
@@ -357,6 +392,7 @@ class Lock:
                 raise
 
             if not await _wait_for_lock_task(set_task):
+                _schedule_abandoned_set_cleanup(set_task, self, token)
                 _cancel_lock_task(set_task)
                 logger.warning(
                     "Lock SET NX outcome unknown after cancellation; "
@@ -369,19 +405,7 @@ class Lock:
                         "Lock SET NX failed after cancellation", exc_info=error
                     )
                 elif set_task.result():
-                    release_task = ensure_future(self.do_release(token))
-                    if not await _wait_for_lock_task(release_task):
-                        _cancel_lock_task(release_task)
-                        logger.warning("Lock release timed out after cancellation")
-                    elif not release_task.cancelled():
-                        error = release_task.exception()
-                        if error is not None and not isinstance(
-                            error, LockNotOwnedError
-                        ):
-                            logger.warning(
-                                "Lock acquire cleanup failed after cancellation",
-                                exc_info=error,
-                            )
+                    await _bounded_release(self, token)
             raise
         return bool(acquired)
 

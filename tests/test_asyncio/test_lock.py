@@ -632,6 +632,58 @@ class TestLockAcquireCancellation:
                 if not task.done():
                     await asyncio.wait([task], timeout=1)
 
+    async def test_abandoned_dispatched_set_is_released(self, monkeypatch):
+        """
+        After SET NX is dispatched, if the cancellation wait expires and the
+        SET task is abandoned, a late success (cancellation swallowed, e.g.
+        Python 3.11 asyncio.wait_for()) must still be released through
+        compare-and-delete so a no-expiry lock is not left held.
+        """
+        dispatched = asyncio.Event()
+        reply = asyncio.Event()
+        released = asyncio.Event()
+        released_tokens = []
+
+        async def set_lock(name, token, **kwargs):
+            _mark_lock_set_dispatch(("SET", name, token))
+            dispatched.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                pass
+            await reply.wait()
+            return True
+
+        async with Redis() as client:
+            monkeypatch.setattr(lock_module, "_CANCEL_WAIT", 0.02)
+            monkeypatch.setattr(client, "set", set_lock)
+            lock = client.lock("lock")
+
+            async def release(token):
+                released_tokens.append(token)
+                released.set()
+
+            monkeypatch.setattr(lock, "do_release", release)
+            task = asyncio.create_task(lock.acquire(token=b"tok"))
+            try:
+                await asyncio.wait_for(dispatched.wait(), 1)
+                task.cancel()
+                await asyncio.sleep(0)
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, 1)
+                assert lock.local.token is None
+                assert released_tokens == []
+                reply.set()
+                await asyncio.wait_for(released.wait(), 1)
+                assert released_tokens == [b"tok"]
+                assert lock.local.token is None
+            finally:
+                reply.set()
+                task.cancel()
+                if not task.done():
+                    await asyncio.wait([task], timeout=1)
+
 
 @pytest.mark.onlynoncluster
 class TestLockClassSelection:
