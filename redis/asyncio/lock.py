@@ -369,6 +369,7 @@ class Lock:
                 # connection or the single-connection client's lock.
                 _cancel_lock_task(set_task)
                 if not await _wait_for_lock_task(set_task):
+                    _schedule_abandoned_set_cleanup(set_task, self, token)
                     _cancel_lock_task(set_task)
                     logger.warning(
                         "Lock SET NX outcome unknown after cancellation; "
