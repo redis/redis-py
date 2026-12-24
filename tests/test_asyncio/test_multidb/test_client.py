@@ -10,7 +10,10 @@ from redis.asyncio.multidb.client import MultiDBClient
 from redis.asyncio.multidb.config import InitialHealthCheck
 from redis.asyncio.multidb.database import AsyncDatabase
 from redis.asyncio.multidb.failover import WeightBasedFailoverStrategy
-from redis.asyncio.multidb.failure_detector import AsyncFailureDetector
+from redis.asyncio.multidb.failure_detector import (
+    AsyncFailureDetector,
+    FailureDetectorAsyncWrapper,
+)
 from redis.asyncio.multidb.healthcheck import HealthCheck
 from redis.asyncio.retry import Retry
 from redis.backoff import NoBackoff
@@ -27,6 +30,7 @@ from redis.multidb.circuit import (
     PBCircuitBreakerAdapter,
 )
 from redis.multidb.config import DatabaseConfig
+from redis.multidb.failure_detector import CommandFailureDetector
 from redis.observability.config import OTelConfig
 from redis.multidb.exception import (
     NoValidDatabaseException,
@@ -1511,6 +1515,42 @@ class TestMultiDbClient:
 
                 assert mock_fd.register_failure.call_count == 10
                 assert another_fd.register_failure.call_count == 5
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_added_failure_detector_opens_the_active_database_circuit(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+        mock_multi_db_config.event_dispatcher = EventDispatcher()
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            async with MultiDBClient(mock_multi_db_config) as client:
+                await client.set_active_database(mock_db1)
+                client.add_failure_detector(
+                    FailureDetectorAsyncWrapper(CommandFailureDetector(2, 0.0))
+                )
+
+                event_dispatcher = mock_multi_db_config.event_dispatcher
+                command_fail_event = AsyncOnCommandsFailEvent(
+                    commands=("SET", "key", "value"), exception=ConnectionError("down")
+                )
+                await event_dispatcher.dispatch_async(command_fail_event)
+                assert mock_db1.circuit.state == CBState.CLOSED
+
+                await event_dispatcher.dispatch_async(command_fail_event)
+                assert mock_db1.circuit.state == CBState.OPEN
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

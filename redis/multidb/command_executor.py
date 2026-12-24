@@ -213,6 +213,7 @@ class DefaultCommandExecutor(SyncCommandExecutor, BaseCommandExecutor):
         return self._failure_detectors
 
     def add_failure_detector(self, failure_detector: FailureDetector) -> None:
+        failure_detector.set_command_executor(command_executor=self)
         self._failure_detectors.append(failure_detector)
 
     @property
