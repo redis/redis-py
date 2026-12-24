@@ -1741,10 +1741,73 @@ class TestRedisClusterObjMocked:
             with rc.pipeline(transaction=True) as pipe:
                 assert pipe.get("foo").execute() == [b"bar"]
 
+        expected = [
+            (origin.redis_connection, command) for command in ("MULTI", "_", "EXEC")
+        ]
+        if error is AskError:
+            expected.append((target.redis_connection, "ASKING"))
+        expected.extend(
+            (target.redis_connection, command) for command in ("MULTI", "_", "EXEC")
+        )
+        assert calls == expected
+        if error is AskError:
+            assert rc.nodes_manager.slots_cache[slot][0] is origin
+        else:
+            assert rc.nodes_manager.slots_cache[slot][0] is target
+
+    def test_ask_redirect_keeps_watch_and_transaction_on_importing_node(self):
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        slot = rc.keyslot("foo")
+        origin = rc.get_node_from_key("foo")
+        target = next(node for node in rc.get_primaries() if node is not origin)
+        for name, last_key_pos in (("watch", -1), ("set", 1)):
+            rc.commands_parser.commands[name] = {
+                "name": name,
+                "arity": -2,
+                "flags": [],
+                "first_key_pos": 1,
+                "last_key_pos": last_key_pos,
+                "step_count": 1,
+            }
+        calls = []
+
+        def parse_response(redis_node, connection, command, **kwargs):
+            calls.append((redis_node, command))
+            if redis_node is origin.redis_connection:
+                if command == "WATCH":
+                    raise AskError(f"{slot} :{target.port}")
+                raise AssertionError(command)
+            if redis_node is target.redis_connection:
+                if command == "EXEC":
+                    return [b"OK"]
+                if command == "_":
+                    return b"QUEUED"
+                return b"OK"
+            raise AssertionError(redis_node)
+
+        with (
+            patch("redis.cluster.get_connection"),
+            patch.object(
+                Redis, "parse_response", autospec=True, side_effect=parse_response
+            ),
+            patch.object(rc.nodes_manager, "move_slot") as move_slot,
+        ):
+            with rc.pipeline(transaction=True) as pipe:
+                pipe.watch("foo")
+                pipe.multi()
+                pipe.set("foo", "bar")
+                assert pipe.execute() == [b"OK"]
+
+        move_slot.assert_not_called()
+        assert rc.nodes_manager.slots_cache[slot][0] is origin
         assert calls == [
-            (node.redis_connection, command)
-            for node in (origin, target)
-            for command in ("MULTI", "_", "EXEC")
+            (origin.redis_connection, "WATCH"),
+            (target.redis_connection, "ASKING"),
+            (target.redis_connection, "WATCH"),
+            (target.redis_connection, "ASKING"),
+            (target.redis_connection, "MULTI"),
+            (target.redis_connection, "_"),
+            (target.redis_connection, "EXEC"),
         ]
 
 

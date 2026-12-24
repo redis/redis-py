@@ -312,7 +312,7 @@ class TestClusterTransaction:
             parse_response.side_effect = ask_redirect_effect
 
             # the migration never completes, so one retry is enough;
-            # move_slot still runs on the first failure
+            # ASK must not patch the slot owner
             r.set_retry(Retry(NoBackoff(), 1))
             with r.pipeline(transaction=True) as pipe:
                 pipe.set(key, "val")

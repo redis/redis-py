@@ -5253,6 +5253,9 @@ class TransactionStrategy(AbstractStrategy):
         self._transaction_has_keyed_slot = False
         self._transaction_node: Optional[ClusterNode] = None
         self._transaction_connection: Optional[Connection] = None
+        # (host, port) of the importing node an ASK redirect names, kept until
+        # the slot owner changes or the pipeline resets.
+        self._asking_target: Optional[Tuple[str, int]] = None
         self._executing = False
         # The error the running retry is retrying, and when the last refresh
         # had ended by then: a refresh since that reached no node ends the
@@ -5300,16 +5303,23 @@ class TransactionStrategy(AbstractStrategy):
         does.
 
         Returns:
-            The node that owns the transaction's slot, for the acquire to use.
+            The node the transaction should use: the ASK target while an ASK
+            redirect is pending, otherwise the node that owns the transaction's
+            slot.
             ``None`` when there is no slot to look up.
             ``None`` after a wait too: the slot map may have changed
             meanwhile, so the acquire looks the node up again.
         """
         if not self._pipeline_slots:
             return None
-        node: ClusterNode = self._pipe.cluster_client.nodes_manager.get_node_from_slot(
-            list(self._pipeline_slots)[0], False
-        )
+        nodes_manager = self._pipe.cluster_client.nodes_manager
+        node: Optional[ClusterNode] = None
+        if self._asking_target is not None:
+            node = nodes_manager.get_node(*self._asking_target)
+        if node is None:
+            node = nodes_manager.get_node_from_slot(
+                list(self._pipeline_slots)[0], False
+            )
         if not node._free and node._connections_out_for_re_auth:
             await node._wait_for_re_auth_return()
             return None
@@ -5341,8 +5351,11 @@ class TransactionStrategy(AbstractStrategy):
             )
 
         if not self._transaction_connection:
+            nodes_manager = self._pipe.cluster_client.nodes_manager
+            if node is None and self._asking_target is not None:
+                node = nodes_manager.get_node(*self._asking_target)
             if node is None:
-                node = self._pipe.cluster_client.nodes_manager.get_node_from_slot(
+                node = nodes_manager.get_node_from_slot(
                     list(self._pipeline_slots)[0], False
                 )
             self._transaction_connection = node.acquire_connection()
@@ -5547,15 +5560,19 @@ class TransactionStrategy(AbstractStrategy):
         # the normal cluster path, the batched MULTI/EXEC path, and standalone
         # watched pipelines all do.
         himport_set = parse_himport_set_args(args)
+        asking = self._asking_target is not None
         if himport_set is not None:
             # HIMPORT SET in the joined or split raw form; operands at the right
             # offsets. Too few operands returns None and falls through to the bare
             # send so the server returns its arity error.
             key, fieldset_name, values = himport_set
             output = await redis_node._himport_execute_set(
-                connection, key, fieldset_name, values
+                connection, key, fieldset_name, values, asking=asking
             )
         else:
+            if asking:
+                await connection.send_command("ASKING")
+                await redis_node.parse_response(connection, "ASKING")
             await connection.send_command(*args)
             output = await redis_node.parse_response(
                 connection, command_name, **options
@@ -5602,35 +5619,52 @@ class TransactionStrategy(AbstractStrategy):
                 self._transaction_node.release(self._transaction_connection)
                 self._transaction_connection = None
 
-            self._pipe.cluster_client.reinitialize_counter += 1
-            should_request_refresh = _should_request_refresh(
-                self._pipe.cluster_client.reinitialize_steps,
-                self._pipe.cluster_client.reinitialize_counter,
-            )
-            if isinstance(error, AskError):
-                # MovedError is an AskError, so a MOVED slot is patched too, and
-                # the retry goes to the node that owns it now. The refresh is
-                # only asked for, run by the next command once due.
+            cluster_client = self._pipe.cluster_client
+            if isinstance(error, MovedError):
+                # A MOVED slot is patched, and the retry goes to the node that
+                # owns it now. The refresh is only asked for, run by the next
+                # command once due.
+                self._asking_target = None
+                cluster_client.reinitialize_counter += 1
+                should_request_refresh = _should_request_refresh(
+                    cluster_client.reinitialize_steps,
+                    cluster_client.reinitialize_counter,
+                )
                 if self._transaction_node is not None:
                     _fill_missing_redirect_host(error, self._transaction_node.host)
-                await self._pipe.cluster_client.nodes_manager.move_slot(error)
+                await cluster_client.nodes_manager.move_slot(error)
                 if should_request_refresh:
-                    self._pipe.cluster_client._request_refresh()
-                    self._pipe.cluster_client.reinitialize_counter = 0
-            elif should_request_refresh:
-                # A connection error: ask for a refresh that tries the failed
-                # node last. The next attempt runs it once due, through
-                # initialize(), which keeps the current topology if the refresh
-                # fails.
-                cluster_client = self._pipe.cluster_client
-                failed_node_name = None
+                    cluster_client._request_refresh()
+                    cluster_client.reinitialize_counter = 0
+            elif isinstance(error, AskError):
+                # ASK moves one key during a migration: keep the slot owner and
+                # send the retry to the importing node with ASKING.
                 if self._transaction_node is not None:
-                    failed_node_name = self._transaction_node.name
-                    cluster_client.nodes_manager.move_node_to_end_of_cached_nodes(
-                        failed_node_name
+                    _fill_missing_redirect_host(error, self._transaction_node.host)
+                self._asking_target = cluster_client.nodes_manager.remap_host_port(
+                    error.host, error.port
+                )
+            else:
+                cluster_client.reinitialize_counter += 1
+                should_request_refresh = _should_request_refresh(
+                    cluster_client.reinitialize_steps,
+                    cluster_client.reinitialize_counter,
+                )
+                if should_request_refresh:
+                    # A connection error: ask for a refresh that tries the failed
+                    # node last. The next attempt runs it once due, through
+                    # initialize(), which keeps the current topology if the refresh
+                    # fails.
+                    failed_node_name = None
+                    if self._transaction_node is not None:
+                        failed_node_name = self._transaction_node.name
+                        cluster_client.nodes_manager.move_node_to_end_of_cached_nodes(
+                            failed_node_name
+                        )
+                    cluster_client._request_refresh(
+                        last_failed_node_name=failed_node_name
                     )
-                cluster_client._request_refresh(last_failed_node_name=failed_node_name)
-                cluster_client.reinitialize_counter = 0
+                    cluster_client.reinitialize_counter = 0
 
         self._executing = False
         if self._watch_acknowledged:
@@ -5743,6 +5777,12 @@ class TransactionStrategy(AbstractStrategy):
         # node's connection before the MULTI/EXEC block (session state, not
         # transactional). All keys share one slot here, so it is a single node.
         await redis_node._himport_prepare_pipeline(connection, stack)
+
+        # ASKING is cleared by every command outside MULTI, so it goes right
+        # before the transaction block.
+        if self._asking_target is not None:
+            await connection.send_command("ASKING")
+            await redis_node.parse_response(connection, "ASKING")
 
         stack = chain(
             [PipelineCommand(0, "MULTI")],
@@ -5929,6 +5969,7 @@ class TransactionStrategy(AbstractStrategy):
             # clean up the other instance attributes
             self._transaction_connection = None
             self._transaction_node = None
+            self._asking_target = None
             self._watching = False
             self._watch_acknowledged = False
             self._explicit_transaction = False
