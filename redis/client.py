@@ -1889,6 +1889,10 @@ class PubSub:
         If timeout is specified, the system will wait for `timeout` seconds
         before returning. Timeout should be specified as a floating point
         number, or None, to wait indefinitely.
+
+        With a ``health_check_interval``, the connection is replaced by a new
+        one if the reply to a health check is overdue, unless timeout is None.
+        TimeoutError is raised if the retry policy does not cover it.
         """
         if not self.subscribed:
             # Wait for subscription
