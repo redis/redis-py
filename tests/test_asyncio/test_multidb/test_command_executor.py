@@ -1,5 +1,6 @@
 import asyncio
-from unittest.mock import AsyncMock, Mock
+from datetime import datetime, timedelta
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -423,3 +424,45 @@ class TestDefaultCommandExecutor:
         event = mock_ed.dispatch_async.call_args[0][0]
         assert isinstance(event, OnCommandsFailEvent)
         assert event.commands == ("channel-1",)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("initial_interval", [-1, 120])
+    @pytest.mark.parametrize(
+        "mock_db,mock_db1,mock_db2",
+        [
+            (
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_auto_fallback_interval_change_applies_from_now(
+        self, mock_db, mock_db1, mock_db2, mock_fd, mock_fs, mock_ed, initial_interval
+    ):
+        mock_db1.client.execute_command = AsyncMock(return_value="OK1")
+        mock_db2.client.execute_command = AsyncMock(return_value="OK2")
+        type(mock_fs).database = AsyncMock(side_effect=[mock_db1, mock_db2])
+
+        # The deadline is set in the sync module and checked in the asyncio one.
+        with (
+            patch("redis.multidb.command_executor.datetime") as mock_datetime,
+            patch("redis.asyncio.multidb.command_executor.datetime", mock_datetime),
+        ):
+            mock_datetime.now.return_value = datetime(2026, 1, 1)
+            executor = DefaultCommandExecutor(
+                failure_detectors=[mock_fd],
+                databases=create_weighted_list(mock_db, mock_db1, mock_db2),
+                failover_strategy=mock_fs,
+                event_dispatcher=mock_ed,
+                command_retry=Retry(NoBackoff(), 0),
+                auto_fallback_interval=initial_interval,
+            )
+            assert await executor.execute_command("SET", "key", "value") == "OK1"
+
+            executor.auto_fallback_interval = 5
+            assert await executor.execute_command("SET", "key", "value") == "OK1"
+
+            mock_datetime.now.return_value += timedelta(seconds=5)
+            assert await executor.execute_command("SET", "key", "value") == "OK2"
