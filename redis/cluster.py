@@ -646,6 +646,7 @@ REDIS_ALLOWED_KEYS = (
     "decode_responses",
     "encoding",
     "encoding_errors",
+    "health_check_interval",
     "host",
     "driver_info",
     "lib_name",
