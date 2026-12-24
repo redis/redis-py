@@ -12,8 +12,6 @@ from cryptography.hazmat.primitives.asymmetric.dsa import DSAPublicKey
 from cryptography.hazmat.primitives.asymmetric.ec import ECDSA, EllipticCurvePublicKey
 from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
 from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicKey
-from cryptography.hazmat.primitives.hashes import SHA1, Hash
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from cryptography.x509 import ocsp
 
 from redis.exceptions import AuthorizationError, ConnectionError
@@ -97,14 +95,18 @@ def _check_certificate(issuer_cert, cert, ocsp_bytes, validate=True):
         raise ConnectionError("ocsp certificate has invalid update - in the past")
 
     responder_name = ocsp_response.responder_name
-    issuer_hash = ocsp_response.issuer_key_hash
     responder_hash = ocsp_response.responder_key_hash
 
     cert_to_validate = issuer_cert
+    # Per RFC 6960 §4.2.1, ResponderID.byKey is always the SHA-1 hash of the
+    # responder's public key, regardless of the CertID hash algorithm (which
+    # OCSPVerifier sets to SHA-256). Compare against the issuer certificate's
+    # SHA-1 key hash rather than ocsp_response.issuer_key_hash.
     if (
         responder_name is not None
         and responder_name == issuer_cert.subject
-        or responder_hash == issuer_hash
+        or responder_hash is not None
+        and responder_hash == _get_pubkey_hash(issuer_cert)
     ):
         cert_to_validate = issuer_cert
     else:
@@ -118,8 +120,13 @@ def _check_certificate(issuer_cert, cert, ocsp_bytes, validate=True):
         except IndexError:
             raise ConnectionError("no certificates found for the responder")
 
-        ext = responder_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage)
-        if ext is None or x509.oid.ExtendedKeyUsageOID.OCSP_SIGNING not in ext.value:
+        try:
+            ext = responder_cert.extensions.get_extension_for_class(
+                x509.ExtendedKeyUsage
+            )
+        except x509.ExtensionNotFound:
+            raise ConnectionError("delegate not authorized for ocsp signing")
+        if x509.oid.ExtendedKeyUsageOID.OCSP_SIGNING not in ext.value:
             raise ConnectionError("delegate not authorized for ocsp signing")
         # A delegate normally carries id-pkix-ocsp-nocheck, so it is never
         # checked for revocation and its validity period is all that bounds
@@ -167,19 +174,7 @@ def _get_certificates(certs, issuer_cert, responder_name, responder_hash):
 
 
 def _get_pubkey_hash(certificate):
-    pubkey = certificate.public_key()
-
-    # https://stackoverflow.com/a/46309453/600498
-    if isinstance(pubkey, RSAPublicKey):
-        h = pubkey.public_bytes(Encoding.DER, PublicFormat.PKCS1)
-    elif isinstance(pubkey, EllipticCurvePublicKey):
-        h = pubkey.public_bytes(Encoding.X962, PublicFormat.UncompressedPoint)
-    else:
-        h = pubkey.public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
-
-    sha1 = Hash(SHA1(), backend=backends.default_backend())
-    sha1.update(h)
-    return sha1.finalize()
+    return x509.SubjectKeyIdentifier.from_public_key(certificate.public_key()).digest
 
 
 def ocsp_staple_verifier(con, ocsp_bytes, expected=None):
