@@ -1286,7 +1286,8 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
 
     async def on_connect(self) -> None:
         """Initialize the connection, authenticate and select a database"""
-        await self.on_connect_check_health(check_health=True)
+        # No health check, as in connect(): a redis_connect_func runs this
+        await self.on_connect_check_health(check_health=False)
 
     async def _do_resp2_auth(self, auth_args) -> None:
         """Authenticate with the original credentials, retrying pre-6.0 AUTH."""

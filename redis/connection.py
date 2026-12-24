@@ -1532,7 +1532,8 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         self._himport_reconciled_revision: int = 0
 
     def on_connect(self):
-        self.on_connect_check_health(check_health=True)
+        # No health check, as in connect(): a redis_connect_func runs this
+        self.on_connect_check_health(check_health=False)
 
     def _do_resp2_auth(self, auth_args) -> None:
         """Authenticate with the original credentials, retrying pre-6.0 AUTH."""

@@ -2009,9 +2009,11 @@ class TestPubSubUnansweredHealthCheck:
         r.publish("foo", "hello")
         assert wait_for_message(pubsub) == make_message("message", "foo", "hello")
 
-    def test_reconnects_if_the_first_attempt_fails(self, pubsub):
+    @pytest.mark.parametrize("connect_func", [None, lambda conn: conn.on_connect()])
+    def test_reconnects_if_the_first_attempt_fails(self, pubsub, connect_func):
         """The server may still hang when the connection is opened again."""
         conn = pubsub.connection
+        conn.redis_connect_func = connect_func
         silent, peer = self._silent_socket()
         sockets = iter([silent])
         connect = conn._connect

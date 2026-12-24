@@ -1644,9 +1644,18 @@ class TestPubSubUnansweredHealthCheck:
         await r.publish("foo", "hello")
         assert await wait_for_message(pubsub) == make_message("message", "foo", "hello")
 
-    async def test_reconnects_if_the_first_attempt_fails(self, pubsub):
+    @pytest.mark.parametrize("use_connect_func", [False, True])
+    async def test_reconnects_if_the_first_attempt_fails(
+        self, pubsub, use_connect_func
+    ):
         """The server may still hang when the connection is opened again."""
+
+        async def connect_func(conn):
+            await conn.on_connect()
+
         conn = pubsub.connection
+        if use_connect_func:
+            conn.redis_connect_func = connect_func
         connect = conn._connect
         peers = []
 
