@@ -95,9 +95,11 @@ class Search(SearchCommands):
         self.execute_command = client.execute_command
         self._pipeline = client.pipeline
         self._init_module_callbacks()
-        # The module pipelines register their callbacks themselves.
-        if isinstance(client, _PIPELINE_TYPES) and not isinstance(client, Pipeline):
-            self._register_pipeline_callbacks(client)
+        if isinstance(client, _PIPELINE_TYPES):
+            # A pipeline parses its replies in ``execute()``.  Copy the callbacks
+            # so the search-specific entries don't pollute the client's dict.
+            client.response_callbacks = client.response_callbacks.copy()
+            client.response_callbacks.update(self._get_pipeline_callbacks())
 
     def pipeline(self, transaction=True, shard_hint=None):
         """Creates a pipeline for the SEARCH module, that can be used for executing

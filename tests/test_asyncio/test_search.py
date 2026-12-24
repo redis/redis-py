@@ -2826,6 +2826,37 @@ class TestPipeline(AsyncSearchTestsBase):
             )
 
     @pytest.mark.redismod
+    @pytest.mark.onlynoncluster
+    @skip_if_redis_enterprise()
+    async def test_core_pipeline_parses_like_search_pipeline(
+        self, decoded_r: redis.Redis
+    ):
+        client = decoded_r
+        await client.ft().create_index((TextField("txt"),))
+        await client.hset("doc1", mapping={"txt": "foo bar"})
+        client_callbacks = dict(client.response_callbacks)
+
+        core, module = client.pipeline(), client.ft().pipeline()
+        for index in (core.ft(), module):
+            await index.search(Query("foo"))
+            await index.aggregate(aggregations.AggregateRequest("*").load("txt"))
+            await index.config_set("TIMEOUT", "500")
+        res, expected = await core.execute(), await module.execute()
+
+        assert [type(r) for r in res] == [type(r) for r in expected]
+        assert res[2] == expected[2] == "OK"
+        if expects_resp2_shape(client):
+            assert res[0] == expected[0] == [1, "doc1", ["txt", "foo bar"]]
+        elif expects_unified_shape(client):
+            assert res[0].docs[0].txt == expected[0].docs[0].txt == "foo bar"
+            assert res[1].rows == expected[1].rows == [["txt", "foo bar"]]
+        elif expects_resp3_shape(client):
+            assert res[0] == expected[0]
+            assert res[0]["results"][0]["extra_attributes"] == {"txt": "foo bar"}
+        # The search callbacks stay on the pipeline.
+        assert client.response_callbacks == client_callbacks
+
+    @pytest.mark.redismod
     async def test_parsed_commands_return_the_pipeline(self, decoded_r: redis.Redis):
         p = decoded_r.ft().pipeline()
         assert all(res is p for res in await _queue_parsed_commands(p))
