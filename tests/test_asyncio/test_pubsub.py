@@ -28,6 +28,7 @@ from redis._parsers import Encoder
 from redis.asyncio.client import PubSub
 from redis.asyncio.cluster import _DISPATCHED, ClusterPubSub
 from redis.asyncio.retry import Retry
+from redis.asyncio.sentinel import SentinelConnectionPool
 from redis.backoff import NoBackoff
 from redis.crc import key_slot
 
@@ -1676,6 +1677,20 @@ class TestPubSubUnansweredHealthCheck:
             with pytest.raises(TimeoutError, match="health check"):
                 await wait_for_message(pubsub, timeout=5)
             assert await wait_for_message(pubsub) == make_message("subscribe", "foo", 1)
+
+    async def test_closed_connection_moves_to_the_new_master(self, pubsub):
+        """A due health check asks Sentinel, as the last address may be outdated."""
+        kwargs = pubsub.connection_pool.connection_kwargs
+        master = (kwargs["host"], kwargs["port"])
+        sentinel = mock.Mock(discover_master=mock.AsyncMock(return_value=master))
+        pool = SentinelConnectionPool("mymaster", sentinel, **kwargs)
+        async with redis.Redis(connection_pool=pool).pubsub() as p:
+            await p.subscribe("foo")
+            assert await wait_for_message(p) == make_message("subscribe", "foo", 1)
+            await p.connection.disconnect()
+            p.connection.port = 1  # the old master, nothing listens there
+            p.connection.next_health_check = 0
+            assert await wait_for_message(p) == make_message("subscribe", "foo", 1)
 
     async def test_late_reader_finds_the_reply(self, pubsub):
         """The reply is not overdue if the event loop was busy when it came."""

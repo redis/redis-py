@@ -32,6 +32,7 @@ from redis.observability import recorder
 from redis.observability.config import OTelConfig, MetricGroup
 from redis.observability.metrics import RedisMetricsCollector
 from redis.retry import Retry
+from redis.sentinel import SentinelConnectionPool
 from redis.utils import str_if_bytes
 
 from .conftest import (
@@ -2032,6 +2033,20 @@ class TestPubSubUnansweredHealthCheck:
             with pytest.raises(TimeoutError, match="health check"):
                 wait_for_message(pubsub, timeout=5)
             assert wait_for_message(pubsub) == make_message("subscribe", "foo", 1)
+
+    def test_closed_connection_moves_to_the_new_master(self, pubsub):
+        """A due health check asks Sentinel, as the last address may be outdated."""
+        kwargs = pubsub.connection_pool.connection_kwargs
+        sentinel = mock.Mock()
+        sentinel.discover_master.return_value = (kwargs["host"], kwargs["port"])
+        pool = SentinelConnectionPool("mymaster", sentinel, **kwargs)
+        with redis.Redis(connection_pool=pool).pubsub() as p:
+            p.subscribe("foo")
+            assert wait_for_message(p) == make_message("subscribe", "foo", 1)
+            p.connection.disconnect()
+            p.connection.port = 1  # the old master, nothing listens there
+            p.connection.next_health_check = 0
+            assert wait_for_message(p) == make_message("subscribe", "foo", 1)
 
     def test_late_reader_finds_the_reply(self, pubsub):
         """The reply is not overdue if it is waiting in the socket."""

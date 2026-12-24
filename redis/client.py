@@ -1692,6 +1692,9 @@ class PubSub:
             )
 
         if conn.health_check_interval and time.monotonic() > conn.next_health_check:
+            # send_command() would open a closed connection at its old address,
+            # while connect() asks Sentinel for the current master
+            conn.connect()
             conn.send_command("PING", self.HEALTH_CHECK_MESSAGE, check_health=False)
             self.health_check_response_counter += 1
             if self._unanswered_health_check_age(conn) is None:

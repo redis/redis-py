@@ -1716,6 +1716,9 @@ class PubSub:
             conn.health_check_interval
             and asyncio.get_running_loop().time() > conn.next_health_check
         ):
+            # send_command() would open a closed connection at its old address,
+            # while connect() asks Sentinel for the current master
+            await conn.connect()
             await conn.send_command(
                 "PING", self.HEALTH_CHECK_MESSAGE, check_health=False
             )
