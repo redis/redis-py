@@ -1383,6 +1383,7 @@ class PubSub:
                         )
                 self.connection_pool.release(connection)
             self.health_check_response_counter = 0
+            self._health_check_sent_at = None
             self.channels = {}
             self.pending_unsubscribe_channels = set()
             self.shard_channels = {}
@@ -1406,6 +1407,9 @@ class PubSub:
 
     def on_connect(self, connection) -> None:
         "Re-subscribe to any channels and patterns previously subscribed to"
+        # Replies to earlier health checks were lost with the old connection
+        self.health_check_response_counter = 0
+        self._health_check_sent_at = None
         self.pending_unsubscribe_channels.clear()
         self.pending_unsubscribe_patterns.clear()
         self.pending_unsubscribe_shard_channels.clear()
@@ -1625,6 +1629,7 @@ class PubSub:
         def try_read():
             if not block:
                 if not conn.can_read(timeout=timeout):
+                    self._disconnect_if_health_check_failed(conn)
                     return None
                 read_timeout = timeout
             else:
@@ -1687,8 +1692,51 @@ class PubSub:
             )
 
         if conn.health_check_interval and time.monotonic() > conn.next_health_check:
+            # send_command() would open a closed connection at its old address,
+            # while connect() asks Sentinel for the current master
+            conn.connect()
             conn.send_command("PING", self.HEALTH_CHECK_MESSAGE, check_health=False)
             self.health_check_response_counter += 1
+            if self._unanswered_health_check_age(conn) is None:
+                self._health_check_sent_at = time.monotonic()
+
+    def _unanswered_health_check_age(self, conn) -> float | None:
+        """
+        Return the seconds since a health check was sent, or None if something
+        was read after it.
+        """
+        sent_at = self._health_check_sent_at
+        # Everything that is read moves next_health_check ahead
+        if sent_at is None or sent_at < conn.next_health_check:
+            return None
+        return time.monotonic() - sent_at
+
+    def _health_check_overdue(self, conn) -> bool:
+        age = self._unanswered_health_check_age(conn)
+        return age is not None and age >= (
+            conn.socket_timeout or conn.health_check_interval
+        )
+
+    def _disconnect_if_health_check_failed(self, conn) -> None:
+        """
+        Close the connection if the reply to a health check is overdue.
+
+        A connection can be dead without an error on its socket, for example
+        when the server hangs or its machine is gone. The next read opens a new
+        connection, and on_connect() restores the subscriptions.
+        """
+        if not self._health_check_overdue(conn):
+            return
+        with self._lock:
+            # Another thread may have released the connection or reconnected it
+            # meanwhile, or read the reply
+            if conn is not self.connection or not self._health_check_overdue(conn):
+                return
+            # The reply may have arrived while this process was busy
+            if conn.can_read(timeout=0):
+                return
+            error = TimeoutError("Timeout waiting for the reply to a health check")
+            conn.disconnect(error=error, health_check_failed=True)
 
     def _normalize_keys(self, data) -> Dict:
         """
@@ -1848,6 +1896,11 @@ class PubSub:
         If timeout is specified, the system will wait for `timeout` seconds
         before returning. Timeout should be specified as a floating point
         number, or None, to wait indefinitely.
+
+        With a ``health_check_interval``, the connection is closed if the reply
+        to a health check is overdue, unless timeout is None. The next call
+        connects again, which can take longer than timeout. Messages published
+        in the meantime are lost.
         """
         if not self.subscribed:
             # Wait for subscription

@@ -1104,10 +1104,11 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
     async def connect(self):
         """Connects to the Redis server if not already connected"""
         # try once the socket connect with the handshake, retry the whole
-        # connect/handshake flow based on retry policy
+        # connect/handshake flow based on retry policy. No health check: if it
+        # failed, it would open the next connection inside this handshake
         await self.retry.call_with_retry(
             lambda: self.connect_check_health(
-                check_health=True, retry_socket_connect=False
+                check_health=False, retry_socket_connect=False
             ),
             self._on_connect_failure,
             with_failure_count=True,
@@ -1285,7 +1286,8 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
 
     async def on_connect(self) -> None:
         """Initialize the connection, authenticate and select a database"""
-        await self.on_connect_check_health(check_health=True)
+        # No health check, as in connect(): a redis_connect_func runs this
+        await self.on_connect_check_health(check_health=False)
 
     async def _do_resp2_auth(self, auth_args) -> None:
         """Authenticate with the original credentials, retrying pre-6.0 AUTH."""

@@ -28,6 +28,7 @@ from redis._parsers import Encoder
 from redis.asyncio.client import PubSub
 from redis.asyncio.cluster import _DISPATCHED, ClusterPubSub
 from redis.asyncio.retry import Retry
+from redis.asyncio.sentinel import SentinelConnectionPool
 from redis.backoff import NoBackoff
 from redis.crc import key_slot
 
@@ -1593,6 +1594,162 @@ class TestPubSubConnectionKilled:
                 await r.client_kill_filter(_id=client["id"])
         with pytest.raises(ConnectionError):
             await wait_for_message(p)
+
+
+@pytest.mark.onlynoncluster
+class TestPubSubUnansweredHealthCheck:
+    """
+    Tests with a connection that is dead although its socket reports no error,
+    as when the server hangs or its machine is gone. The only sign is that the
+    reply to a health check does not come.
+    """
+
+    SOCKET_TIMEOUT = 0.3
+
+    @pytest_asyncio.fixture()
+    async def pubsub(self, create_redis):
+        r = await create_redis(
+            health_check_interval=60,
+            socket_timeout=self.SOCKET_TIMEOUT,
+            retry=Retry(NoBackoff(), 1),
+        )
+        async with r.pubsub() as p:
+            await p.subscribe("foo")
+            assert await wait_for_message(p) == make_message("subscribe", "foo", 1)
+            p.connection.next_health_check = 0
+            yield p
+
+    async def _use_silent_socket(self, conn):
+        """Give conn a socket whose other end, returned here, never answers."""
+        silent, peer = socket.socketpair()
+        conn._reader, conn._writer = await asyncio.open_connection(sock=silent)
+        return peer
+
+    async def _silence(self, conn):
+        """Move conn to a silent socket and return the other end."""
+        conn._writer.close()
+        peer = await self._use_silent_socket(conn)
+        conn._parser.on_connect(conn)
+        return peer
+
+    async def test_get_message_reconnects(self, r: redis.Redis, pubsub):
+        with await self._silence(pubsub.connection) as peer:
+            assert await wait_for_message(pubsub, timeout=5) == make_message(
+                "subscribe", "foo", 1
+            )
+            assert b"PING" in peer.recv(65536)
+
+        await r.publish("foo", "hello")
+        assert await wait_for_message(pubsub) == make_message("message", "foo", "hello")
+
+    @pytest.mark.parametrize(
+        "attributes",
+        [
+            {},
+            {"redis_connect_func": redis.Connection.on_connect},
+            # On RESP2 the handshake then reads no reply
+            {"driver_info": None},
+        ],
+        ids=["default", "connect_func", "no_driver_info"],
+    )
+    async def test_reconnects_if_the_first_attempt_fails(self, pubsub, attributes):
+        """The server may still hang when the connection is opened again."""
+        conn = pubsub.connection
+        for name, value in attributes.items():
+            setattr(conn, name, value)
+        connect = conn._connect
+        peers = []
+
+        async def first_attempt_fails():
+            if peers:
+                await connect()
+            else:
+                peers.append(await self._use_silent_socket(conn))
+
+        start = time.monotonic()
+        with await self._silence(conn):
+            with mock.patch.object(
+                conn, "_connect", side_effect=first_attempt_fails
+            ) as attempts:
+                assert await wait_for_message(pubsub, timeout=5) == make_message(
+                    "subscribe", "foo", 1
+                )
+        peers[0].close()
+        assert attempts.call_count == 2
+        # The health check of the old connection did not count for the new one
+        assert time.monotonic() - start >= 2 * self.SOCKET_TIMEOUT
+
+    async def test_reconnects_without_retries(self, pubsub):
+        """Clients from from_url() have no retries. They need none for this."""
+        pubsub.connection.retry = Retry(NoBackoff(), 0)
+        with await self._silence(pubsub.connection):
+            assert await wait_for_message(pubsub, timeout=5) == make_message(
+                "subscribe", "foo", 1
+            )
+
+    async def test_closed_connection_moves_to_the_new_master(self, pubsub):
+        """A due health check asks Sentinel, as the last address may be outdated."""
+        kwargs = pubsub.connection_pool.connection_kwargs
+        master = (kwargs["host"], kwargs["port"])
+        sentinel = mock.Mock(discover_master=mock.AsyncMock(return_value=master))
+        pool = SentinelConnectionPool("mymaster", sentinel, **kwargs)
+        async with redis.Redis(connection_pool=pool).pubsub() as p:
+            await p.subscribe("foo")
+            assert await wait_for_message(p) == make_message("subscribe", "foo", 1)
+            await p.connection.disconnect()
+            p.connection.port = 1  # the old master, nothing listens there
+            p.connection.next_health_check = 0
+            assert await wait_for_message(p) == make_message("subscribe", "foo", 1)
+
+    async def test_late_reader_finds_the_reply(self, pubsub):
+        """The reply is not overdue if the event loop was busy when it came."""
+        conn = pubsub.connection
+        conn.health_check_interval = 0.1
+        writer = conn._writer
+        for _ in range(4):
+            assert await pubsub.get_message() is None
+            time.sleep(self.SOCKET_TIMEOUT + 0.1)
+        assert conn._writer is writer
+
+    async def test_reply_that_comes_while_the_event_loop_is_busy(self, pubsub):
+        """The event loop can be busy between a read and the look at the clock."""
+        conn = pubsub.connection
+        writer = conn._writer
+
+        async def busy_after_the_wait(**kwargs):
+            await asyncio.sleep(0)  # uvloop sends the health check here
+            time.sleep(self.SOCKET_TIMEOUT + 0.1)
+
+        with mock.patch.object(conn, "read_response", busy_after_the_wait):
+            assert await pubsub.get_message(timeout=0.1) is None
+        assert conn._writer is writer
+
+    @pytest.mark.parametrize("action", ["aclose", "reconnect", "read"])
+    async def test_another_task_uses_the_connection(self, pubsub, action):
+        """It can happen while the reader gives the reply a last chance."""
+        conn = pubsub.connection
+        pool = pubsub.connection_pool
+        writers = []
+
+        async def act_meanwhile(delay):
+            if action == "aclose":
+                await pubsub.aclose()
+                assert await pool.get_connection() is conn
+            elif action == "reconnect":
+                await conn.disconnect()
+                await conn.connect()
+            else:
+                peer.send(b"$5\r\nreply\r\n")
+                assert await conn.read_response()
+            writers.append(conn._writer)
+
+        with (
+            await self._silence(conn) as peer,
+            mock.patch.object(asyncio, "sleep", act_meanwhile),
+        ):
+            timeout = self.SOCKET_TIMEOUT + 0.1
+            assert await pubsub.get_message(timeout=timeout) is None
+        assert writers == [conn._writer]
 
 
 @pytest.mark.onlynoncluster
