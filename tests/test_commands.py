@@ -7899,6 +7899,81 @@ class TestRedisCommands:
             stream, group, consumer1, min_idle_time=0, start_id=message_id2, justid=True
         ) == [message_id2]
 
+    @skip_if_server_version_lt("7.0.0")
+    def test_xautoclaim_justid_full_reply(self, r):
+        stream = "stream"
+        group = "group"
+        message_ids = [r.xadd(stream, {"i": i}) for i in range(3)]
+        r.xgroup_create(stream, group, 0)
+        r.xreadgroup(group, "consumer1", streams={stream: ">"})
+        # only the last message is idle for long enough to be claimed
+        r.xclaim(
+            stream, group, "consumer1", 0, [message_ids[2]], idle=600000, justid=True
+        )
+        args = (stream, group, "consumer2", 300000)
+
+        assert r.xautoclaim(*args, justid=True, full_reply=True) == [
+            b"0-0",
+            [message_ids[2]],
+            [],
+        ]
+
+        # the default reply is still the list of claimed ids
+        assert r.xautoclaim(*args[:3], 0, justid=True) == message_ids
+
+        # without justid the reply is always complete
+        assert r.xautoclaim(*args, full_reply=True) == [b"0-0", [], []]
+
+    @skip_if_server_version_lt("7.0.0")
+    def test_xautoclaim_justid_full_reply_empty_page(self, r):
+        stream = "stream"
+        group = "group"
+        message_ids = [r.xadd(stream, {"i": i}) for i in range(11)]
+        r.xgroup_create(stream, group, 0)
+        r.xreadgroup(group, "consumer1", streams={stream: ">"})
+        r.xclaim(
+            stream, group, "consumer1", 0, [message_ids[10]], idle=600000, justid=True
+        )
+        args = (stream, group, "consumer2", 300000)
+
+        # COUNT 1 examines at most 10 entries, none of which can be claimed, and
+        # the cursor shows that the scan is not complete
+        cursor, claimed, deleted = r.xautoclaim(
+            *args, count=1, justid=True, full_reply=True
+        )
+        assert (cursor, claimed, deleted) == (message_ids[10], [], [])
+
+        assert r.xautoclaim(
+            *args, start_id=cursor, count=1, justid=True, full_reply=True
+        ) == [b"0-0", [message_ids[10]], []]
+
+    @skip_if_server_version_lt("7.0.0")
+    def test_xautoclaim_justid_full_reply_deleted_ids(self, r):
+        stream = "stream"
+        group = "group"
+        message_id1 = r.xadd(stream, {"john": "wick"})
+        message_id2 = r.xadd(stream, {"johny": "deff"})
+        r.xgroup_create(stream, group, 0)
+        r.xreadgroup(group, "consumer1", streams={stream: ">"})
+        r.xdel(stream, message_id1)
+
+        assert r.xautoclaim(
+            stream, group, "consumer2", 0, justid=True, full_reply=True
+        ) == [b"0-0", [message_id2], [message_id1]]
+
+    @skip_if_server_version_lt("7.0.0")
+    def test_xautoclaim_justid_full_reply_pipeline(self, r):
+        stream = "stream"
+        group = "group"
+        message_id = r.xadd(stream, {"john": "wick"})
+        r.xgroup_create(stream, group, 0)
+        r.xreadgroup(group, "consumer1", streams={stream: ">"})
+
+        pipe = r.pipeline()
+        pipe.xautoclaim(stream, group, "consumer2", 0, justid=True)
+        pipe.xautoclaim(stream, group, "consumer2", 0, justid=True, full_reply=True)
+        assert pipe.execute() == [[message_id], [b"0-0", [message_id], []]]
+
     @skip_if_server_version_lt("6.2.0")
     def test_xautoclaim_negative(self, r):
         stream = "stream"

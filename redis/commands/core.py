@@ -8040,6 +8040,8 @@ class StreamCommands(CommandsProtocol):
         start_id: StreamIdT = "0-0",
         count: int | None = None,
         justid: bool = False,
+        *,
+        full_reply: bool = False,
     ) -> list[Any]: ...
 
     @overload
@@ -8052,6 +8054,8 @@ class StreamCommands(CommandsProtocol):
         start_id: StreamIdT = "0-0",
         count: int | None = None,
         justid: bool = False,
+        *,
+        full_reply: bool = False,
     ) -> Awaitable[list[Any]]: ...
 
     def xautoclaim(
@@ -8063,6 +8067,8 @@ class StreamCommands(CommandsProtocol):
         start_id: StreamIdT = "0-0",
         count: int | None = None,
         justid: bool = False,
+        *,
+        full_reply: bool = False,
     ) -> list[Any] | Awaitable[list[Any]]:
         """
         Transfers ownership of pending stream entries that match the specified
@@ -8079,6 +8085,13 @@ class StreamCommands(CommandsProtocol):
         command attempts to claim. Set to 100 by default.
         justid: optional boolean, false by default. Return just an array of IDs
         of messages successfully claimed, without returning the actual message
+        full_reply: optional boolean, false by default. Only affects calls with
+        justid=True. Return the complete reply, whose first two items are the
+        start ID for the next call and the list of claimed IDs. Redis 7.0 and
+        later add a third item, the list of IDs that were removed from the
+        pending entries list because they no longer exist in the stream. The scan
+        is complete when the returned start ID is 0-0; an empty list of claimed
+        IDs does not mean that it is.
 
         For more information, see https://redis.io/commands/xautoclaim
         """
@@ -8102,6 +8115,8 @@ class StreamCommands(CommandsProtocol):
         if justid:
             pieces.append(b"JUSTID")
             kwargs["parse_justid"] = True
+            if full_reply:
+                kwargs["full_reply"] = True
 
         return self.execute_command("XAUTOCLAIM", *pieces, **kwargs)
 
