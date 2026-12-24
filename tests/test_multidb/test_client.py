@@ -36,7 +36,7 @@ from redis.multidb.exception import (
     UnhealthyDatabaseException,
 )
 from redis.multidb.failover import WeightBasedFailoverStrategy
-from redis.multidb.failure_detector import FailureDetector
+from redis.multidb.failure_detector import CommandFailureDetector, FailureDetector
 from redis.asyncio.multidb.healthcheck import (
     HealthCheck,
     AbstractHealthCheck,
@@ -1802,6 +1802,41 @@ class TestMultiDbClient:
 
                 assert mock_fd.register_failure.call_count == 10
                 assert another_fd.register_failure.call_count == 5
+            finally:
+                client.close()
+
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    def test_added_failure_detector_opens_the_active_database_circuit(
+        self, mock_multi_db_config, mock_db, mock_db1, mock_db2, mock_hc
+    ):
+        databases = create_weighted_list(mock_db, mock_db1, mock_db2)
+        mock_multi_db_config.event_dispatcher = EventDispatcher()
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            client = MultiDBClient(mock_multi_db_config)
+            try:
+                client.set_active_database(mock_db1)
+                client.add_failure_detector(CommandFailureDetector(2, 0.0))
+
+                command_fail_event = OnCommandsFailEvent(
+                    commands=("SET", "key", "value"), exception=ConnectionError("down")
+                )
+                mock_multi_db_config.event_dispatcher.dispatch(command_fail_event)
+                assert mock_db1.circuit.state == CBState.CLOSED
+
+                mock_multi_db_config.event_dispatcher.dispatch(command_fail_event)
+                assert mock_db1.circuit.state == CBState.OPEN
             finally:
                 client.close()
 

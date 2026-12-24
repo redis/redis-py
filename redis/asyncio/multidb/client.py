@@ -409,7 +409,7 @@ class MultiDBClient(AsyncRedisModuleCommands, AsyncCoreCommands):
         """
         Adds a new failure detector to the database.
         """
-        self._failure_detectors.append(failure_detector)
+        self.command_executor.add_failure_detector(failure_detector)
 
     async def execute_command(self, *args, **options):
         """
