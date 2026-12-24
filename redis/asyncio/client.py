@@ -6,6 +6,8 @@ import math
 import re
 import time
 import warnings
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from functools import cached_property
 from typing import (
     TYPE_CHECKING,
@@ -92,6 +94,7 @@ from redis.exceptions import (
     PubSubError,
     RedisError,
     ResponseError,
+    TimeoutError,
     WatchError,
 )
 from redis.himport import HImportRegistry, parse_himport_set_args
@@ -1304,6 +1307,10 @@ class _UncancellableFuture(asyncio.Future):
         return False
 
 
+# The PubSub._exclusive_use() that this task, or the task that started it, is in
+_inside_use: ContextVar[asyncio.Future | None] = ContextVar("_inside_use", default=None)
+
+
 class PubSub:
     """
     PubSub provides publish, subscribe and listen support to Redis channels.
@@ -1311,6 +1318,10 @@ class PubSub:
     After subscribing to one or more channels, the listen() method will block
     until a message arrives on one of the subscribed channels. That message
     will be returned and it's safe to start listening again.
+
+    One task can read messages while other tasks subscribe. If the connection
+    is lost, one of them opens a new one and the others wait for it, even
+    longer than the timeout of get_message().
     """
 
     PUBLISH_MESSAGE_TYPES = ("message", "pmessage", "smessage")
@@ -1364,6 +1375,13 @@ class PubSub:
     #: The per-client OpenTelemetry configuration of the connection pool. Read once
     #: when the pool is assigned: it is passed with every recorded metric.
     otel_config: OTelConfig | None = None
+
+    #: Pending while a task is in _exclusive_use()
+    _current_use: asyncio.Future | None = None
+    #: How many tasks are reading a message
+    _readers = 0
+    #: How many times aclose() took the connection away
+    _closes = 0
 
     async def __aenter__(self) -> Self:
         return self
@@ -1430,13 +1448,23 @@ class PubSub:
                 # Detach before awaiting release, as Pipeline.reset() does, so
                 # the pubsub never holds a connection that is back in the pool.
                 connection, self.connection = self.connection, None
+                self._end_current_use()
                 await self.connection_pool.release(connection)
+            else:
+                self._end_current_use()
             self.channels = {}
             self.pending_unsubscribe_channels = set()
             self.patterns = {}
             self.pending_unsubscribe_patterns = set()
             self.shard_channels = {}
             self.pending_unsubscribe_shard_channels = set()
+
+    def _end_current_use(self) -> None:
+        """Do not let anybody wait for a task that still uses the connection."""
+        self._closes += 1
+        if (use := self._current_use) is not None:
+            self._current_use = None
+            use.set_result(None)
 
     @deprecated_function(version="5.0.1", reason="Use aclose() instead", name="close")
     async def close(self) -> None:
@@ -1484,20 +1512,38 @@ class PubSub:
 
         await self.connect()
         connection = self.connection
-        kwargs = {"check_health": not self.subscribed}
-        await self._execute(connection, connection.send_command, *args, **kwargs)
+        if self.subscribed or self._readers:
+            await self._execute(
+                connection, connection.send_command, *args, check_health=False
+            )
+        else:
+            # The health check of the connection reads the reply itself
+            async with self._exclusive_use():
+                await self._execute(
+                    connection, connection.send_command, *args, check_health=True
+                )
 
     async def connect(self):
         """
         Ensure that the PubSub is connected
         """
-        if self.connection is None:
-            self.connection = await self.connection_pool.get_connection()
-            # register a callback that re-subscribes to any channels we
-            # were listening to when we were disconnected
-            self.connection.register_connect_callback(self.on_connect)
-        else:
-            await self.connection.connect()
+        closes = self._closes
+        async with self._exclusive_use():
+            if closes == self._closes:
+                if self.connection is not None:
+                    await self.connection.connect()
+                else:
+                    connection = await self.connection_pool.get_connection()
+                    if closes == self._closes:
+                        self.connection = connection
+                        # register a callback that re-subscribes to any channels
+                        # we were listening to when we were disconnected
+                        connection.register_connect_callback(self.on_connect)
+                    else:
+                        await self.connection_pool.release(connection)
+            if closes != self._closes:
+                # aclose() was called while this task waited or connected
+                raise ConnectionError("PubSub connection was released")
         if self.push_handler_func is not None:
             self.connection._parser.set_pubsub_push_handler(self.push_handler_func)
 
@@ -1511,6 +1557,56 @@ class PubSub:
             )
         )
 
+    @asynccontextmanager
+    async def _exclusive_use(self):
+        """
+        Let the other tasks wait while this one opens or checks the connection.
+
+        One task may read messages while others subscribe. But a handshake and a
+        health check read the replies to their own commands. If they fail, the
+        waiting tasks get the same error: their own retries, one task after the
+        other, would take much longer.
+        """
+        while (use := self._current_use) is not None:
+            if _inside_use.get() is use:
+                # For example on_connect(), which subscribes in the handshake
+                yield
+                return
+            try:
+                await asyncio.shield(use)
+            finally:
+                # The traceback of the error holds this frame: no reference cycle
+                use = None
+        self._current_use = use = asyncio.get_running_loop().create_future()
+        outer_use = _inside_use.get()
+        _inside_use.set(use)
+        try:
+            yield
+        except (ConnectionError, TimeoutError) as error:
+            if not use.done():
+                use.set_exception(error)
+                # Mark it as retrieved, there may be no waiting task
+                use.exception()
+            raise
+        finally:
+            if _inside_use.get() is use:
+                _inside_use.set(outer_use)
+            if self._current_use is use:
+                self._current_use = None
+            if not use.done():
+                use.set_result(None)
+            use = None
+
+    async def _ensure_connected(self, conn) -> None:
+        """Open conn if needed. Wait if another task uses it alone."""
+        if self._current_use is None and conn.is_connected and not conn._needs_auth:
+            return
+        async with self._exclusive_use():
+            if conn is not self.connection:
+                # aclose() released it while this task waited
+                raise ConnectionError("PubSub connection was released")
+            await conn.connect()
+
     async def _reconnect(
         self,
         conn,
@@ -1518,12 +1614,15 @@ class PubSub:
         failure_count: int | None = None,
         start_time: float | None = None,
         command_name: str | None = None,
+        writer: asyncio.StreamWriter | None = None,
     ):
         """
         The supported exceptions are already checked in the
         retry object so we don't need to do it here.
 
         In this error handler we are trying to reconnect to the server.
+        If writer, the socket that failed, is given and another task has
+        already replaced it, there is nothing left to do.
         """
         if conn is not self.connection:
             # aclose() detached conn and released it to the pool while this
@@ -1551,8 +1650,13 @@ class PubSub:
         # handshake that must run again cannot run on a subscribed socket.
         # RESP2 rejects it, and on RESP3 its reads would swallow pubsub
         # messages.
-        await conn.disconnect(error=error, failure_count=failure_count)
-        await conn.connect()
+        async with self._exclusive_use():
+            if conn is not self.connection:
+                raise error or ConnectionError("PubSub connection was released")
+            if writer is not None and conn._writer not in (None, writer):
+                return
+            await conn.disconnect(error=error, failure_count=failure_count)
+            await conn.connect()
 
     async def _execute(self, conn, command, *args, **kwargs):
         """
@@ -1571,12 +1675,17 @@ class PubSub:
         start_time = time.monotonic()
         # Track actual retry attempts for error reporting
         actual_retry_attempts = 0
+        # The socket of the current attempt
+        writer = None
 
         async def attempt():
+            nonlocal writer
+            await self._ensure_connected(conn)
             # aclose() can detach and release conn between two attempts, even
             # from inside the reconnect itself, so check it on every one
             if conn is not self.connection:
                 raise ConnectionError("PubSub connection was released")
+            writer = conn._writer
             return await command(*args, **kwargs)
 
         def failure_callback(error, failure_count):
@@ -1584,7 +1693,9 @@ class PubSub:
                 add_debug_log_for_operation_failure(conn, error, args)
             nonlocal actual_retry_attempts
             actual_retry_attempts = failure_count
-            return self._reconnect(conn, error, failure_count, start_time, command_name)
+            return self._reconnect(
+                conn, error, failure_count, start_time, command_name, writer
+            )
 
         try:
             response = await conn.retry.call_with_retry(
@@ -1663,10 +1774,7 @@ class PubSub:
                 "did you forget to call subscribe() or psubscribe()?"
             )
 
-        await self.check_health()
-
-        if not conn.is_connected:
-            await conn.connect()
+        await self._ensure_connected(conn)
 
         # Block=True: signal "no timeout" to conn.read_response via
         # math.inf. The connection treats math.inf as the per-read
@@ -1683,13 +1791,18 @@ class PubSub:
         # Connection.read_response signature so it must wait for a
         # major release.
         read_timeout = math.inf if block else timeout
-        response = await self._execute(
-            conn,
-            conn.read_response,
-            timeout=read_timeout,
-            disconnect_on_error=False,
-            push_request=True,
-        )
+        self._readers += 1
+        try:
+            await self.check_health()
+            response = await self._execute(
+                conn,
+                conn.read_response,
+                timeout=read_timeout,
+                disconnect_on_error=False,
+                push_request=True,
+            )
+        finally:
+            self._readers -= 1
 
         if conn.health_check_interval and response in self.health_check_response:
             # ignore the health check message as user might not expect it
