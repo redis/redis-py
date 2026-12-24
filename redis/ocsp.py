@@ -1,5 +1,6 @@
 import base64
 import datetime
+import hashlib
 import ssl
 from urllib.parse import quote, urlparse
 
@@ -8,6 +9,7 @@ import requests
 from cryptography import hazmat, x509
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat import backends
+from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.dsa import DSAPublicKey
 from cryptography.hazmat.primitives.asymmetric.ec import ECDSA, EllipticCurvePublicKey
 from cryptography.hazmat.primitives.asymmetric.padding import PKCS1v15
@@ -173,8 +175,43 @@ def _get_certificates(certs, issuer_cert, responder_name, responder_hash):
     return certificates
 
 
+def _read_der_tlv(data, offset):
+    tag = data[offset]
+    pos = offset + 1
+    first = data[pos]
+    pos += 1
+    if first < 0x80:
+        length = first
+    else:
+        num_bytes = first & 0x7F
+        length = int.from_bytes(data[pos : pos + num_bytes], "big")
+        pos += num_bytes
+    end = pos + length
+    return tag, data[pos:end], end
+
+
 def _get_pubkey_hash(certificate):
-    return x509.SubjectKeyIdentifier.from_public_key(certificate.public_key()).digest
+    # Compute the RFC 5280 §4.2.1.2 / RFC 6960 §4.2.1 SHA-1 hash of the
+    # subjectPublicKey BIT STRING from SubjectPublicKeyInfo DER, passing
+    # usedforsecurity=False so identifier matching works under FIPS builds
+    # (cryptography's SubjectKeyIdentifier.from_public_key uses security-default
+    # hashlib.sha1 on supported older releases such as 41.0.7).
+    spki = certificate.public_key().public_bytes(
+        serialization.Encoding.DER,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    seq_tag, seq_body, _ = _read_der_tlv(spki, 0)
+    alg_tag, _, next_pos = _read_der_tlv(seq_body, 0)
+    bit_tag, bit_body, _ = _read_der_tlv(seq_body, next_pos)
+    if (
+        seq_tag != 0x30
+        or alg_tag != 0x30
+        or bit_tag != 0x03
+        or not bit_body
+        or bit_body[0] != 0
+    ):
+        raise ValueError("invalid SubjectPublicKeyInfo DER")
+    return hashlib.sha1(bit_body[1:], usedforsecurity=False).digest()
 
 
 def ocsp_staple_verifier(con, ocsp_bytes, expected=None):

@@ -1277,3 +1277,25 @@ class TestOCSPCertificateBinding:
         with pytest.raises(ConnectionError) as e:
             _check_certificate(ca, cert, response)
         assert "not authorized for ocsp signing" in str(e.value)
+
+    def test_check_certificate_by_key_fips_sha1_policy(self, monkeypatch):
+        # Under a FIPS OpenSSL provider that rejects security-default SHA-1,
+        # computing ResponderID.byKey hashes must pass usedforsecurity=False.
+        import hashlib
+
+        from redis.ocsp import _check_certificate
+
+        ca, ca_key = self._make_typed_certificate("Test CA", 1, key_type="rsa", ca=True)
+        cert, _ = self._make_typed_certificate("node", 111, signing_key=ca_key)
+        response = self._good_by_key_response(ca, ca_key, cert)
+
+        real_sha1 = hashlib.sha1
+
+        def fips_sha1(data=b"", *, usedforsecurity=True):
+            if usedforsecurity:
+                raise ValueError("[digital envelope routines] unsupported")
+            return real_sha1(data, usedforsecurity=False)
+
+        monkeypatch.setattr(hashlib, "sha1", fips_sha1)
+
+        assert _check_certificate(ca, cert, response) is True
