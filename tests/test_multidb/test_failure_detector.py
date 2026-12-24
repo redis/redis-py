@@ -127,3 +127,49 @@ class TestCommandFailureDetector:
         fd.register_failure(ConnectionError(), ("SET", "key1", "value1"))
 
         assert mock_db.circuit.state == CBState.OPEN
+
+    def test_failure_detector_drops_failures_from_an_expired_window(self):
+        # No command succeeds, so only the failures can move the window on.
+        with patch("redis.multidb.failure_detector.datetime") as mock_datetime:
+            mock_datetime.now.return_value = datetime(2026, 1, 1)
+            fd = CommandFailureDetector(3, 0.0, 1)
+            mock_db = Mock(spec=Database)
+            mock_db.circuit.state = CBState.CLOSED
+            mock_ce = Mock(spec=SyncCommandExecutor)
+            mock_ce.active_database = mock_db
+            fd.set_command_executor(mock_ce)
+
+            for _ in range(5):
+                fd.register_failure(Exception(), ("GET", "key"))
+                mock_datetime.now.return_value += timedelta(seconds=1)
+
+            assert mock_db.circuit.state == CBState.CLOSED
+
+            for _ in range(3):
+                fd.register_failure(Exception(), ("GET", "key"))
+
+            assert mock_db.circuit.state == CBState.OPEN
+
+    def test_failure_detector_drops_executions_from_an_expired_window(self):
+        with patch("redis.multidb.failure_detector.datetime") as mock_datetime:
+            mock_datetime.now.return_value = datetime(2026, 1, 1)
+            fd = CommandFailureDetector(3, 0.5, 1)
+            mock_db = Mock(spec=Database)
+            mock_db.circuit.state = CBState.CLOSED
+            mock_ce = Mock(spec=SyncCommandExecutor)
+            mock_ce.active_database = mock_db
+            fd.set_command_executor(mock_ce)
+
+            mock_datetime.now.return_value += timedelta(milliseconds=1)
+            for _ in range(100):
+                fd.register_command_execution(("GET", "key"))
+            mock_datetime.now.return_value += timedelta(seconds=1)
+
+            fd.register_failure(Exception(), ("GET", "key"))
+            fd.register_failure(Exception(), ("GET", "key"))
+            assert mock_db.circuit.state == CBState.CLOSED
+
+            # The 100 executions are out of the window, so they must not dilute
+            # the failure rate.
+            fd.register_failure(Exception(), ("GET", "key"))
+            assert mock_db.circuit.state == CBState.OPEN
