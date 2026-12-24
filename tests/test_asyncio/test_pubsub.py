@@ -1633,13 +1633,13 @@ class TestPubSubUnansweredHealthCheck:
         return peer
 
     async def test_get_message_reconnects(self, r: redis.Redis, pubsub):
+        # On RESP2 the handshake then reads nothing that could count as a reply
+        pubsub.connection.driver_info = None
         with await self._silence(pubsub.connection) as peer:
             assert await wait_for_message(pubsub, timeout=5) == make_message(
                 "subscribe", "foo", 1
             )
             assert b"PING" in peer.recv(65536)
-        # The new connection does not wait for replies to the old one
-        assert pubsub._health_check_sent_at is None
 
         await r.publish("foo", "hello")
         assert await wait_for_message(pubsub) == make_message("message", "foo", "hello")
@@ -1675,17 +1675,13 @@ class TestPubSubUnansweredHealthCheck:
         peers[0].close()
         assert attempts.call_count == 2
 
-    async def test_next_get_message_reconnects_if_timeouts_are_not_retried(
-        self, pubsub
-    ):
-        """The connections of cluster nodes have such a retry policy."""
-        pubsub.connection.retry = Retry(
-            NoBackoff(), 0, supported_errors=(ConnectionError,)
-        )
+    async def test_reconnects_without_retries(self, pubsub):
+        """Clients from from_url() have no retries. They need none for this."""
+        pubsub.connection.retry = Retry(NoBackoff(), 0)
         with await self._silence(pubsub.connection):
-            with pytest.raises(TimeoutError, match="health check"):
-                await wait_for_message(pubsub, timeout=5)
-            assert await wait_for_message(pubsub) == make_message("subscribe", "foo", 1)
+            assert await wait_for_message(pubsub, timeout=5) == make_message(
+                "subscribe", "foo", 1
+            )
 
     async def test_closed_connection_moves_to_the_new_master(self, pubsub):
         """A due health check asks Sentinel, as the last address may be outdated."""

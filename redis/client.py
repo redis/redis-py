@@ -1629,7 +1629,7 @@ class PubSub:
         def try_read():
             if not block:
                 if not conn.can_read(timeout=timeout):
-                    self._raise_if_health_check_failed(conn)
+                    self._disconnect_if_health_check_failed(conn)
                     return None
                 read_timeout = timeout
             else:
@@ -1711,15 +1711,13 @@ class PubSub:
             return None
         return time.monotonic() - sent_at
 
-    def _raise_if_health_check_failed(self, conn) -> None:
+    def _disconnect_if_health_check_failed(self, conn) -> None:
         """
-        Close the connection and raise TimeoutError if the reply to a health
-        check is overdue.
+        Close the connection if the reply to a health check is overdue.
 
         A connection can be dead without an error on its socket, for example
-        when the server hangs or its machine is gone. The retry layer or, if it
-        does not cover timeouts, the next read opens a new connection, and
-        on_connect() restores the subscriptions.
+        when the server hangs or its machine is gone. The next read opens a new
+        connection, and on_connect() restores the subscriptions.
         """
         age = self._unanswered_health_check_age(conn)
         if age is None or age < (conn.socket_timeout or conn.health_check_interval):
@@ -1729,7 +1727,6 @@ class PubSub:
             return
         error = TimeoutError("Timeout waiting for the reply to a health check")
         conn.disconnect(error=error, health_check_failed=True)
-        raise error
 
     def _normalize_keys(self, data) -> Dict:
         """
@@ -1890,9 +1887,10 @@ class PubSub:
         before returning. Timeout should be specified as a floating point
         number, or None, to wait indefinitely.
 
-        With a ``health_check_interval``, the connection is replaced by a new
-        one if the reply to a health check is overdue, unless timeout is None.
-        TimeoutError is raised if the retry policy does not cover it.
+        With a ``health_check_interval``, the connection is closed if the reply
+        to a health check is overdue, unless timeout is None. The next call
+        connects again, which can take longer than timeout. Messages published
+        in the meantime are lost.
         """
         if not self.subscribed:
             # Wait for subscription

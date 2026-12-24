@@ -1997,17 +1997,18 @@ class TestPubSubUnansweredHealthCheck:
         return peer
 
     def test_get_message_reconnects(self, r, pubsub):
+        # On RESP2 the handshake then reads nothing that could count as a reply
+        pubsub.connection.driver_info = None
         with self._silence(pubsub.connection) as peer:
             assert wait_for_message(pubsub, timeout=5) == make_message(
                 "subscribe", "foo", 1
             )
             assert b"PING" in peer.recv(65536)
-        # The new connection does not wait for replies to the old one
-        assert pubsub.health_check_response_counter == 0
-        assert pubsub._health_check_sent_at is None
 
         r.publish("foo", "hello")
         assert wait_for_message(pubsub) == make_message("message", "foo", "hello")
+        # The new connection does not wait for replies to the old one
+        assert pubsub.health_check_response_counter == 0
 
     @pytest.mark.parametrize("connect_func", [None, lambda conn: conn.on_connect()])
     def test_reconnects_if_the_first_attempt_fails(self, pubsub, connect_func):
@@ -2026,15 +2027,13 @@ class TestPubSubUnansweredHealthCheck:
                 )
         assert attempts.call_count == 2
 
-    def test_next_get_message_reconnects_if_timeouts_are_not_retried(self, pubsub):
-        """The connections of cluster nodes have such a retry policy."""
-        pubsub.connection.retry = Retry(
-            NoBackoff(), 0, supported_errors=(ConnectionError,)
-        )
+    def test_reconnects_without_retries(self, pubsub):
+        """Clients from from_url() have no retries. They need none for this."""
+        pubsub.connection.retry = Retry(NoBackoff(), 0)
         with self._silence(pubsub.connection):
-            with pytest.raises(TimeoutError, match="health check"):
-                wait_for_message(pubsub, timeout=5)
-            assert wait_for_message(pubsub) == make_message("subscribe", "foo", 1)
+            assert wait_for_message(pubsub, timeout=5) == make_message(
+                "subscribe", "foo", 1
+            )
 
     def test_closed_connection_moves_to_the_new_master(self, pubsub):
         """A due health check asks Sentinel, as the last address may be outdated."""
