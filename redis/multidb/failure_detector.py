@@ -69,12 +69,10 @@ class CommandFailureDetector(FailureDetector):
         with self._lock:
             self._reset_expired_window()
 
-            if self._error_types:
-                if type(exception) in self._error_types:
-                    self._failures_count += 1
-            else:
-                self._failures_count += 1
+            if self._error_types and type(exception) not in self._error_types:
+                return
 
+            self._failures_count += 1
             self._check_threshold()
 
     def set_command_executor(self, command_executor) -> None:

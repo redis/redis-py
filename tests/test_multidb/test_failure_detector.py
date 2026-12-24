@@ -173,3 +173,22 @@ class TestCommandFailureDetector:
             # the failure rate.
             fd.register_failure(Exception(), ("GET", "key"))
             assert mock_db.circuit.state == CBState.OPEN
+
+    def test_failure_detector_ignores_excluded_errors_in_a_new_window(self):
+        with patch("redis.multidb.failure_detector.datetime") as mock_datetime:
+            mock_datetime.now.return_value = datetime(2026, 1, 1)
+            fd = CommandFailureDetector(0, 0.5, 1, [ConnectionError])
+            mock_db = Mock(spec=Database)
+            mock_db.circuit.state = CBState.CLOSED
+            mock_ce = Mock(spec=SyncCommandExecutor)
+            mock_ce.active_database = mock_db
+            fd.set_command_executor(mock_ce)
+
+            fd.register_command_execution(("GET", "key"))
+            mock_datetime.now.return_value += timedelta(seconds=1)
+
+            fd.register_failure(TimeoutError(), ("GET", "key"))
+            assert mock_db.circuit.state == CBState.CLOSED
+
+            fd.register_failure(ConnectionError(), ("GET", "key"))
+            assert mock_db.circuit.state == CBState.OPEN
