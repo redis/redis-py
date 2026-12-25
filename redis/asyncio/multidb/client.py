@@ -371,6 +371,9 @@ class MultiDBClient(AsyncRedisModuleCommands, AsyncCoreCommands):
     async def remove_database(self, database: AsyncDatabase):
         """
         Removes a database from the database list.
+
+        If it was the active database, the healthy database with the highest
+        weight becomes active.
         """
         weight = self._databases.remove(database)
         # The client is left open for in-flight commands when the database
@@ -385,6 +388,13 @@ class MultiDBClient(AsyncRedisModuleCommands, AsyncCoreCommands):
             await self.command_executor.set_active_database(
                 highest_weighted_db, GeoFailoverReason.MANUAL
             )
+        elif database is self.command_executor.active_database:
+            for remaining_db, _ in self._databases:
+                if remaining_db.circuit.state == CBState.CLOSED:
+                    await self.command_executor.set_active_database(
+                        remaining_db, GeoFailoverReason.MANUAL
+                    )
+                    break
 
     async def update_database_weight(self, database: AsyncDatabase, weight: float):
         """
