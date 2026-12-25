@@ -61,6 +61,30 @@ class TestBackgroundScheduler:
         assert execute_counter == 1
         assert called - registered >= 0.1 - EVENT_LOOP_TIMER_SLACK
 
+    @pytest.mark.parametrize("error", [None, ValueError("callback failed")])
+    def test_run_once_releases_its_thread_and_loop(self, error):
+        """
+        The thread and event loop serve a single callback, so they must not
+        outlive it, even when it raises.
+        """
+        threads = []
+
+        def callback():
+            threads.append(threading.current_thread())
+            if error is not None:
+                raise error
+
+        scheduler = BackgroundScheduler()
+        try:
+            scheduler.run_once(0.01, callback)
+            _wait_until(lambda: threads)
+
+            threads[0].join(timeout=5.0)
+            assert not threads[0].is_alive()
+            assert scheduler._event_loops == []
+        finally:
+            scheduler.stop()
+
     @pytest.mark.parametrize(
         "interval,min_call_count",
         [
