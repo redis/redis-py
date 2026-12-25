@@ -59,7 +59,15 @@ class BackgroundScheduler:
 
         thread = threading.Thread(
             target=_start_event_loop_in_thread,
-            args=(loop, self._call_later, delay, callback, *args),
+            args=(
+                loop,
+                self._call_later,
+                delay,
+                self._execute_once,
+                loop,
+                callback,
+                *args,
+            ),
             daemon=True,
         )
         thread.start()
@@ -422,6 +430,18 @@ class BackgroundScheduler:
             if self._stopped:
                 return
         self._next_timer = loop.call_later(delay, callback, *args)
+
+    def _execute_once(self, loop: asyncio.AbstractEventLoop, callback: Callable, *args):
+        """
+        Executes callable task and stops the loop that was created for it.
+        """
+        try:
+            callback(*args)
+        finally:
+            with self._lock:
+                if loop in self._event_loops:
+                    self._event_loops.remove(loop)
+            loop.stop()
 
     def _call_later_recurring(
         self,
