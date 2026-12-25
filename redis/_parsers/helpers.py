@@ -41,6 +41,10 @@ def decode_info(response, encoder):
         return response.decode(encoder.encoding, errors="replace")
 
 
+# INFO fields holding a filesystem path, which can contain "," or "=".
+_INFO_PATH_FIELDS = frozenset({"config_file", "executable"})
+
+
 def parse_info(response, **options):
     """Parse the result of Redis's INFO command into a Python dict"""
     info = {}
@@ -83,6 +87,8 @@ def parse_info(response, **options):
                     # Hardcode a list for key 'modules' since there could be
                     # multiple lines that started with 'module'
                     info.setdefault("modules", []).append(get_value(value))
+                elif key in _INFO_PATH_FIELDS:
+                    info[key] = value
                 else:
                     info[key] = get_value(value)
             else:

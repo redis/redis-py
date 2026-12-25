@@ -91,6 +91,24 @@ list_two:a b=foo,,c,d=bar,e,
 
 
 @pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/etc/redis/redis.conf",
+        "/etc/redis=prod/redis.conf",
+        "/etc/redis,prod/redis.conf",
+        "",
+    ],
+)
+def test_parse_info_path_fields_stay_strings(path):
+    info = parse_info(f"config_file:{path}\r\nexecutable:{path}\r\ntcp_port:6379")
+
+    assert info["config_file"] == path
+    assert info["executable"] == path
+    assert info["tcp_port"] == 6379
+
+
+@pytest.mark.fixed_client
 def test_parse_client_list():
     response = "id=7 addr=/tmp/redis sock/redis.sock:0 fd=9 name=test=_complex_[name] age=-1 idle=0 cmd=client|list user=default lib-name=go-redis(,go1.24.4) lib-ver="
     expected = [
