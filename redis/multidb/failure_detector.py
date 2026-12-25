@@ -67,12 +67,12 @@ class CommandFailureDetector(FailureDetector):
 
     def register_failure(self, exception: Exception, cmd: tuple) -> None:
         with self._lock:
-            if self._error_types:
-                if type(exception) in self._error_types:
-                    self._failures_count += 1
-            else:
-                self._failures_count += 1
+            self._reset_expired_window()
 
+            if self._error_types and type(exception) not in self._error_types:
+                return
+
+            self._failures_count += 1
             self._check_threshold()
 
     def set_command_executor(self, command_executor) -> None:
@@ -80,9 +80,7 @@ class CommandFailureDetector(FailureDetector):
 
     def register_command_execution(self, cmd: tuple) -> None:
         with self._lock:
-            if not self._start_time < datetime.now() < self._end_time:
-                self._reset()
-
+            self._reset_expired_window()
             self._commands_executed += 1
 
     def _check_threshold(self):
@@ -90,6 +88,12 @@ class CommandFailureDetector(FailureDetector):
             math.ceil(self._commands_executed * self._failure_rate_threshold)
         ):
             self._command_executor.active_database.circuit.state = CBState.OPEN
+            self._reset()
+
+    def _reset_expired_window(self) -> None:
+        # The start is inclusive: a coarse clock can return the same time for
+        # several calls, and resetting on each would drop what they registered.
+        if not self._start_time <= datetime.now() < self._end_time:
             self._reset()
 
     def _reset(self) -> None:
