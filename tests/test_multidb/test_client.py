@@ -1709,6 +1709,64 @@ class TestMultiDbClient:
                 client.close()
 
     @pytest.mark.parametrize(
+        "active,unhealthy,removed,expected",
+        [
+            # The active database is removed, the next highest weight is down
+            (1, 2, 1, "OK"),
+            # The active database is removed, a higher weight is still down
+            (2, 1, 2, "OK"),
+            # Another database is removed, so the active one stays
+            (2, 1, 0, "OK2"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    def test_remove_database_with_unhealthy_highest_weighted_database(
+        self,
+        mock_multi_db_config,
+        mock_db,
+        mock_db1,
+        mock_db2,
+        active,
+        unhealthy,
+        removed,
+        expected,
+    ):
+        """
+        Validates that commands stop going to a removed active database when the
+        highest weighted remaining database is unhealthy.
+        """
+        dbs = [mock_db, mock_db1, mock_db2]
+        databases = create_weighted_list(*dbs)
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            mock_db.client.execute_command.return_value = "OK"
+            mock_db1.client.execute_command.return_value = "OK1"
+            mock_db2.client.execute_command.return_value = "OK2"
+
+            client = MultiDBClient(mock_multi_db_config)
+            try:
+                assert client.set("key", "value") == "OK1"
+                client.set_active_database(dbs[active])
+                dbs[unhealthy].circuit.state = CBState.OPEN
+
+                client.remove_database(dbs[removed])
+
+                assert client.set("key", "value") == expected
+            finally:
+                client.close()
+
+    @pytest.mark.parametrize(
         "mock_multi_db_config,mock_db, mock_db1, mock_db2",
         [
             (

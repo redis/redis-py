@@ -1419,6 +1419,62 @@ class TestMultiDbClient:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
+        "active,unhealthy,removed,expected",
+        [
+            # The active database is removed, the next highest weight is down
+            (1, 2, 1, "OK"),
+            # The active database is removed, a higher weight is still down
+            (2, 1, 2, "OK"),
+            # Another database is removed, so the active one stays
+            (2, 1, 0, "OK2"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "mock_multi_db_config,mock_db, mock_db1, mock_db2",
+        [
+            (
+                {},
+                {"weight": 0.2, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.7, "circuit": {"state": CBState.CLOSED}},
+                {"weight": 0.5, "circuit": {"state": CBState.CLOSED}},
+            ),
+        ],
+        indirect=True,
+    )
+    async def test_remove_database_with_unhealthy_highest_weighted_database(
+        self,
+        mock_multi_db_config,
+        mock_db,
+        mock_db1,
+        mock_db2,
+        active,
+        unhealthy,
+        removed,
+        expected,
+    ):
+        """
+        Validates that commands stop going to a removed active database when the
+        highest weighted remaining database is unhealthy.
+        """
+        dbs = [mock_db, mock_db1, mock_db2]
+        databases = create_weighted_list(*dbs)
+
+        with patch.object(mock_multi_db_config, "databases", return_value=databases):
+            mock_db.client.execute_command.return_value = "OK"
+            mock_db1.client.execute_command.return_value = "OK1"
+            mock_db2.client.execute_command.return_value = "OK2"
+
+            async with MultiDBClient(mock_multi_db_config) as client:
+                assert await client.set("key", "value") == "OK1"
+                await client.set_active_database(dbs[active])
+                dbs[unhealthy].circuit.state = CBState.OPEN
+
+                await client.remove_database(dbs[removed])
+
+                assert await client.set("key", "value") == expected
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
         "mock_multi_db_config,mock_db, mock_db1, mock_db2",
         [
             (
