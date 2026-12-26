@@ -8,6 +8,7 @@ in tests/test_asyncio/test_scenario/async_scenario_workloads.py.
 """
 
 from collections import Counter, defaultdict
+from contextvars import ContextVar
 import logging
 import threading
 import time
@@ -43,6 +44,9 @@ INCR_SCRIPT = "return redis.call('INCR', KEYS[1])"
 # how long a producer pauses between its rounds, so the queues stay mostly empty.
 BLOCKING_TIMEOUT = 1
 BLOCKING_PRODUCER_PAUSE_SECONDS = 0.2
+# The index of the app worker the current thread or task runs, or None outside
+# the workers.
+current_worker: ContextVar[int | None] = ContextVar("current_worker", default=None)
 
 
 def keys_on_every_primary(
@@ -106,6 +110,14 @@ class WorkloadStats:
     # last timeout.
     recovered: list[CommandError] = field(default_factory=list)
     ok_per_second: dict[int, int] = field(default_factory=lambda: defaultdict(int))
+    # (worker index, second) -> commands of the worker that succeeded in that
+    # second. A slowdown of every worker means each command takes longer. Workers
+    # that stall while the others keep their pace mean something else.
+    ok_by_worker: dict[tuple[int, int], int] = field(
+        default_factory=lambda: defaultdict(int)
+    )
+    # the indexes of the workers that started
+    workers: set[int] = field(default_factory=set)
     started_at: float = field(default_factory=_now)
     # counter key -> acknowledged increments, and increments that raised (and so
     # may or may not have been applied). A raised increment counts once for
@@ -117,9 +129,19 @@ class WorkloadStats:
     # sent the increment again
     retried: dict[str, int] = field(default_factory=lambda: defaultdict(int))
 
-    def ok(self, count: int = 1):
+    def start_worker(self, index: int):
+        """Attribute the commands of the current thread or task to worker index."""
+        current_worker.set(index)
         with self.lock:
-            self.ok_per_second[int(_now() - self.started_at)] += count
+            self.workers.add(index)
+
+    def ok(self, count: int = 1):
+        second = int(_now() - self.started_at)
+        worker = current_worker.get()
+        with self.lock:
+            self.ok_per_second[second] += count
+            if worker is not None:
+                self.ok_by_worker[(worker, second)] += count
 
     def failed(
         self,
@@ -178,6 +200,22 @@ class WorkloadStats:
             ok = sum(n for s, n in self.ok_per_second.items() if first <= s <= last)
             failed = sum(1 for e in self.errors if start <= e.at <= end)
         return ok + failed
+
+    def worker_commands(self, start: float, end: float) -> dict[int, int]:
+        """The commands of each worker that succeeded between start and end.
+
+        Every worker that started is listed, with 0 if it did not succeed between
+        start and end.
+        """
+        first = int(start - self.started_at)
+        last = int(end - self.started_at)
+        counts: dict[int, int] = defaultdict(int)
+        with self.lock:
+            workers = sorted(self.workers)
+            for (worker, second), n in self.ok_by_worker.items():
+                if first <= second <= last:
+                    counts[worker] += n
+        return {worker: counts[worker] for worker in workers}
 
     def errors_between(self, start: float, end: float) -> int:
         with self.lock:
@@ -626,6 +664,7 @@ class ScenarioApp:
 
     def _worker(self, index: int):
         iteration = 0
+        self.stats.start_worker(index)
         with bound_to(self.monitor):
             while not self._stop.is_set():
                 self.workload.round(self, index, self.keys[index], iteration)

@@ -29,6 +29,7 @@ from tests.test_scenario.scenario_monitor import (
     _primaries,
     _socket_of,
     record,
+    record_handshake,
     record_relaxed,
     record_sent,
     record_socket_state,
@@ -44,8 +45,13 @@ from tests.test_scenario.scenario_monitor import (
 class AsyncClientMonitor(ClientMonitor):
     """The async counterpart of ClientMonitor: the sampler is a task."""
 
-    def __init__(self, snapshot: Callable[[], ClientSnapshot], name: str = ""):
-        super().__init__(snapshot, name)
+    def __init__(
+        self,
+        snapshot: Callable[[], ClientSnapshot],
+        name: str = "",
+        request_rtts: Callable[[], dict[str, list[float]]] | None = None,
+    ):
+        super().__init__(snapshot, name, request_rtts)
         self._task: asyncio.Task | None = None
 
     def start(self):
@@ -80,10 +86,12 @@ def instrument(monkeypatch):
         address = f"{self.host}:{self.port}"
         record("dial", address)
         try:
-            return await original_connect(self)
+            result = await original_connect(self)
         except BaseException as e:
             record("dial_failure", address, e)
             raise
+        record_handshake(_socket_of(self))
+        return result
 
     async def connect_check_health(self, *args, **kwargs):
         try:
