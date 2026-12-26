@@ -94,8 +94,9 @@ def _socket_is_closed(sock) -> bool:
         finally:
             sock.settimeout(timeout)
     except NONBLOCKING_EXCEPTIONS:
-        # Transient would-block: data may still arrive, keep the connection.
-        return False
+        # POLLIN can go stale, but a Linux socket error queue can keep
+        # POLLERR asserted with no readable data, making a timed recv spin.
+        return bool(revents & select.POLLERR)
     except ValueError:
         # SSL sockets do not support recv() flags; their buffered plaintext is
         # covered by the pending() check above, so fall back to the poll
