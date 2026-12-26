@@ -654,6 +654,14 @@ class TestExtractExpireFlags:
 
     def test_ex_as_timedelta_uses_total_seconds(self):
         assert extract_expire_flags(ex=timedelta(minutes=1)) == ["EX", 60]
+        assert extract_expire_flags(ex=timedelta(seconds=-60)) == ["EX", -60]
+
+    def test_ex_as_subsecond_timedelta_uses_px(self):
+        # EX only takes whole seconds; truncating would turn 500 ms into
+        # EX 0, which the server rejects as an invalid expire time.
+        assert extract_expire_flags(ex=timedelta(milliseconds=500)) == ["PX", 500]
+        assert extract_expire_flags(ex=timedelta(seconds=1.5)) == ["PX", 1500]
+        assert extract_expire_flags(ex=timedelta(milliseconds=-500)) == ["PX", -500]
 
     def test_ex_as_digit_string(self):
         assert extract_expire_flags(ex="60") == ["EX", 60]
@@ -709,6 +717,10 @@ class TestExtractExpireFlags:
     def test_exat_as_datetime_uses_timestamp(self):
         when = datetime(2023, 11, 14, 22, 13, 20, tzinfo=timezone.utc)
         assert extract_expire_flags(exat=when) == ["EXAT", int(when.timestamp())]
+
+    def test_exat_as_datetime_with_microseconds_uses_pxat(self):
+        when = datetime(2023, 11, 14, 22, 13, 20, 500000, tzinfo=timezone.utc)
+        assert extract_expire_flags(exat=when) == ["PXAT", 1700000000500]
 
     def test_pxat_as_int(self):
         assert extract_expire_flags(pxat=1700000000000) == ["PXAT", 1700000000000]
