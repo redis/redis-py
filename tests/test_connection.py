@@ -447,6 +447,121 @@ def test_socket_is_closed_handles_stale_readiness(timeout):
 
 
 @pytest.mark.fixed_client
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux SO_TIMESTAMPING")
+@pytest.mark.skipif(not HIREDIS_AVAILABLE, reason="hiredis is not installed")
+@pytest.mark.timeout(5)
+class TestHiredisPollerr:
+    MESSAGE = b"*3\r\n$7\r\nmessage\r\n$2\r\nch\r\n$5\r\nhello\r\n"
+
+    @pytest.fixture
+    def listener(self):
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            listener.settimeout(2)
+            yield listener
+
+    def _queue_pollerr(self, conn):
+        # A software TX timestamp stays on the Linux socket error queue,
+        # keeping POLLERR asserted without a pending SO_ERROR or reply (#4849).
+        sock = conn._sock
+        try:
+            # SO_TIMESTAMPING, SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_SOFTWARE
+            sock.setsockopt(socket.SOL_SOCKET, 37, (1 << 1) | (1 << 4))
+        except OSError as exc:
+            pytest.skip(f"SO_TIMESTAMPING unavailable: {exc}")
+        conn.send_command("PING")
+        poller = select.poll()
+        poller.register(sock, select.POLLIN)
+        assert poller.poll(1000) == [(sock.fileno(), select.POLLERR)]
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+        return poller
+
+    @pytest.fixture
+    def pollerr_connection(self, listener):
+        host, port = listener.getsockname()
+        conn = Connection(host=host, port=port, protocol=2, driver_info=None)
+        try:
+            conn.connect()
+            with listener.accept()[0] as server:
+                poller = self._queue_pollerr(conn)
+                yield conn, server, poller
+        finally:
+            conn.disconnect()
+
+    @pytest.mark.parametrize("timeout", [0.1, None, 0])
+    def test_error_only_is_closed(self, pollerr_connection, timeout):
+        conn, _, _ = pollerr_connection
+        sock = conn._sock
+        sock.settimeout(timeout)
+        assert _socket_is_closed(sock) is True
+        assert sock.gettimeout() == timeout
+        with pytest.raises(ConnectionError, match="Connection closed by server"):
+            conn._parser.can_read(timeout=60)
+        assert sock.gettimeout() == timeout
+
+    def test_pending_message_before_pollerr(self, pollerr_connection):
+        conn, server, poller = pollerr_connection
+        sock = conn._sock
+        server.sendall(self.MESSAGE)
+        # POLLERR alone wakes poll(), so wait for the first byte with a peek.
+        assert sock.recv(1, socket.MSG_PEEK) == b"*"
+        assert poller.poll(0) == [(sock.fileno(), select.POLLIN | select.POLLERR)]
+        assert sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0
+        assert _socket_is_closed(sock) is False
+        parser = conn._parser
+        assert parser.can_read(timeout=60) is True
+        assert parser.read_response(push_request=True) == [b"message", b"ch", b"hello"]
+        assert poller.poll(0) == [(sock.fileno(), select.POLLERR)]
+        with pytest.raises(ConnectionError, match="Connection closed by server"):
+            parser.can_read(timeout=60)
+
+    def _acknowledge_subscription(self, server):
+        server.settimeout(1)
+        subscribe = b"*2\r\n$9\r\nSUBSCRIBE\r\n$2\r\nch\r\n"
+        with server.makefile("rb") as stream:
+            assert stream.read(len(subscribe)) == subscribe
+        server.sendall(b"*3\r\n$9\r\nsubscribe\r\n$2\r\nch\r\n:1\r\n")
+
+    def test_pubsub_worker_recovers_from_pollerr(self, listener):
+        messages = []
+
+        def on_message(message):
+            messages.append((message["data"], time.thread_time()))
+            if len(messages) == 2:
+                worker.stop()
+
+        host, port = listener.getsockname()
+        with (
+            Redis(
+                host=host,
+                port=port,
+                protocol=2,
+                driver_info=None,
+                socket_timeout=120,
+                retry=Retry(NoBackoff(), 1),
+            ) as client,
+            client.pubsub() as pubsub,
+        ):
+            pubsub.subscribe(ch=on_message)
+            with listener.accept()[0] as original:
+                self._acknowledge_subscription(original)
+                assert pubsub.get_message(timeout=1)["type"] == "subscribe"
+                self._queue_pollerr(pubsub.connection)
+                worker = pubsub.run_in_thread(sleep_time=0.1, daemon=True)
+                try:
+                    with listener.accept()[0] as replacement:
+                        self._acknowledge_subscription(replacement)
+                        time.sleep(0.2)  # idle for two worker polls
+                        replacement.sendall(self.MESSAGE * 2)
+                        worker.join(timeout=1)
+                        assert not worker.is_alive()
+                finally:
+                    worker.stop(timeout=1)
+                assert [data for data, _ in messages] == [b"hello", b"hello"]
+                # Total worker CPU time, including reconnect and both callbacks.
+                assert messages[-1][1] < 0.05
+
+
+@pytest.mark.fixed_client
 @pytest.mark.skipif(
     not hasattr(select, "poll"), reason="select.poll not available on this platform"
 )
