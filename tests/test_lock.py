@@ -1,5 +1,6 @@
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from redis import lock as lock_module
@@ -206,6 +207,23 @@ class TestLock:
         lock = self.get_lock(r, "foo")
         with pytest.raises(LockError):
             lock.release()
+
+    def test_lock_not_acquired_in_other_thread(self, r):
+        lock = self.get_lock(r, "foo", timeout=10)
+        assert lock.acquire(blocking=False)
+
+        def use_lock():
+            assert lock.owned() is False
+            with pytest.raises(LockError):
+                lock.release()
+            with pytest.raises(LockError):
+                lock.extend(10)
+            with pytest.raises(LockError):
+                lock.reacquire()
+
+        with ThreadPoolExecutor(1) as executor:
+            executor.submit(use_lock).result()
+        assert lock.owned()
 
     def test_releasing_lock_no_longer_owned_raises_error(self, r):
         lock = self.get_lock(r, "foo")

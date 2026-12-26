@@ -1,11 +1,11 @@
 import asyncio
 import logging
-import threading
 import uuid
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Awaitable, Literal, Optional, Union
 
 from redis.exceptions import LockError, LockNotOwnedError
+from redis.lock import _ThreadLocalToken
 from redis.typing import Number
 
 if TYPE_CHECKING:
@@ -157,9 +157,10 @@ class Lock:
         self.blocking = blocking
         self.blocking_timeout = blocking_timeout
         self.thread_local = bool(thread_local)
-        self.local = threading.local() if self.thread_local else SimpleNamespace()
+        self.local = (
+            _ThreadLocalToken() if self.thread_local else SimpleNamespace(token=None)
+        )
         self.raise_on_release_error = raise_on_release_error
-        self.local.token = None
         self.register_scripts()
 
     def register_scripts(self):
