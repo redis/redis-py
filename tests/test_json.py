@@ -1,11 +1,20 @@
+import copy
 import json
+import random
+import re
+from collections import OrderedDict
 
 import pytest
 import redis
 import redis.asyncio
 from redis import Redis, exceptions
 from redis.commands.json.commands import FPHAType
-from redis.commands.json.decoders import decode_list, unstring
+from redis.commands.json.decoders import (
+    bulk_of_jsons,
+    decode_dict_keys,
+    decode_list,
+    unstring,
+)
 from redis.commands.json.path import Path
 
 from .conftest import (
@@ -1677,6 +1686,175 @@ def test_unstring_decimal_point_must_be_a_literal_dot():
     # decode_list() must not raise for the same inputs.
     assert decode_list("1a5") == "1a5"
     assert decode_list("1 5") == "1 5"
+
+
+def parse_reference_unstring(obj):
+    match = re.findall(r"^\d+\.\d+$", obj)
+    if match != []:
+        return float(match[0])
+    match = re.findall(r"^\d+$", obj)
+    if match != []:
+        return int(match[0])
+    return obj
+
+
+def decode_reference_dict_keys(obj):
+    newobj = copy.copy(obj)
+    for key in obj.keys():
+        if isinstance(key, bytes):
+            newobj[key.decode("utf-8")] = newobj[key]
+            newobj.pop(key)
+    return newobj
+
+
+@pytest.mark.fixed_client
+def test_unstring_and_decode_dict_keys_avoid_slow_paths(monkeypatch):
+    def fail_findall(*args, **kwargs):
+        raise AssertionError("re.findall should not be called by unstring")
+
+    def fail_copy(*args, **kwargs):
+        raise AssertionError("copy.copy should not be called for plain dict")
+
+    monkeypatch.setattr(re, "findall", fail_findall)
+    monkeypatch.setattr(copy, "copy", fail_copy)
+
+    assert unstring("") == ""
+    assert unstring("hello world") == "hello world"
+    assert unstring("42") == 42
+    assert type(unstring("42")) is int
+    assert unstring("42\n") == 42
+    assert unstring("45.55") == 45.55
+    assert type(unstring("45.55")) is float
+    assert unstring("45.55\n") == 45.55
+    assert unstring("1a5") == "1a5"
+    assert unstring("1.2.3") == "1.2.3"
+    assert unstring("1.") == "1."
+    assert unstring("1.\n") == "1.\n"
+    assert unstring("\u0661\u0662") == 12
+    assert unstring("\u0661.\u0662") == 1.2
+    assert unstring("\u00e9") == "\u00e9"
+
+    assert decode_list("42") == 42
+    assert decode_list(b"45.55") == 45.55
+    assert decode_list([b"hello", b"null", "world", 7]) == ["hello", None, "world", 7]
+    assert decode_list(99) == 99
+
+    assert decode_dict_keys({}) == {}
+    assert decode_dict_keys({"a": 1, "b": 2}) == {"a": 1, "b": 2}
+    assert decode_dict_keys({b"a": 1, b"b": 2}) == {"a": 1, "b": 2}
+    assert decode_dict_keys({b"a": 1, "a": 2, "c": 3}) == {"a": 1, "c": 3}
+
+
+@pytest.mark.fixed_client
+def test_json_decoders_edge_cases_and_parity():
+    class CustomStr(str):
+        pass
+
+    edge_strings = [
+        "",
+        "\n",
+        "0",
+        "42",
+        "42\n",
+        "42\n\n",
+        "0.0",
+        "1.5",
+        "1.5\n",
+        "1.5\n\n",
+        "1.",
+        "1.\n",
+        ".5",
+        ".",
+        "1.2.3",
+        "1a5",
+        "1 5",
+        "-1",
+        "+1",
+        " 1",
+        "1 ",
+        "1_0",
+        "1e5",
+        "1.5e2",
+        "inf",
+        "nan",
+        "hello",
+        "2026-12-27",
+        "\u0661",
+        "\u0661.\u0662",
+        "\u0661\n",
+        "\u0661.\u0662\n",
+        "1\u0662",
+        "1.\u0662",
+        "\u00b2",
+        "1\u00b2",
+        "\u00e9",
+        CustomStr("42"),
+        CustomStr("hello"),
+    ]
+    for value in edge_strings:
+        got = unstring(value)
+        want = parse_reference_unstring(value)
+        assert type(got) is type(want) and got == want, (
+            f"Mismatch for {value!r}: {got!r} != {want!r}"
+        )
+
+    for bad_input in (None, b"42", 123):
+        with pytest.raises(TypeError):
+            unstring(bad_input)
+
+    with pytest.raises(ValueError):
+        unstring("9" * 5000)
+
+    dict_cases = [
+        {},
+        {"a": 1, "b": 2},
+        {b"a": 1, b"b": 2},
+        {b"a": 1, "b": 2},
+        {"b": 2, b"a": 1},
+        {b"a": 1, "a": 2},
+        {"a": 2, b"a": 1},
+        OrderedDict([(b"a", 1), ("b", 2)]),
+        OrderedDict([("a", 1), ("b", 2)]),
+    ]
+    for mapping in dict_cases:
+        got = decode_dict_keys(mapping)
+        want = decode_reference_dict_keys(mapping)
+        assert type(got) is type(want)
+        assert got == want
+        assert list(got.keys()) == list(want.keys())
+        assert got is not mapping
+
+    bulk = bulk_of_jsons(json.loads)
+    assert bulk([b'{"a":1}', None, b"[1, 2]"]) == [{"a": 1}, None, [1, 2]]
+
+
+@pytest.mark.fixed_client
+def test_unstring_randomized_parity_with_reference():
+    rng = random.Random(20261227)
+    tokens = [
+        "0",
+        "1",
+        "9",
+        ".",
+        "\n",
+        "\r",
+        " ",
+        "a",
+        "-",
+        "+",
+        "e",
+        "_",
+        "\u0661",
+        "\u00b2",
+        "\u00e9",
+    ]
+    for _ in range(3000):
+        value = "".join(rng.choices(tokens, k=rng.randint(0, 10)))
+        got = unstring(value)
+        want = parse_reference_unstring(value)
+        assert type(got) is type(want) and got == want, (
+            f"Mismatch for {value!r}: {got!r} != {want!r}"
+        )
 
 
 @pytest.mark.redismod
