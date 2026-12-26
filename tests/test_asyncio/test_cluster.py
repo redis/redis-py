@@ -5605,6 +5605,21 @@ class TestRedisClusterObjMocked:
 
         await rc.aclose()
 
+    async def test_transaction_discards_failed_ask_target(self) -> None:
+        rc = await get_mocked_redis_client(host=default_host, port=default_port)
+        strategy = rc.pipeline(transaction=True)._execution_strategy
+        slot = rc.keyslot("foo")
+        owner = rc.get_node_from_key("foo")
+        target = next(node for node in rc.get_primaries() if node is not owner)
+        strategy._pipeline_slots.add(slot)
+        strategy._asking_target = (target.host, target.port)
+
+        await strategy._reinitialize_on_error(ConnectionError("ASK target is down"), 1)
+
+        assert strategy._asking_target is None
+        assert await strategy._wait_for_transaction_connection() is owner
+        await rc.aclose()
+
     async def test_ask_redirect_keeps_watch_and_transaction_on_importing_node(
         self,
     ) -> None:

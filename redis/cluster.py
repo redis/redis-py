@@ -7942,6 +7942,10 @@ class TransactionStrategy(AbstractStrategy):
                     error.host, error.port
                 )
             else:
+                if isinstance(error, self.CONNECTION_ERRORS):
+                    if node is None and self._asking_target is not None:
+                        node = self._nodes_manager.get_node(*self._asking_target)
+                    self._asking_target = None
                 self._pipe.reinitialize_counter += 1
                 should_request_refresh = _should_request_refresh(
                     self._pipe.reinitialize_steps, self._pipe.reinitialize_counter

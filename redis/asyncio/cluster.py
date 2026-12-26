@@ -5644,6 +5644,13 @@ class TransactionStrategy(AbstractStrategy):
                     error.host, error.port
                 )
             else:
+                failed_node = self._transaction_node
+                if isinstance(error, self.CONNECTION_ERRORS):
+                    if failed_node is None and self._asking_target is not None:
+                        failed_node = cluster_client.nodes_manager.get_node(
+                            *self._asking_target
+                        )
+                    self._asking_target = None
                 cluster_client.reinitialize_counter += 1
                 should_request_refresh = _should_request_refresh(
                     cluster_client.reinitialize_steps,
@@ -5655,8 +5662,8 @@ class TransactionStrategy(AbstractStrategy):
                     # initialize(), which keeps the current topology if the refresh
                     # fails.
                     failed_node_name = None
-                    if self._transaction_node is not None:
-                        failed_node_name = self._transaction_node.name
+                    if failed_node is not None:
+                        failed_node_name = failed_node.name
                         cluster_client.nodes_manager.move_node_to_end_of_cached_nodes(
                             failed_node_name
                         )

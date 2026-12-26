@@ -971,9 +971,11 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             self, conn, key, fieldset_name, values, fieldset
         )
 
-    def _himport_execute_set(self, conn, key, fieldset_name, values):
+    def _himport_execute_set(self, conn, key, fieldset_name, values, asking=False):
         """Delegate to the shared sync HIMPORT executor."""
-        return _himport_exec.execute_set(self, conn, key, fieldset_name, values)
+        return _himport_exec.execute_set(
+            self, conn, key, fieldset_name, values, asking=asking
+        )
 
     def _on_command_failure(
         self,

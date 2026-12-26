@@ -1767,6 +1767,51 @@ class TestRedisClusterObjMocked:
         else:
             assert rc.nodes_manager.slots_cache[slot][0] is target
 
+    @pytest.mark.parametrize("asking", [False, True])
+    def test_watched_himport_passes_asking_to_the_sync_executor(self, asking):
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        strategy = rc.pipeline(transaction=True)._execution_strategy
+        node = rc.get_node_from_key("foo")
+        if asking:
+            strategy._asking_target = (node.host, node.port)
+        connection = Mock()
+
+        with patch(
+            "redis.client._himport_exec.execute_set", return_value="OK"
+        ) as execute_set:
+            assert (
+                strategy._send_command_parse_response(
+                    connection,
+                    node.redis_connection,
+                    "HIMPORT SET",
+                    "HIMPORT SET",
+                    "foo",
+                    "fs",
+                    "value",
+                )
+                == "OK"
+            )
+
+        execute_set.assert_called_once_with(
+            node.redis_connection, connection, "foo", "fs", ["value"], asking=asking
+        )
+
+    def test_transaction_discards_failed_ask_target(self):
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        strategy = rc.pipeline(transaction=True)._execution_strategy
+        slot = rc.keyslot("foo")
+        owner = rc.get_node_from_key("foo")
+        target = next(node for node in rc.get_primaries() if node is not owner)
+        strategy._pipeline_slots.add(slot)
+        strategy._asking_target = (target.host, target.port)
+
+        strategy._reinitialize_on_error(ConnectionError("ASK target is down"), 1)
+        with patch("redis.cluster.get_connection"):
+            redis_node, _ = strategy._get_client_and_connection_for_transaction()
+
+        assert strategy._asking_target is None
+        assert redis_node is owner.redis_connection
+
     def test_ask_redirect_keeps_watch_and_transaction_on_importing_node(self):
         rc = get_mocked_redis_client(host=default_host, port=default_port)
         slot = rc.keyslot("foo")
