@@ -5621,6 +5621,70 @@ class ListCommands(CommandsProtocol):
 
         return self.execute_command("LPOS", *pieces, keys=[name])
 
+    @staticmethod
+    def _by_reads_external_keys(by: Any) -> bool:
+        if by is None:
+            return False
+        if isinstance(by, str):
+            return "*" in by or not by.isascii()
+        if isinstance(by, (bytes, bytearray)):
+            return b"*" in by
+        if isinstance(by, memoryview):
+            return b"*" in by.tobytes()
+        return True
+
+    @staticmethod
+    def _is_self_get_pattern(pattern: Any) -> bool:
+        if isinstance(pattern, str):
+            return pattern == "#"
+        if isinstance(pattern, (bytes, bytearray)):
+            return pattern == b"#"
+        if isinstance(pattern, memoryview):
+            return pattern.tobytes() == b"#"
+        return False
+
+    def _build_sort_pieces(
+        self,
+        name: KeyT,
+        start: int | None = None,
+        num: int | None = None,
+        by: str | None = None,
+        get: list[str] | None = None,
+        desc: bool = False,
+        alpha: bool = False,
+        store: str | None = None,
+    ) -> tuple[list[EncodableT], bool]:
+        if (start is not None and num is None) or (num is not None and start is None):
+            raise DataError("``start`` and ``num`` must both be specified")
+
+        pieces: list[EncodableT] = [name]
+        reads_external_keys = self._by_reads_external_keys(by)
+        if by is not None:
+            pieces.extend([b"BY", by])
+        if start is not None and num is not None:
+            pieces.extend([b"LIMIT", start, num])
+        if get is not None:
+            # If get is a string assume we want to get a single value.
+            # Otherwise assume it's an iterable and we want to get multiple
+            # values. We can't just iterate blindly because strings are
+            # iterable.
+            if isinstance(get, (bytes, str)):
+                pieces.extend([b"GET", get])
+                if not self._is_self_get_pattern(get):
+                    reads_external_keys = True
+            else:
+                for g in get:
+                    pieces.extend([b"GET", g])
+                    if not self._is_self_get_pattern(g):
+                        reads_external_keys = True
+        if desc:
+            pieces.append(b"DESC")
+        if alpha:
+            pieces.append(b"ALPHA")
+        if store is not None:
+            pieces.extend([b"STORE", store])
+        return pieces, reads_external_keys
+
     @overload
     def sort(
         self: SyncClientProtocol,
@@ -5686,30 +5750,16 @@ class ListCommands(CommandsProtocol):
 
         For more information, see https://redis.io/commands/sort
         """
-        if (start is not None and num is None) or (num is not None and start is None):
-            raise DataError("``start`` and ``num`` must both be specified")
-
-        pieces: list[EncodableT] = [name]
-        if by is not None:
-            pieces.extend([b"BY", by])
-        if start is not None and num is not None:
-            pieces.extend([b"LIMIT", start, num])
-        if get is not None:
-            # If get is a string assume we want to get a single value.
-            # Otherwise assume it's an iterable and we want to get multiple
-            # values. We can't just iterate blindly because strings are
-            # iterable.
-            if isinstance(get, (bytes, str)):
-                pieces.extend([b"GET", get])
-            else:
-                for g in get:
-                    pieces.extend([b"GET", g])
-        if desc:
-            pieces.append(b"DESC")
-        if alpha:
-            pieces.append(b"ALPHA")
-        if store is not None:
-            pieces.extend([b"STORE", store])
+        pieces, _ = self._build_sort_pieces(
+            name,
+            start=start,
+            num=num,
+            by=by,
+            get=get,
+            desc=desc,
+            alpha=alpha,
+            store=store,
+        )
         if groups:
             if not get or isinstance(get, (bytes, str)) or len(get) < 2:
                 raise DataError(
@@ -5775,9 +5825,29 @@ class ListCommands(CommandsProtocol):
 
         For more information, see https://redis.io/commands/sort_ro
         """
-        return self.sort(
-            key, start=start, num=num, by=by, get=get, desc=desc, alpha=alpha
+        pieces, reads_external_keys = self._build_sort_pieces(
+            key,
+            start=start,
+            num=num,
+            by=by,
+            get=get,
+            desc=desc,
+            alpha=alpha,
         )
+        # Only pass keys=[key] for client-side caching when the command touches
+        # no external BY/GET keys and all arguments are hashable for CacheKey;
+        # otherwise server invalidation on external keys would not match a cache
+        # entry indexed only by ``key``, and unhashable bytes-like arguments
+        # (e.g. bytearray or writable memoryview) would raise TypeError in cache
+        # lookup.
+        can_cache = not reads_external_keys
+        if can_cache:
+            try:
+                hash(tuple(pieces))
+            except (TypeError, ValueError):
+                can_cache = False
+        options: dict[str, Any] = {"keys": [key]} if can_cache else {}
+        return self.execute_command("SORT_RO", *pieces, **options)
 
 
 AsyncListCommands = ListCommands

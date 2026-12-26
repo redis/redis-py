@@ -1580,11 +1580,6 @@ _STATIC_COMMAND_METADATA: CommandMetadataRecordsCache = MappingProxyType(
                 "sismember": _CACHEABLE_KEYED,
                 "smembers": _CACHEABLE_KEYED,
                 "smismember": _CACHEABLE_KEYED,
-                # Unreachable today: ``CoreCommands.sort_ro`` delegates to ``sort()``, which
-                # sends SORT rather than SORT_RO, so nothing resolves this entry. Recorded
-                # because SORT_RO is genuinely cacheable, and the old allow-list carried it
-                # just as ineffectively.
-                # TODO: drop this note once the command method sends its own name.
                 "sort_ro": _CACHEABLE_KEYED,
                 "spexpiretime": _CACHEABLE_KEYED,
                 "spttl": _NONDETERMINISTIC_KEYED,
