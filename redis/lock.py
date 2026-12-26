@@ -11,6 +11,12 @@ from redis.typing import Number
 logger = logging.getLogger(__name__)
 
 
+class _ThreadLocalToken(threading.local):
+    # Class-level default: an attribute set in Lock.__init__ would only exist in
+    # the thread that created the lock.
+    token: bytes | None = None
+
+
 class Lock:
     """
     A shared, distributed Lock. Using Redis for locking allows the Lock
@@ -155,8 +161,9 @@ class Lock:
         self.blocking_timeout = blocking_timeout
         self.thread_local = bool(thread_local)
         self.raise_on_release_error = raise_on_release_error
-        self.local = threading.local() if self.thread_local else SimpleNamespace()
-        self.local.token = None
+        self.local = (
+            _ThreadLocalToken() if self.thread_local else SimpleNamespace(token=None)
+        )
         self.register_scripts()
 
     def register_scripts(self) -> None:

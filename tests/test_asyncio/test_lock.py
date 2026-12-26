@@ -251,6 +251,21 @@ class TestLock:
         with pytest.raises(LockError):
             await lock.release()
 
+    async def test_lock_not_acquired_in_other_thread(self, r):
+        lock = self.get_lock(r, "foo", timeout=10)
+        assert await lock.acquire(blocking=False)
+
+        async def use_lock():
+            with pytest.raises(LockError):
+                await lock.release()
+            with pytest.raises(LockError):
+                await lock.extend(10)
+            with pytest.raises(LockError):
+                await lock.reacquire()
+
+        await asyncio.to_thread(asyncio.run, use_lock())
+        assert await lock.owned()
+
     async def test_releasing_lock_no_longer_owned_raises_error(self, r):
         lock = self.get_lock(r, "foo")
         await lock.acquire(blocking=False)
