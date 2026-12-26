@@ -5550,19 +5550,15 @@ class BlockingConnectionPool(ConnectionPool):
                 self._lock.acquire()
                 locked = True
             if not self.owns_connection(connection):
-                # pool doesn't own this connection. do not add it back
-                # to the pool. instead add a None value which is a placeholder
-                # that will cause the pool to recreate the connection if
-                # its needed.
                 connection.disconnect()
-                self.pool.put_nowait(None)
                 # Subclasses can override owns_connection() with a comparison
                 # different from local PID ownership. When such a subclass
-                # rejects a connection checked out by this process, stop
-                # tracking it and decrement USED, which was counted in
+                # rejects a connection checked out by this process, restore
+                # its slot, stop tracking it and decrement USED, counted in
                 # get_connection(). Connections inherited across a fork are
                 # skipped here, their accounting belongs to the parent process.
                 if connection.pid == self.pid:
+                    self.pool.put_nowait(None)
                     try:
                         self._connections.remove(connection)
                     except ValueError:
