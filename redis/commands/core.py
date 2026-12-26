@@ -5626,7 +5626,7 @@ class ListCommands(CommandsProtocol):
         if by is None:
             return False
         if isinstance(by, str):
-            return "*" in by
+            return "*" in by or not by.isascii()
         if isinstance(by, (bytes, bytearray)):
             return b"*" in by
         if isinstance(by, memoryview):
@@ -5835,9 +5835,18 @@ class ListCommands(CommandsProtocol):
             alpha=alpha,
         )
         # Only pass keys=[key] for client-side caching when the command touches
-        # no external BY/GET keys; otherwise server invalidation on those keys
-        # would not match a cache entry indexed only by ``key``.
-        options: dict[str, Any] = {} if reads_external_keys else {"keys": [key]}
+        # no external BY/GET keys and all arguments are hashable for CacheKey;
+        # otherwise server invalidation on external keys would not match a cache
+        # entry indexed only by ``key``, and unhashable bytes-like arguments
+        # (e.g. bytearray or writable memoryview) would raise TypeError in cache
+        # lookup.
+        can_cache = not reads_external_keys
+        if can_cache:
+            try:
+                hash(tuple(pieces))
+            except (TypeError, ValueError):
+                can_cache = False
+        options: dict[str, Any] = {"keys": [key]} if can_cache else {}
         return self.execute_command("SORT_RO", *pieces, **options)
 
 

@@ -86,8 +86,10 @@ class TestSortRoCommand:
             ({"by": "nosort", "get": None}, True),
             ({"by": b"nosort", "get": None}, True),
             ({"by": _StrictBytes(b"nosort"), "get": None}, True),
-            ({"by": bytearray(b"nosort"), "get": None}, True),
+            ({"by": bytearray(b"nosort"), "get": None}, False),
             ({"by": memoryview(b"nosort"), "get": None}, True),
+            ({"by": memoryview(bytearray(b"nosort")), "get": None}, False),
+            ({"by": "\u304a", "get": None}, False),
             ({"by": "", "get": None}, True),
             ({"by": "score:*", "get": None}, False),
             ({"by": b"score:*", "get": None}, False),
@@ -98,7 +100,8 @@ class TestSortRoCommand:
             ({"by": None, "get": b"#"}, True),
             ({"by": None, "get": _StrictBytes(b"#")}, True),
             ({"by": None, "get": ["#", b"#", _StrictBytes(b"#")]}, True),
-            ({"by": None, "get": [bytearray(b"#"), memoryview(b"#")]}, True),
+            ({"by": None, "get": [memoryview(b"#")]}, True),
+            ({"by": None, "get": [bytearray(b"#"), memoryview(b"#")]}, False),
             ({"by": None, "get": []}, True),
             ({"by": "nosort", "get": "#"}, True),
             ({"by": None, "get": "obj:*"}, False),
@@ -269,6 +272,31 @@ class TestSortRoClientSideCache:
             conn.send_command.assert_called_once_with(
                 "SORT_RO", "a", b"BY", "score:*", b"GET", "obj:*"
             )
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"by": bytearray(b"nosort")},
+            {"get": [bytearray(b"#")]},
+            {"by": memoryview(bytearray(b"nosort"))},
+            {"by": "\u304a"},
+        ],
+    )
+    def test_sort_ro_skips_cache_for_unhashable_or_non_ascii_patterns(self, kwargs):
+        proxy, conn, cache = self._make_proxy(
+            TrackingMode.PLAIN, replies=[[b"1", b"2"]]
+        )
+        client = redis.Redis()
+        client.execute_command = lambda *args, **kwargs: (
+            proxy.send_command(*args, **kwargs),
+            proxy.read_response(),
+        )[1]
+
+        res = client.sort_ro("a", **kwargs)
+
+        assert res == [b"1", b"2"]
+        assert cache.size == 0
+        conn.send_command.assert_called_once()
 
 
 class TestSortRoCluster:
