@@ -5539,8 +5539,10 @@ class TestRedisClusterObjMocked:
 
         await rc.aclose()
 
-    @pytest.mark.parametrize("error", [AskError, MovedError])
-    async def test_transaction_redirect_without_host(self, error) -> None:
+    @pytest.mark.parametrize(
+        ("error", "cached"), [(AskError, True), (AskError, False), (MovedError, True)]
+    )
+    async def test_transaction_redirect_without_host(self, error, cached) -> None:
         """
         A transaction redirected with only a port is retried on that port of the
         host of the node that sent the redirect.
@@ -5552,6 +5554,16 @@ class TestRedisClusterObjMocked:
         for node in (origin, target):
             connection = mock_node_resp(node, None)._free[0]
             connection.host, connection.port = node.host, node.port
+        target_connection = target._free[0]
+        acquire = ClusterNode.acquire_connection
+
+        def acquire_connection(node):
+            if node.name == target.name and not node._free:
+                node._free.append(target_connection)
+            return acquire(node)
+
+        if not cached:
+            rc.nodes_manager.nodes_cache.pop(target.name)
         calls = []
 
         async def parse_response(node, connection, command, **kwargs):
@@ -5565,17 +5577,87 @@ class TestRedisClusterObjMocked:
                 return [b"bar"]
             return b"QUEUED" if command == "_" else b"OK"
 
-        with mock.patch.object(
-            ClusterNode, "parse_response", autospec=True, side_effect=parse_response
+        with (
+            mock.patch.object(ClusterNode, "acquire_connection", acquire_connection),
+            mock.patch.object(
+                ClusterNode, "parse_response", autospec=True, side_effect=parse_response
+            ),
         ):
             async with rc.pipeline(transaction=True) as pipe:
                 pipe.get("foo")
                 assert await pipe.execute() == [b"bar"]
 
+        target = rc.get_node(host=target.host, port=target.port)
+        assert target is not None
+        expected = [(origin, command) for command in ("MULTI", "_", "EXEC")]
+        if error is AskError:
+            expected.append((target, "ASKING"))
+        expected.extend((target, command) for command in ("MULTI", "_", "EXEC"))
+        assert calls == expected
+        if error is AskError:
+            assert (
+                target_connection.send_packed_command.call_args.kwargs["check_health"]
+                is False
+            )
+            assert rc.nodes_manager.slots_cache[slot][0] is origin
+        else:
+            assert rc.nodes_manager.slots_cache[slot][0] is target
+
+        await rc.aclose()
+
+    async def test_ask_redirect_keeps_watch_and_transaction_on_importing_node(
+        self,
+    ) -> None:
+        rc = await get_mocked_redis_client(host=default_host, port=default_port)
+        slot = rc.keyslot("foo")
+        origin = rc.get_node_from_key("foo")
+        target = next(node for node in rc.get_primaries() if node is not origin)
+        for node in (origin, target):
+            connection = mock_node_resp(node, None)._free[0]
+            connection.host, connection.port = node.host, node.port
+        for name, last_key_pos in (("watch", -1), ("set", 1)):
+            rc.commands_parser.commands[name] = {
+                "name": name,
+                "arity": -2,
+                "flags": [],
+                "first_key_pos": 1,
+                "last_key_pos": last_key_pos,
+                "step_count": 1,
+            }
+        calls = []
+
+        async def parse_response(node, connection, command, **kwargs):
+            calls.append((node, command))
+            if node is origin:
+                if command == "WATCH":
+                    raise AskError(f"{slot} :{target.port}")
+                raise AssertionError(command)
+            if node is target:
+                if command == "EXEC":
+                    return [b"OK"]
+                if command == "_":
+                    return True
+                return True
+            raise AssertionError(node)
+
+        with mock.patch.object(
+            ClusterNode, "parse_response", autospec=True, side_effect=parse_response
+        ):
+            async with rc.pipeline(transaction=True) as pipe:
+                await pipe.watch("foo")
+                pipe.multi()
+                pipe.set("foo", "bar")
+                assert await pipe.execute() == [True]
+
+        assert rc.nodes_manager.slots_cache[slot][0] is origin
         assert calls == [
-            (node, command)
-            for node in (origin, target)
-            for command in ("MULTI", "_", "EXEC")
+            (origin, "WATCH"),
+            (target, "ASKING"),
+            (target, "WATCH"),
+            (target, "ASKING"),
+            (target, "MULTI"),
+            (target, "_"),
+            (target, "EXEC"),
         ]
 
         await rc.aclose()
