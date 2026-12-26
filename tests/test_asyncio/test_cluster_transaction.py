@@ -382,7 +382,7 @@ class TestClusterTransaction:
             parse_response.side_effect = ask_redirect_effect
 
             # the migration never completes, so one retry is enough;
-            # move_slot still runs on the first failure
+            # ASK must not patch the slot owner
             r.set_retry(Retry(NoBackoff(), 1))
             async with r.pipeline(transaction=True) as pipe:
                 pipe.set(key, "val")
@@ -394,7 +394,7 @@ class TestClusterTransaction:
                     f" {slot} {node_importing.name}"
                 )
 
-            manager_move_slot.assert_called()
+            manager_move_slot.assert_not_called()
 
     @pytest.mark.onlycluster
     async def test_retry_transaction_during_slot_migration_successful(
