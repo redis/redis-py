@@ -1983,6 +1983,23 @@ class TestBlockingConnectionPool:
             assert pool._get_free_connections() == {connection}
 
     @pytest.mark.fixed_client
+    @pytest.mark.parametrize("child_checked_out", [False, True])
+    def test_release_inherited_connection_after_fork(self, child_checked_out):
+        pool = self.get_pool(max_connections=1, timeout=0)
+        inherited = pool.get_connection()
+        pool.pid = inherited.pid = os.getpid() - 1
+
+        if child_checked_out:
+            pool.get_connection()
+        pool.release(inherited)
+
+        assert not inherited.is_connected
+        if not child_checked_out:
+            pool.get_connection()
+        with pytest.raises(redis.ConnectionError, match="No connection available"):
+            pool.get_connection()
+
+    @pytest.mark.fixed_client
     def test_release_skips_the_auth_for_a_connection_it_no_longer_owns(
         self, master_connection_kwargs
     ):
