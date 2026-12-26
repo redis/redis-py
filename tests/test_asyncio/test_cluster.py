@@ -5539,8 +5539,10 @@ class TestRedisClusterObjMocked:
 
         await rc.aclose()
 
-    @pytest.mark.parametrize("error", [AskError, MovedError])
-    async def test_transaction_redirect_without_host(self, error) -> None:
+    @pytest.mark.parametrize(
+        ("error", "cached"), [(AskError, True), (AskError, False), (MovedError, True)]
+    )
+    async def test_transaction_redirect_without_host(self, error, cached) -> None:
         """
         A transaction redirected with only a port is retried on that port of the
         host of the node that sent the redirect.
@@ -5552,6 +5554,16 @@ class TestRedisClusterObjMocked:
         for node in (origin, target):
             connection = mock_node_resp(node, None)._free[0]
             connection.host, connection.port = node.host, node.port
+        target_connection = target._free[0]
+        acquire = ClusterNode.acquire_connection
+
+        def acquire_connection(node):
+            if node.name == target.name and not node._free:
+                node._free.append(target_connection)
+            return acquire(node)
+
+        if not cached:
+            rc.nodes_manager.nodes_cache.pop(target.name)
         calls = []
 
         async def parse_response(node, connection, command, **kwargs):
@@ -5565,19 +5577,28 @@ class TestRedisClusterObjMocked:
                 return [b"bar"]
             return b"QUEUED" if command == "_" else b"OK"
 
-        with mock.patch.object(
-            ClusterNode, "parse_response", autospec=True, side_effect=parse_response
+        with (
+            mock.patch.object(ClusterNode, "acquire_connection", acquire_connection),
+            mock.patch.object(
+                ClusterNode, "parse_response", autospec=True, side_effect=parse_response
+            ),
         ):
             async with rc.pipeline(transaction=True) as pipe:
                 pipe.get("foo")
                 assert await pipe.execute() == [b"bar"]
 
+        target = rc.get_node(host=target.host, port=target.port)
+        assert target is not None
         expected = [(origin, command) for command in ("MULTI", "_", "EXEC")]
         if error is AskError:
             expected.append((target, "ASKING"))
         expected.extend((target, command) for command in ("MULTI", "_", "EXEC"))
         assert calls == expected
         if error is AskError:
+            assert (
+                target_connection.send_packed_command.call_args.kwargs["check_health"]
+                is False
+            )
             assert rc.nodes_manager.slots_cache[slot][0] is origin
         else:
             assert rc.nodes_manager.slots_cache[slot][0] is target

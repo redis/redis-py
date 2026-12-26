@@ -3460,21 +3460,20 @@ class NodesManager:
             node = self.nodes_cache.pop(node_name)
             self.nodes_cache[node_name] = node  # Re-insert at end
 
+    def _get_or_create_redirect_node(self, host: str, port: int) -> ClusterNode:
+        node = self.get_node(host=host, port=port)
+        if node is None:
+            node = ClusterNode(host, port, PRIMARY, **self.connection_kwargs)
+            self.nodes_cache[node.name] = node
+        return node
+
     async def move_slot(self, e: AskError | MovedError):
         node_changed = False
         # The redirect carries the address the node advertises, like
         # CLUSTER SLOTS does, so it needs the same remapping to be reachable
         host, port = self.remap_host_port(e.host, e.port)
-        redirected_node = self.get_node(host=host, port=port)
-        if redirected_node:
-            # The node already exists
-            if redirected_node.server_type != PRIMARY:
-                # Update the node's server type
-                redirected_node.server_type = PRIMARY
-        else:
-            # This is a new node, we will add it to the nodes cache
-            redirected_node = ClusterNode(host, port, PRIMARY, **self.connection_kwargs)
-            self.set_nodes(self.nodes_cache, {redirected_node.name: redirected_node})
+        redirected_node = self._get_or_create_redirect_node(host, port)
+        redirected_node.server_type = PRIMARY
         slot_nodes = self.slots_cache[e.slot_id]
         if redirected_node not in slot_nodes:
             # The new slot owner is a new server, or a server from a different
@@ -5255,7 +5254,7 @@ class TransactionStrategy(AbstractStrategy):
         self._transaction_connection: Optional[Connection] = None
         # (host, port) of the importing node an ASK redirect names, kept until
         # the slot owner changes or the pipeline resets.
-        self._asking_target: Optional[Tuple[str, int]] = None
+        self._asking_target: Tuple[str, int] | None = None
         self._executing = False
         # The error the running retry is retrying, and when the last refresh
         # had ended by then: a refresh since that reached no node ends the
@@ -5313,9 +5312,9 @@ class TransactionStrategy(AbstractStrategy):
         if not self._pipeline_slots:
             return None
         nodes_manager = self._pipe.cluster_client.nodes_manager
-        node: Optional[ClusterNode] = None
+        node: ClusterNode | None = None
         if self._asking_target is not None:
-            node = nodes_manager.get_node(*self._asking_target)
+            node = nodes_manager._get_or_create_redirect_node(*self._asking_target)
         if node is None:
             node = nodes_manager.get_node_from_slot(
                 list(self._pipeline_slots)[0], False
@@ -5353,7 +5352,7 @@ class TransactionStrategy(AbstractStrategy):
         if not self._transaction_connection:
             nodes_manager = self._pipe.cluster_client.nodes_manager
             if node is None and self._asking_target is not None:
-                node = nodes_manager.get_node(*self._asking_target)
+                node = nodes_manager._get_or_create_redirect_node(*self._asking_target)
             if node is None:
                 node = nodes_manager.get_node_from_slot(
                     list(self._pipeline_slots)[0], False
@@ -5573,7 +5572,7 @@ class TransactionStrategy(AbstractStrategy):
             if asking:
                 await connection.send_command("ASKING")
                 await redis_node.parse_response(connection, "ASKING")
-            await connection.send_command(*args)
+            await connection.send_command(*args, check_health=not asking)
             output = await redis_node.parse_response(
                 connection, command_name, **options
             )
@@ -5780,7 +5779,8 @@ class TransactionStrategy(AbstractStrategy):
 
         # ASKING is cleared by every command outside MULTI, so it goes right
         # before the transaction block.
-        if self._asking_target is not None:
+        asking = self._asking_target is not None
+        if asking:
             await connection.send_command("ASKING")
             await redis_node.parse_response(connection, "ASKING")
 
@@ -5795,7 +5795,7 @@ class TransactionStrategy(AbstractStrategy):
         # Start timing for observability
         start_time = time.monotonic()
 
-        await connection.send_packed_command(packed_commands)
+        await connection.send_packed_command(packed_commands, check_health=not asking)
         errors = []
         may_yield = len(self._command_queue) >= _PIPELINE_YIELD_MIN_COMMANDS
         # An auth error keeps the socket, so every reply up to and including

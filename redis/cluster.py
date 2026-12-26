@@ -3620,6 +3620,14 @@ class NodesManager:
         else:
             return None
 
+    def _get_or_create_redirect_node(self, host: str, port: int) -> ClusterNode:
+        with self._lock:
+            node = self.get_node(host=host, port=port)
+            if node is None:
+                node = ClusterNode(host, port, PRIMARY)
+                self.nodes_cache[node.name] = node
+            return node
+
     def move_slot(self, e: Union[AskError, MovedError]):
         """
         Update the slot's node with the redirected one
@@ -3629,16 +3637,8 @@ class NodesManager:
         # CLUSTER SLOTS does, so it needs the same remapping to be reachable
         host, port = self.remap_host_port(e.host, e.port)
         with self._lock:
-            redirected_node = self.get_node(host=host, port=port)
-            if redirected_node is not None:
-                # The node already exists
-                if redirected_node.server_type is not PRIMARY:
-                    # Update the node's server type
-                    redirected_node.server_type = PRIMARY
-            else:
-                # This is a new node, we will add it to the nodes cache
-                redirected_node = ClusterNode(host, port, PRIMARY)
-                self.nodes_cache[redirected_node.name] = redirected_node
+            redirected_node = self._get_or_create_redirect_node(host, port)
+            redirected_node.server_type = PRIMARY
 
             slot_nodes = self.slots_cache[e.slot_id]
             if redirected_node not in slot_nodes:
@@ -7660,7 +7660,7 @@ class TransactionStrategy(AbstractStrategy):
         self._transaction_node: Optional[ClusterNode] = None
         # (host, port) of the importing node an ASK redirect names, kept until
         # the slot owner changes or the pipeline resets.
-        self._asking_target: Optional[Tuple[str, int]] = None
+        self._asking_target: Tuple[str, int] | None = None
         self._executing = False
         # The error the running retry is retrying, and when the last refresh
         # had ended by then: a refresh since that reached no node ends the
@@ -7723,9 +7723,11 @@ class TransactionStrategy(AbstractStrategy):
                 self._transaction_connection,
             )
 
-        node: Optional[ClusterNode] = None
+        node: ClusterNode | None = None
         if self._asking_target is not None:
-            node = self._nodes_manager.get_node(*self._asking_target)
+            node = self._nodes_manager._get_or_create_redirect_node(
+                *self._asking_target
+            )
         if node is None:
             node = self._nodes_manager.get_node_from_slot(
                 list(self._pipeline_slots)[0], False
@@ -7870,7 +7872,7 @@ class TransactionStrategy(AbstractStrategy):
             if asking:
                 conn.send_command("ASKING")
                 redis_node.parse_response(conn, "ASKING")
-            conn.send_command(*args)
+            conn.send_command(*args, check_health=not asking)
             output = redis_node.parse_response(conn, command_name, **options)
 
         if command_name == "WATCH":
@@ -8059,7 +8061,8 @@ class TransactionStrategy(AbstractStrategy):
 
         # ASKING is cleared by every command outside MULTI, so it goes right
         # before the transaction block.
-        if self._asking_target is not None:
+        asking = self._asking_target is not None
+        if asking:
             connection.send_command("ASKING")
             redis_node.parse_response(connection, "ASKING")
 
@@ -8074,7 +8077,7 @@ class TransactionStrategy(AbstractStrategy):
         # Start timing for observability
         start_time = time.monotonic()
 
-        connection.send_packed_command(packed_commands)
+        connection.send_packed_command(packed_commands, check_health=not asking)
         errors = []
         # An auth error keeps the socket, so every reply up to and including
         # the EXEC is read before it is raised

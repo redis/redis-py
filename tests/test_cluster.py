@@ -1709,8 +1709,10 @@ class TestRedisClusterObjMocked:
             expected.insert(1, (target.redis_connection, "ASKING"))
         assert calls == expected
 
-    @pytest.mark.parametrize("error", [AskError, MovedError])
-    def test_transaction_redirect_without_host(self, error):
+    @pytest.mark.parametrize(
+        ("error", "cached"), [(AskError, True), (AskError, False), (MovedError, True)]
+    )
+    def test_transaction_redirect_without_host(self, error, cached):
         """
         A transaction redirected with only a port is retried on that port of the
         host of the node that sent the redirect.
@@ -1719,6 +1721,8 @@ class TestRedisClusterObjMocked:
         slot = rc.keyslot("foo")
         origin = rc.get_node_from_key("foo")
         target = next(node for node in rc.get_primaries() if node is not origin)
+        if not cached:
+            rc.nodes_manager.nodes_cache.pop(target.name)
         calls = []
 
         def parse_response(redis_node, connection, command, **kwargs):
@@ -1733,7 +1737,7 @@ class TestRedisClusterObjMocked:
             return b"QUEUED" if command == "_" else b"OK"
 
         with (
-            patch("redis.cluster.get_connection"),
+            patch("redis.cluster.get_connection") as get_connection,
             patch.object(
                 Redis, "parse_response", autospec=True, side_effect=parse_response
             ),
@@ -1741,6 +1745,8 @@ class TestRedisClusterObjMocked:
             with rc.pipeline(transaction=True) as pipe:
                 assert pipe.get("foo").execute() == [b"bar"]
 
+        target = rc.get_node(host=target.host, port=target.port)
+        assert target is not None
         expected = [
             (origin.redis_connection, command) for command in ("MULTI", "_", "EXEC")
         ]
@@ -1751,6 +1757,12 @@ class TestRedisClusterObjMocked:
         )
         assert calls == expected
         if error is AskError:
+            assert (
+                get_connection.return_value.send_packed_command.call_args.kwargs[
+                    "check_health"
+                ]
+                is False
+            )
             assert rc.nodes_manager.slots_cache[slot][0] is origin
         else:
             assert rc.nodes_manager.slots_cache[slot][0] is target
