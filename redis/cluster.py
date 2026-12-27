@@ -5014,9 +5014,20 @@ class ClusterPubSub(PubSub):
         # ``SSUBSCRIBE`` per slot.
         by_slot: defaultdict[int, dict] = defaultdict(dict)
         for k, v in self.shard_channels.items():
+            if k in self.pending_unsubscribe_shard_channels:
+                continue
             by_slot[key_slot(self.encoder.encode(k))][k] = v
         for subscriptions in by_slot.values():
             self._resubscribe(subscriptions, self.ssubscribe)
+
+    def _reunsubscribe_shard_channels(self, pending) -> None:
+        # Group by hash slot so pending unsubscribes across slots owned by
+        # this node do not trigger a ``CROSSSLOT`` error.
+        by_slot: defaultdict[int, list] = defaultdict(list)
+        for k in pending:
+            by_slot[key_slot(self.encoder.encode(k))].append(k)
+        for channels in by_slot.values():
+            self.sunsubscribe(*channels)
 
     def _get_node_pubsub(self, node):
         try:
@@ -5031,6 +5042,9 @@ class ClusterPubSub(PubSub):
             # not trigger a CROSSSLOT error.
             pubsub._resubscribe_shard_channels = MethodType(
                 ClusterPubSub._resubscribe_shard_channels, pubsub
+            )
+            pubsub._reunsubscribe_shard_channels = MethodType(
+                ClusterPubSub._reunsubscribe_shard_channels, pubsub
             )
             self._pubsub_io_lock(pubsub)
             self.node_pubsub_mapping[node.name] = pubsub

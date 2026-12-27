@@ -1455,20 +1455,60 @@ class PubSub:
         if subscriptions:
             await subscribe_fn(*subscriptions)
 
+    @staticmethod
+    def _partition_subscriptions(subscribed, pending) -> tuple[dict, list]:
+        if not pending:
+            return subscribed, []
+        active = {}
+        to_unsubscribe = []
+        for k, v in subscribed.items():
+            if k in pending:
+                to_unsubscribe.append(k)
+            else:
+                active[k] = v
+        return active, to_unsubscribe
+
     async def _resubscribe_shard_channels(self) -> None:
-        await self._resubscribe(self.shard_channels, self.ssubscribe)
+        active, _ = self._partition_subscriptions(
+            self.shard_channels, self.pending_unsubscribe_shard_channels
+        )
+        if active:
+            await self._resubscribe(active, self.ssubscribe)
+
+    async def _reunsubscribe_shard_channels(self, pending) -> None:
+        await self.sunsubscribe(*pending)
 
     async def on_connect(self, connection: Connection):
         """Re-subscribe to any channels and patterns previously subscribed to"""
-        self.pending_unsubscribe_channels.clear()
-        self.pending_unsubscribe_patterns.clear()
-        self.pending_unsubscribe_shard_channels.clear()
         if self.channels:
-            await self._resubscribe(self.channels, self.subscribe)
+            active, pending = self._partition_subscriptions(
+                self.channels, self.pending_unsubscribe_channels
+            )
+            if active:
+                await self._resubscribe(active, self.subscribe)
+            if pending:
+                await self.unsubscribe(*pending)
         if self.patterns:
-            await self._resubscribe(self.patterns, self.psubscribe)
+            active, pending = self._partition_subscriptions(
+                self.patterns, self.pending_unsubscribe_patterns
+            )
+            if active:
+                await self._resubscribe(active, self.psubscribe)
+            if pending:
+                await self.punsubscribe(*pending)
         if self.shard_channels:
             await self._resubscribe_shard_channels()
+            if self.pending_unsubscribe_shard_channels:
+                pending = [
+                    k
+                    for k in self.shard_channels
+                    if k in self.pending_unsubscribe_shard_channels
+                ]
+                if pending:
+                    await self._reunsubscribe_shard_channels(pending)
+        self.pending_unsubscribe_channels.intersection_update(self.channels)
+        self.pending_unsubscribe_patterns.intersection_update(self.patterns)
+        self.pending_unsubscribe_shard_channels.intersection_update(self.shard_channels)
 
     @property
     def subscribed(self):

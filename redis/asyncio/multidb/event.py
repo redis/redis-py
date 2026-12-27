@@ -54,6 +54,15 @@ class ResubscribeOnActiveDatabaseChanged(AsyncEventListenerInterface):
             new_pubsub.channels = old_pubsub.channels
             new_pubsub.patterns = old_pubsub.patterns
             new_pubsub.shard_channels = old_pubsub.shard_channels
+            new_pubsub.pending_unsubscribe_channels = (
+                old_pubsub.pending_unsubscribe_channels
+            )
+            new_pubsub.pending_unsubscribe_patterns = (
+                old_pubsub.pending_unsubscribe_patterns
+            )
+            new_pubsub.pending_unsubscribe_shard_channels = (
+                old_pubsub.pending_unsubscribe_shard_channels
+            )
             await new_pubsub.on_connect(None)
             event.command_executor.active_pubsub = new_pubsub
             await old_pubsub.aclose()
