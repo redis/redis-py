@@ -716,6 +716,34 @@ class TestAsyncClusterKeyspaceNotificationsMocked:
 
         await notifications.aclose()
 
+    @pytest.mark.asyncio
+    async def test_get_message_retries_dropped_primary_after_failover(self):
+        """Ensure async get_message() resubscribes when primaries diverge from _node_pubsubs."""
+        node1, pubsub1 = self._create_mock_node("127.0.0.1:7000", "127.0.0.1", 7000)
+        node2, pubsub2 = self._create_mock_node("127.0.0.1:7001", "127.0.0.1", 7001)
+        node3, pubsub3 = self._create_mock_node("127.0.0.1:7002", "127.0.0.1", 7002)
+
+        pubsubs_by_node = {node1.name: pubsub1, node2.name: pubsub2, node3.name: pubsub3}
+        cluster, _ = self._create_mock_cluster([node1, node2], pubsubs_by_node)
+        notifications = AsyncClusterKeyspaceNotifications(cluster)
+
+        async def mock_ensure(node):
+            notifications._node_pubsubs[node.name] = pubsubs_by_node[node.name]
+            return pubsubs_by_node[node.name]
+
+        notifications._ensure_node_pubsub = mock_ensure
+        await notifications.subscribe(KeyspaceChannel("mykey"))
+
+        await notifications._cleanup_node(node2.name)
+        cluster.get_primaries.return_value = [node1, node3]
+        notifications._last_topology_check = 0.0
+
+        assert await notifications.get_message(timeout=0.0) is None
+        assert node3.name in notifications._node_pubsubs
+        pubsub3.subscribe.assert_called_once()
+
+        await notifications.aclose()
+
 
 @skip_if_server_version_lt("8.7.2")
 class TestAsyncSubkeyNotifications:

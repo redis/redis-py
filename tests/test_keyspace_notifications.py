@@ -818,6 +818,25 @@ class TestClusterKeyspaceNotificationsMocked:
 
         notifications.close()
 
+    def test_get_message_retries_dropped_primary_after_failover(self):
+        """Ensure get_message() resubscribes when primaries diverge from _node_pubsubs."""
+        node1, pubsub1 = self._create_mock_node("127.0.0.1:7000", "127.0.0.1", 7000, "primary")
+        node2, pubsub2 = self._create_mock_node("127.0.0.1:7001", "127.0.0.1", 7001, "primary")
+        cluster = self._create_mock_cluster([node1, node2])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        notifications._cleanup_node(node2.name)
+        node3, pubsub3 = self._create_mock_node("127.0.0.1:7002", "127.0.0.1", 7002, "primary")
+        cluster.get_primaries.return_value = [node1, node3]
+        notifications._last_topology_check = 0.0
+
+        assert notifications.get_message(timeout=0.0) is None
+        assert node3.name in notifications._node_pubsubs
+        pubsub3.subscribe.assert_called_once()
+
+        notifications.close()
+
 
 @pytest.mark.onlycluster
 class TestClusterKeyspaceNotifications:

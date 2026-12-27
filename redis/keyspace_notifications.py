@@ -1817,6 +1817,10 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
         # Current pubsub index for round-robin polling
         self._poll_index = 0
 
+        # Throttle periodic topology checks so dropped nodes are retried
+        self._last_topology_check: float = 0.0
+        self._topology_check_interval: float = 1.0
+
     @property
     def subscribed(self) -> bool:
         """Check if there are any active subscriptions and not closed."""
@@ -1987,6 +1991,8 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
         if self._closed:
             return None
 
+        self._maybe_refresh_subscriptions()
+
         total_nodes = len(self._node_pubsubs)
         if total_nodes == 0:
             # Sleep for the requested timeout so callers that loop
@@ -2016,6 +2022,8 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
             # Check if we've exceeded the total timeout
             if time.monotonic() >= end_time:
                 return None
+
+            self._maybe_refresh_subscriptions()
 
             pubsubs = list(self._node_pubsubs.values())
             if not pubsubs:
@@ -2107,6 +2115,18 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
             notification = self.get_message(timeout=1.0)
             if notification is not None:
                 yield notification
+
+    def _maybe_refresh_subscriptions(self) -> None:
+        """Periodically retry refresh when subscribed nodes diverge from primaries."""
+        if not self.subscribed:
+            return
+        now = time.monotonic()
+        if now - self._last_topology_check < self._topology_check_interval:
+            return
+        self._last_topology_check = now
+        current_primaries = {node.name for node in self._get_all_primary_nodes()}
+        if current_primaries != set(self._node_pubsubs.keys()):
+            self._refresh_subscriptions_on_error()
 
     def _refresh_subscriptions_on_error(self):
         """
