@@ -1190,6 +1190,127 @@ class TestPubSubResubscribeMocked:
             mock.call("UNSUBSCRIBE", b"drop", check_health=False),
         ]
 
+    @pytest.mark.parametrize(
+        "subscribe_cmd, unsubscribe_cmd, command",
+        [
+            ("subscribe", "unsubscribe", "UNSUBSCRIBE"),
+            ("psubscribe", "punsubscribe", "PUNSUBSCRIBE"),
+            ("ssubscribe", "sunsubscribe", "SUNSUBSCRIBE"),
+        ],
+    )
+    async def test_unsubscribe_on_disconnected_socket_sends_command_once(
+        self, subscribe_cmd, unsubscribe_cmd, command
+    ):
+        pool = MagicMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        conn = MagicMock()
+        conn.send_command = AsyncMock()
+        connected = [True]
+        callbacks = []
+
+        async def do_disconnect(*args, **kwargs):
+            connected[0] = False
+
+        async def do_connect():
+            if connected[0]:
+                return
+            connected[0] = True
+            for cb in callbacks:
+                await cb(conn)
+
+        async def call_with_retry(fn, *args, **kwargs):
+            return await fn()
+
+        conn.disconnect = AsyncMock(side_effect=do_disconnect)
+        conn.connect = AsyncMock(side_effect=do_connect)
+        conn.retry.call_with_retry = AsyncMock(side_effect=call_with_retry)
+        conn.register_connect_callback.side_effect = callbacks.append
+        pool.get_connection = AsyncMock(return_value=conn)
+
+        await getattr(p, subscribe_cmd)(b"channel")
+        conn.send_command.reset_mock()
+
+        await conn.disconnect()
+        await getattr(p, unsubscribe_cmd)(b"channel")
+
+        assert conn.send_command.call_args_list == [
+            mock.call(command, b"channel", check_health=False)
+        ]
+
+    @pytest.mark.parametrize(
+        "subscribe_cmd, unsubscribe_cmd, command, dict_name, pending_name",
+        [
+            (
+                "subscribe",
+                "unsubscribe",
+                "UNSUBSCRIBE",
+                "channels",
+                "pending_unsubscribe_channels",
+            ),
+            (
+                "psubscribe",
+                "punsubscribe",
+                "PUNSUBSCRIBE",
+                "patterns",
+                "pending_unsubscribe_patterns",
+            ),
+            (
+                "ssubscribe",
+                "sunsubscribe",
+                "SUNSUBSCRIBE",
+                "shard_channels",
+                "pending_unsubscribe_shard_channels",
+            ),
+        ],
+    )
+    async def test_no_arg_unsubscribe_on_disconnected_socket_sends_command_once(
+        self, subscribe_cmd, unsubscribe_cmd, command, dict_name, pending_name
+    ):
+        pool = MagicMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        conn = MagicMock()
+        conn.send_command = AsyncMock()
+        connected = [True]
+        callbacks = []
+
+        async def do_disconnect(*args, **kwargs):
+            connected[0] = False
+
+        async def do_connect():
+            if connected[0]:
+                return
+            connected[0] = True
+            for cb in callbacks:
+                await cb(conn)
+
+        async def call_with_retry(fn, *args, **kwargs):
+            return await fn()
+
+        conn.disconnect = AsyncMock(side_effect=do_disconnect)
+        conn.connect = AsyncMock(side_effect=do_connect)
+        conn.retry.call_with_retry = AsyncMock(side_effect=call_with_retry)
+        conn.register_connect_callback.side_effect = callbacks.append
+        pool.get_connection = AsyncMock(return_value=conn)
+
+        await getattr(p, subscribe_cmd)(b"channel")
+        conn.send_command.reset_mock()
+
+        await conn.disconnect()
+        await getattr(p, unsubscribe_cmd)()
+
+        assert conn.send_command.call_args_list == [
+            mock.call(command, check_health=False)
+        ]
+        assert getattr(p, dict_name) == {}
+        assert getattr(p, pending_name) == set()
+        assert p.subscribed is False
+
     async def test_cluster_pubsub_on_connect_excludes_and_groups_pending_shard_unsubscribes(
         self,
     ):
