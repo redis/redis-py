@@ -9,6 +9,7 @@ import weakref
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from types import MethodType
 from unittest import mock
 from unittest.mock import patch
 
@@ -901,6 +902,289 @@ class TestPubSubSubscribeUnsubscribe:
             ClusterPubSub._resubscribe_shard_channels(p)
 
         assert calls == [((Subscription(binary_channel, handler),), {})]
+
+    @pytest.mark.fixed_client
+    def test_on_connect_excludes_pending_unsubscribes_and_resends_them(self):
+        pool = mock.MagicMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        p.channels = {b"keep": None, b"drop": None}
+        p.pending_unsubscribe_channels = {b"drop", b"orphan-ch"}
+        p.patterns = {b"p-keep*": None, b"p-drop*": None}
+        p.pending_unsubscribe_patterns = {b"p-drop*", b"orphan-p*"}
+        p.shard_channels = {b"s-keep": None, b"s-drop": None}
+        p.pending_unsubscribe_shard_channels = {b"s-drop", b"orphan-s"}
+        p.health_check_response_counter = 2
+        p.subscribed_event.set()
+
+        calls = []
+
+        def record(name):
+            def _fn(*args, **kwargs):
+                calls.append((name, args))
+
+            return _fn
+
+        with (
+            mock.patch.object(p, "subscribe", side_effect=record("subscribe")),
+            mock.patch.object(p, "unsubscribe", side_effect=record("unsubscribe")),
+            mock.patch.object(p, "psubscribe", side_effect=record("psubscribe")),
+            mock.patch.object(p, "punsubscribe", side_effect=record("punsubscribe")),
+            mock.patch.object(p, "ssubscribe", side_effect=record("ssubscribe")),
+            mock.patch.object(p, "sunsubscribe", side_effect=record("sunsubscribe")),
+        ):
+            p.on_connect(connection=None)
+
+        assert p.health_check_response_counter == 0
+        assert calls == [
+            ("subscribe", (b"keep",)),
+            ("unsubscribe", (b"drop",)),
+            ("psubscribe", (b"p-keep*",)),
+            ("punsubscribe", (b"p-drop*",)),
+            ("ssubscribe", (b"s-keep",)),
+            ("sunsubscribe", (b"s-drop",)),
+        ]
+        # Pending entries stay tracked until confirmation arrives; orphans are dropped.
+        assert p.channels == {b"keep": None, b"drop": None}
+        assert p.pending_unsubscribe_channels == {b"drop"}
+        assert p.patterns == {b"p-keep*": None, b"p-drop*": None}
+        assert p.pending_unsubscribe_patterns == {b"p-drop*"}
+        assert p.shard_channels == {b"s-keep": None, b"s-drop": None}
+        assert p.pending_unsubscribe_shard_channels == {b"s-drop"}
+
+        p.handle_message([b"unsubscribe", b"drop", 1])
+        p.handle_message([b"punsubscribe", b"p-drop*", 1])
+        p.handle_message([b"sunsubscribe", b"s-drop", 1])
+        assert p.channels == {b"keep": None}
+        assert p.pending_unsubscribe_channels == set()
+        assert p.patterns == {b"p-keep*": None}
+        assert p.pending_unsubscribe_patterns == set()
+        assert p.shard_channels == {b"s-keep": None}
+        assert p.pending_unsubscribe_shard_channels == set()
+
+    @pytest.mark.fixed_client
+    def test_on_connect_only_pending_unsubscribe_resets_health_check_counter(self):
+        pool = mock.MagicMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        p.channels = {b"only": None}
+        p.pending_unsubscribe_channels = {b"only"}
+        p.subscribed_event.set()
+        p.health_check_response_counter = 3
+
+        conn = mock.MagicMock()
+        conn.should_reconnect.return_value = False
+        conn.retry.call_with_retry.side_effect = lambda fn, *args, **kwargs: fn()
+        p.connection = conn
+
+        p.on_connect(conn)
+
+        assert p.health_check_response_counter == 0
+        assert conn.send_command.call_args_list == [
+            mock.call("UNSUBSCRIBE", b"only", check_health=False)
+        ]
+        assert p.subscribed is True
+        p.handle_message([b"unsubscribe", b"only", 0])
+        assert p.subscribed is False
+        assert p.channels == {}
+        assert p.pending_unsubscribe_channels == set()
+
+    @pytest.mark.fixed_client
+    def test_on_connect_via_reconnect_sends_unsubscribe_not_subscribe(self):
+        pool = mock.MagicMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        conn = mock.MagicMock()
+        conn.should_reconnect.return_value = False
+        conn.retry.call_with_retry.side_effect = lambda fn, *args, **kwargs: fn()
+        callbacks = []
+        conn.register_connect_callback.side_effect = callbacks.append
+        conn.connect.side_effect = lambda: [cb(conn) for cb in callbacks]
+        pool.get_connection.return_value = conn
+
+        p.subscribe(b"keep", b"drop")
+        p.unsubscribe(b"drop")
+        conn.send_command.reset_mock()
+
+        conn.disconnect()
+        conn.connect()
+
+        assert conn.send_command.call_args_list == [
+            mock.call("SUBSCRIBE", b"keep", check_health=False),
+            mock.call("UNSUBSCRIBE", b"drop", check_health=False),
+        ]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "subscribe_cmd, unsubscribe_cmd, command",
+        [
+            ("subscribe", "unsubscribe", "UNSUBSCRIBE"),
+            ("psubscribe", "punsubscribe", "PUNSUBSCRIBE"),
+            ("ssubscribe", "sunsubscribe", "SUNSUBSCRIBE"),
+        ],
+    )
+    def test_unsubscribe_on_disconnected_socket_sends_command_once(
+        self, subscribe_cmd, unsubscribe_cmd, command
+    ):
+        pool = mock.MagicMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        conn = mock.MagicMock()
+        connected = [True]
+        conn.should_reconnect.side_effect = lambda: not connected[0]
+        conn.retry.call_with_retry.side_effect = lambda fn, *args, **kwargs: fn()
+        callbacks = []
+        conn.register_connect_callback.side_effect = callbacks.append
+
+        def disconnect(*args, **kwargs):
+            connected[0] = False
+
+        def connect():
+            connected[0] = True
+            for cb in callbacks:
+                cb(conn)
+
+        conn.disconnect.side_effect = disconnect
+        conn.connect.side_effect = connect
+        pool.get_connection.return_value = conn
+
+        getattr(p, subscribe_cmd)(b"channel")
+        conn.send_command.reset_mock()
+
+        conn.disconnect()
+        getattr(p, unsubscribe_cmd)(b"channel")
+
+        assert conn.send_command.call_args_list == [
+            mock.call(command, b"channel", check_health=False)
+        ]
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "subscribe_cmd, unsubscribe_cmd, command, dict_name, pending_name",
+        [
+            (
+                "subscribe",
+                "unsubscribe",
+                "UNSUBSCRIBE",
+                "channels",
+                "pending_unsubscribe_channels",
+            ),
+            (
+                "psubscribe",
+                "punsubscribe",
+                "PUNSUBSCRIBE",
+                "patterns",
+                "pending_unsubscribe_patterns",
+            ),
+            (
+                "ssubscribe",
+                "sunsubscribe",
+                "SUNSUBSCRIBE",
+                "shard_channels",
+                "pending_unsubscribe_shard_channels",
+            ),
+        ],
+    )
+    def test_no_arg_unsubscribe_on_disconnected_socket_sends_command_once(
+        self, subscribe_cmd, unsubscribe_cmd, command, dict_name, pending_name
+    ):
+        pool = mock.MagicMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        conn = mock.MagicMock()
+        connected = [True]
+        conn.should_reconnect.side_effect = lambda: not connected[0]
+        conn.retry.call_with_retry.side_effect = lambda fn, *args, **kwargs: fn()
+        callbacks = []
+        conn.register_connect_callback.side_effect = callbacks.append
+
+        def disconnect(*args, **kwargs):
+            connected[0] = False
+
+        def connect():
+            connected[0] = True
+            for cb in callbacks:
+                cb(conn)
+
+        conn.disconnect.side_effect = disconnect
+        conn.connect.side_effect = connect
+        pool.get_connection.return_value = conn
+
+        getattr(p, subscribe_cmd)(b"channel")
+        conn.send_command.reset_mock()
+
+        conn.disconnect()
+        getattr(p, unsubscribe_cmd)()
+
+        assert conn.send_command.call_args_list == [
+            mock.call(command, check_health=False)
+        ]
+        assert getattr(p, dict_name) == {}
+        assert getattr(p, pending_name) == set()
+        assert p.subscribed is False
+
+    @pytest.mark.fixed_client
+    def test_cluster_pubsub_on_connect_excludes_and_groups_pending_shard_unsubscribes(
+        self,
+    ):
+        pool = mock.MagicMock()
+        encoder = Encoder(
+            encoding="utf-8", encoding_errors="strict", decode_responses=False
+        )
+        p = PubSub(connection_pool=pool, encoder=encoder)
+        p._resubscribe_shard_channels = MethodType(
+            ClusterPubSub._resubscribe_shard_channels, p
+        )
+        p._reunsubscribe_shard_channels = MethodType(
+            ClusterPubSub._reunsubscribe_shard_channels, p
+        )
+
+        ch_a_keep = b"{slot-a}-keep"
+        ch_a_drop = b"{slot-a}-drop"
+        ch_b_drop = b"{slot-b}-drop"
+        ch_c_keep = b"{slot-c}-keep"
+        assert key_slot(ch_a_keep) == key_slot(ch_a_drop)
+        assert key_slot(ch_a_drop) != key_slot(ch_b_drop)
+        assert key_slot(ch_a_keep) != key_slot(ch_c_keep)
+
+        p.shard_channels = {
+            ch_a_keep: None,
+            ch_a_drop: None,
+            ch_b_drop: None,
+            ch_c_keep: None,
+        }
+        p.pending_unsubscribe_shard_channels = {ch_a_drop, ch_b_drop}
+
+        sub_calls = []
+        unsub_calls = []
+        with (
+            mock.patch.object(
+                p, "ssubscribe", side_effect=lambda *a: sub_calls.append(a)
+            ),
+            mock.patch.object(
+                p, "sunsubscribe", side_effect=lambda *a: unsub_calls.append(a)
+            ),
+        ):
+            p.on_connect(connection=None)
+
+        assert {frozenset(call) for call in sub_calls} == {
+            frozenset({ch_a_keep}),
+            frozenset({ch_c_keep}),
+        }
+        assert {frozenset(call) for call in unsub_calls} == {
+            frozenset({ch_a_drop}),
+            frozenset({ch_b_drop}),
+        }
 
     @pytest.mark.onlynoncluster
     @skip_if_server_version_lt("7.0.0")

@@ -19,6 +19,9 @@ class TestResubscribeOnActiveDatabaseChanged:
         old_pubsub.channels = {b"channel": None}
         old_pubsub.patterns = {b"pattern*": None}
         old_pubsub.shard_channels = {b"shard-channel": None}
+        old_pubsub.pending_unsubscribe_channels = {b"pending-channel"}
+        old_pubsub.pending_unsubscribe_patterns = {b"pending-pattern*"}
+        old_pubsub.pending_unsubscribe_shard_channels = {b"pending-shard"}
         old_pubsub.aclose = AsyncMock()
         new_pubsub = MagicMock()
         new_pubsub.on_connect = AsyncMock()
@@ -42,6 +45,9 @@ class TestResubscribeOnActiveDatabaseChanged:
         assert new_pubsub.channels == {b"channel": None}
         assert new_pubsub.patterns == {b"pattern*": None}
         assert new_pubsub.shard_channels == {b"shard-channel": None}
+        assert new_pubsub.pending_unsubscribe_channels == {b"pending-channel"}
+        assert new_pubsub.pending_unsubscribe_patterns == {b"pending-pattern*"}
+        assert new_pubsub.pending_unsubscribe_shard_channels == {b"pending-shard"}
         new_pubsub.on_connect.assert_awaited_once_with(None)
         assert command_executor.active_pubsub is new_pubsub
         old_pubsub.aclose.assert_awaited_once()

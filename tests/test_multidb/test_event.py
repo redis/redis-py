@@ -6,6 +6,7 @@ from redis.client import Redis
 from redis.multidb.event import (
     ActiveDatabaseChanged,
     CloseConnectionOnActiveDatabaseChanged,
+    ResubscribeOnActiveDatabaseChanged,
 )
 
 # Mark and disconnect must both happen under the pool lock, with the blocking
@@ -19,6 +20,45 @@ EXPECTED_POOL_CALLS = [
     call.set_in_maintenance(False),
     call._get_pool_lock().__exit__(None, None, None),
 ]
+
+
+@pytest.mark.fixed_client
+class TestResubscribeOnActiveDatabaseChanged:
+    def test_resubscribes_channels_patterns_and_shard_channels(self):
+        old_pubsub = MagicMock()
+        old_pubsub.channels = {b"channel": None}
+        old_pubsub.patterns = {b"pattern*": None}
+        old_pubsub.shard_channels = {b"shard-channel": None}
+        old_pubsub.pending_unsubscribe_channels = {b"pending-channel"}
+        old_pubsub.pending_unsubscribe_patterns = {b"pending-pattern*"}
+        old_pubsub.pending_unsubscribe_shard_channels = {b"pending-shard"}
+        new_pubsub = MagicMock()
+        new_database = MagicMock()
+        new_database.client.pubsub.return_value = new_pubsub
+        command_executor = MagicMock()
+        command_executor.active_pubsub = old_pubsub
+
+        ResubscribeOnActiveDatabaseChanged().listen(
+            ActiveDatabaseChanged(
+                MagicMock(),
+                new_database,
+                command_executor,
+                ignore_subscribe_messages=True,
+            )
+        )
+
+        new_database.client.pubsub.assert_called_once_with(
+            ignore_subscribe_messages=True
+        )
+        assert new_pubsub.channels == {b"channel": None}
+        assert new_pubsub.patterns == {b"pattern*": None}
+        assert new_pubsub.shard_channels == {b"shard-channel": None}
+        assert new_pubsub.pending_unsubscribe_channels == {b"pending-channel"}
+        assert new_pubsub.pending_unsubscribe_patterns == {b"pending-pattern*"}
+        assert new_pubsub.pending_unsubscribe_shard_channels == {b"pending-shard"}
+        new_pubsub.on_connect.assert_called_once_with(None)
+        assert command_executor.active_pubsub is new_pubsub
+        old_pubsub.close.assert_called_once()
 
 
 @pytest.mark.fixed_client

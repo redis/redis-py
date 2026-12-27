@@ -1355,10 +1355,13 @@ class PubSub:
             _set_info_logger()
         self.channels = {}
         self.pending_unsubscribe_channels = set()
+        self._in_flight_unsubscribe_channels = {}
         self.patterns = {}
         self.pending_unsubscribe_patterns = set()
+        self._in_flight_unsubscribe_patterns = {}
         self.shard_channels = {}
         self.pending_unsubscribe_shard_channels = set()
+        self._in_flight_unsubscribe_shard_channels = {}
         self._lock = asyncio.Lock()
 
     #: The per-client OpenTelemetry configuration of the connection pool. Read once
@@ -1433,10 +1436,13 @@ class PubSub:
                 await self.connection_pool.release(connection)
             self.channels = {}
             self.pending_unsubscribe_channels = set()
+            self._in_flight_unsubscribe_channels = {}
             self.patterns = {}
             self.pending_unsubscribe_patterns = set()
+            self._in_flight_unsubscribe_patterns = {}
             self.shard_channels = {}
             self.pending_unsubscribe_shard_channels = set()
+            self._in_flight_unsubscribe_shard_channels = {}
 
     @deprecated_function(version="5.0.1", reason="Use aclose() instead", name="close")
     async def close(self) -> None:
@@ -1455,20 +1461,75 @@ class PubSub:
         if subscriptions:
             await subscribe_fn(*subscriptions)
 
+    @staticmethod
+    def _partition_subscriptions(subscribed, pending, in_flight) -> tuple[dict, list]:
+        if not pending:
+            return subscribed, []
+        active = {}
+        to_unsubscribe = []
+        for k, v in subscribed.items():
+            if k in pending:
+                if k not in in_flight:
+                    to_unsubscribe.append(k)
+            else:
+                active[k] = v
+        return active, to_unsubscribe
+
     async def _resubscribe_shard_channels(self) -> None:
-        await self._resubscribe(self.shard_channels, self.ssubscribe)
+        active, _ = self._partition_subscriptions(
+            self.shard_channels,
+            self.pending_unsubscribe_shard_channels,
+            self._in_flight_unsubscribe_shard_channels,
+        )
+        if active:
+            await self._resubscribe(active, self.ssubscribe)
+
+    async def _reunsubscribe_shard_channels(self, pending) -> None:
+        await self.sunsubscribe(*pending)
 
     async def on_connect(self, connection: Connection):
         """Re-subscribe to any channels and patterns previously subscribed to"""
-        self.pending_unsubscribe_channels.clear()
-        self.pending_unsubscribe_patterns.clear()
-        self.pending_unsubscribe_shard_channels.clear()
+        for in_flight in (
+            self._in_flight_unsubscribe_channels,
+            self._in_flight_unsubscribe_patterns,
+            self._in_flight_unsubscribe_shard_channels,
+        ):
+            for entry in in_flight.values():
+                entry[1] = True
         if self.channels:
-            await self._resubscribe(self.channels, self.subscribe)
+            active, pending = self._partition_subscriptions(
+                self.channels,
+                self.pending_unsubscribe_channels,
+                self._in_flight_unsubscribe_channels,
+            )
+            if active:
+                await self._resubscribe(active, self.subscribe)
+            if pending:
+                await self.unsubscribe(*pending)
         if self.patterns:
-            await self._resubscribe(self.patterns, self.psubscribe)
+            active, pending = self._partition_subscriptions(
+                self.patterns,
+                self.pending_unsubscribe_patterns,
+                self._in_flight_unsubscribe_patterns,
+            )
+            if active:
+                await self._resubscribe(active, self.psubscribe)
+            if pending:
+                await self.punsubscribe(*pending)
         if self.shard_channels:
             await self._resubscribe_shard_channels()
+            if self.pending_unsubscribe_shard_channels:
+                pending = [
+                    k
+                    for k in self.shard_channels
+                    if k in self.pending_unsubscribe_shard_channels
+                    and k not in self._in_flight_unsubscribe_shard_channels
+                ]
+                if pending:
+                    await self._reunsubscribe_shard_channels(pending)
+        self.pending_unsubscribe_channels.intersection_update(self.channels)
+        self.pending_unsubscribe_patterns.intersection_update(self.patterns)
+        self.pending_unsubscribe_shard_channels.intersection_update(self.shard_channels)
 
     @property
     def subscribed(self):
@@ -1745,11 +1806,55 @@ class PubSub:
         self.pending_unsubscribe_patterns.difference_update(new_patterns)
         return ret_val
 
+    async def _execute_unsubscribe_command(
+        self,
+        command,
+        subscribed,
+        pending,
+        in_flight,
+        keys,
+        args,
+        unsubscribe_all,
+    ):
+        pending.update(keys)
+        # Each entry is [in-flight count, saw reconnect].
+        for key in keys:
+            entry = in_flight.get(key)
+            if entry is None:
+                in_flight[key] = [1, False]
+            else:
+                entry[0] += 1
+        cleanup_keys = []
+        try:
+            result = await self.execute_command(command, *args)
+            if unsubscribe_all:
+                for key in keys:
+                    entry = in_flight.get(key)
+                    if entry is not None and entry[1]:
+                        cleanup_keys.append(key)
+        finally:
+            for key in keys:
+                entry = in_flight.get(key)
+                if entry is None:
+                    continue
+                entry[0] -= 1
+                if entry[0] <= 0:
+                    in_flight.pop(key, None)
+        if cleanup_keys:
+            # A no-arg unsubscribe sends no names after reconnecting, so the
+            # fresh connection cannot confirm each key individually.
+            for key in cleanup_keys:
+                if key in pending:
+                    pending.discard(key)
+                    subscribed.pop(key, None)
+        return result
+
     def punsubscribe(self, *args: ChannelT) -> Awaitable:
         """
         Unsubscribe from the supplied patterns. If empty, unsubscribe from
         all patterns.
         """
+        unsubscribe_all = not args
         patterns: Iterable[ChannelT]
         if args:
             parsed_args = list_or_args(args[0], args[1:])
@@ -1757,8 +1862,16 @@ class PubSub:
         else:
             parsed_args = []
             patterns = self.patterns
-        self.pending_unsubscribe_patterns.update(patterns)
-        return self.execute_command("PUNSUBSCRIBE", *parsed_args)
+        keys = tuple(patterns)
+        return self._execute_unsubscribe_command(
+            "PUNSUBSCRIBE",
+            self.patterns,
+            self.pending_unsubscribe_patterns,
+            self._in_flight_unsubscribe_patterns,
+            keys,
+            parsed_args,
+            unsubscribe_all,
+        )
 
     async def subscribe(
         self, *args: ChannelT | Subscription, **kwargs: PubSubHandler
@@ -1788,14 +1901,23 @@ class PubSub:
         Unsubscribe from the supplied channels. If empty, unsubscribe from
         all channels
         """
+        unsubscribe_all = not args
         if args:
             parsed_args = list_or_args(args[0], args[1:])
             channels = self._normalize_keys(dict.fromkeys(parsed_args))
         else:
             parsed_args = []
             channels = self.channels
-        self.pending_unsubscribe_channels.update(channels)
-        return self.execute_command("UNSUBSCRIBE", *parsed_args)
+        keys = tuple(channels)
+        return self._execute_unsubscribe_command(
+            "UNSUBSCRIBE",
+            self.channels,
+            self.pending_unsubscribe_channels,
+            self._in_flight_unsubscribe_channels,
+            keys,
+            parsed_args,
+            unsubscribe_all,
+        )
 
     async def ssubscribe(
         self,
@@ -1828,13 +1950,22 @@ class PubSub:
         Unsubscribe from the supplied shard_channels. If empty, unsubscribe from
         all shard_channels
         """
+        unsubscribe_all = not args
         if args:
             args = list_or_args(args[0], args[1:])
             s_channels = self._normalize_keys(dict.fromkeys(args))
         else:
             s_channels = self.shard_channels
-        self.pending_unsubscribe_shard_channels.update(s_channels)
-        return self.execute_command("SUNSUBSCRIBE", *args)
+        keys = tuple(s_channels)
+        return self._execute_unsubscribe_command(
+            "SUNSUBSCRIBE",
+            self.shard_channels,
+            self.pending_unsubscribe_shard_channels,
+            self._in_flight_unsubscribe_shard_channels,
+            keys,
+            args,
+            unsubscribe_all,
+        )
 
     async def listen(self) -> AsyncIterator:
         """Listen for messages on channels this client has been subscribed to.
