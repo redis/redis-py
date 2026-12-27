@@ -850,6 +850,8 @@ class _AsyncRESPBase(AsyncBaseParser):
             self._pos = self._parse_values(
                 self._buffer, self._pos, values, count, decode
             )
+            # _skip_parsed isn't called for these: the buffer already keeps them
+            self._large_values.clear()
             return 0
         # asyncio.StreamReader has no public way to look at the buffered bytes.
         # Without the private one, every value is read with _read_response.
@@ -867,6 +869,7 @@ class _AsyncRESPBase(AsyncBaseParser):
                 # keep the value itself, not a second copy of its bytes
                 self._chunks += (data[start:pos], value)
                 start = pos + len(value)
+        self._large_values.clear()
         self._chunks.append(data[start:])
         self._pos += size
 

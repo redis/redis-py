@@ -157,6 +157,24 @@ async def test_interrupted_read_of_large_values(parser_class, decode_responses):
 
 
 @both_parsers
+async def test_interrupted_reads_do_not_collect_large_values(parser_class):
+    parser, stream = connect(parser_class)
+    large = b"x" * (LARGE_REPLY_LENGTH + 1)
+    stream.feed_data(b"*2\r\n" + bulk(large) + b"*2\r\n" + bulk(large))
+    for _ in range(3):
+        read = asyncio.create_task(parser.read_response())
+        await asyncio.sleep(0)
+        read.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await read
+        # the next read parses every value again
+        assert not parser._large_values
+
+    stream.feed_data(b":1\r\n")
+    assert await parser.read_response() == [large, [large, 1]]
+
+
+@both_parsers
 async def test_large_values_are_not_kept_twice(parser_class):
     parser, stream = connect(parser_class)
     large = bulk(b"x" * (LARGE_REPLY_LENGTH + 1))
