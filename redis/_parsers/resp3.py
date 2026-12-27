@@ -205,6 +205,8 @@ class _RESP3Parser(_RESPBase, PushNotificationsParser):
 
 
 class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
+    _RESP3 = True
+
     def __init__(self, socket_read_size):
         super().__init__(socket_read_size)
         self.pubsub_push_handler_func = self.handle_pubsub_push_response
@@ -300,32 +302,40 @@ class _AsyncRESP3Parser(_AsyncRESPBase, AsyncPushNotificationsParser):
             # verbatim string response
             elif byte == b"=":
                 response = (await self._read(_parse_int(response, raw)))[4:]
-            # array response
-            elif byte == b"*":
-                response = [
-                    (await self._read_response(disable_decoding=disable_decoding))
-                    for _ in range(_parse_int(response, raw))
-                ]
-            # set response
-            elif byte == b"~":
+            # array or set response
+            elif byte in (b"*", b"~"):
                 # redis can return unhashable types (like dict) in a set,
                 # so we always convert to a list, to have predictable return types
-                response = [
-                    (await self._read_response(disable_decoding=disable_decoding))
-                    for _ in range(_parse_int(response, raw))
-                ]
+                count = _parse_int(response, raw)
+                response = []
+                while len(response) < count:
+                    size = self._parse_buffered(response, count, disable_decoding)
+                    if size:
+                        await self._skip_parsed(size)
+                    if len(response) < count:
+                        response.append(
+                            await self._read_response(disable_decoding=disable_decoding)
+                        )
             # map response
             elif byte == b"%":
-                # We cannot use a dict-comprehension to parse stream.
-                # Evaluation order of key:val expression in dict comprehension only
-                # became defined to be left-right in version 3.8
-                resp_dict = {}
-                for _ in range(_parse_int(response, raw)):
-                    key = await self._read_response(disable_decoding=disable_decoding)
-                    resp_dict[key] = await self._read_response(
-                        disable_decoding=disable_decoding, push_request=push_request
-                    )
-                response = resp_dict
+                count = _parse_int(response, raw) * 2
+                values: list = []
+                while len(values) < count:
+                    size = self._parse_buffered(values, count, disable_decoding)
+                    if size:
+                        await self._skip_parsed(size)
+                    if len(values) < count:
+                        # keys and values alternate, and only a value may be
+                        # replaced by the push response that push_request asks for
+                        is_value = len(values) % 2 == 1
+                        values.append(
+                            await self._read_response(
+                                disable_decoding=disable_decoding,
+                                push_request=push_request and is_value,
+                            )
+                        )
+                pairs = iter(values)
+                response = dict(zip(pairs, pairs))
             # push response
             elif byte == b">":
                 response = [

@@ -629,6 +629,15 @@ class AsyncPushNotificationsParser(Protocol):
         self.oss_cluster_maint_push_handler_func = oss_cluster_maint_push_handler_func
 
 
+# _parse_values leaves aggregates nested deeper than this to _read_response. An
+# aggregate that has only partly arrived is parsed again when the rest is here,
+# once per level, so this bounds the repeated work. COMMAND replies nest this deep.
+_BUFFERED_VALUES_MAX_NESTING = 5
+# First bytes of the values that _parse_values handles
+_BULK, _INT, _SIMPLE, _ARRAY, _MAP, _SET, _NULL, _DOUBLE, _BOOL = b"$:+*%~_,#"
+_LF = ord("\n")
+
+
 class _AsyncRESPBase(AsyncBaseParser):
     """Base class for async resp parsing"""
 
@@ -639,7 +648,10 @@ class _AsyncRESPBase(AsyncBaseParser):
         "_chunks",
         "_auth_error",
         "_reading_past_auth_error",
+        "_large_values",
     )
+
+    _RESP3 = False
 
     def __init__(self, socket_read_size: int):
         super().__init__(socket_read_size)
@@ -654,10 +666,13 @@ class _AsyncRESPBase(AsyncBaseParser):
         # True while read_response reads the rest of such a reply. Auth errors
         # are then returned as values, and push frames are skipped.
         self._reading_past_auth_error = False
+        # Position and bytes of each large value that _parse_values copied
+        self._large_values: list[tuple[int, bytes]] = []
 
     def _clear(self):
         self._buffer = b""
         self._chunks.clear()
+        self._large_values.clear()
 
     def on_connect(self, connection):
         """Called when the stream connects"""
@@ -807,3 +822,135 @@ class _AsyncRESPBase(AsyncBaseParser):
             self._chunks.append(data)
         self._pos += len(result) + 2
         return result
+
+    def _parse_buffered(self, values: list, count: int, disable_decoding: bool) -> int:
+        """
+        Parse values of an aggregate that have already arrived.
+
+        Reading a value with _read_response takes several coroutine calls, even
+        when all its bytes are in memory. This parses such values in a plain loop
+        and appends them to `values`, until it holds `count`.
+
+        Returns:
+            How many bytes the caller has to take off the stream with
+            _skip_parsed. If `values` is still short after that, the caller reads
+            the next one with _read_response.
+        """
+        encoder = self.encoder
+        if type(encoder) is not Encoder:
+            # decode() of a custom encoder may expect more than strings
+            return 0
+        decode = (
+            encoder.decode
+            if disable_decoding is False and encoder.decode_responses
+            else None
+        )
+        if self._pos < len(self._buffer):
+            # What an interrupted read left comes before the stream
+            self._pos = self._parse_values(
+                self._buffer, self._pos, values, count, decode
+            )
+            # _skip_parsed isn't called for these: the buffer already keeps them
+            self._large_values.clear()
+            return 0
+        # asyncio.StreamReader has no public way to look at the buffered bytes.
+        # Without the private one, every value is read with _read_response.
+        data = getattr(self._stream, "_buffer", b"")
+        self._large_values.clear()
+        return self._parse_values(data, 0, values, count, decode)
+
+    async def _skip_parsed(self, size: int) -> None:
+        """Take `size` bytes that _parse_buffered parsed off the stream."""
+        # They are buffered, so this doesn't suspend
+        data = await self._stream.readexactly(size)
+        start = 0
+        for pos, value in self._large_values:
+            if pos < size:
+                # keep the value itself, not a second copy of its bytes
+                self._chunks += (data[start:pos], value)
+                start = pos + len(value)
+        self._large_values.clear()
+        self._chunks.append(data[start:])
+        self._pos += size
+
+    def _parse_values(
+        self,
+        data: bytes | bytearray,
+        pos: int,
+        values: list,
+        count: int,
+        decode: Callable | None,
+        nesting: int = 0,
+    ) -> int:
+        """
+        Append the values at data[pos:] to `values`, until it holds `count`.
+
+        Stops before a value that is incomplete, malformed, or needs more than
+        parsing, such as an error or a push frame: _read_response handles those.
+
+        Returns:
+            The position after the last value appended.
+        """
+        resp3 = self._RESP3
+        find = data.find
+        size = len(data)
+        try:
+            while len(values) < count:
+                end = find(b"\r\n", pos)
+                if end < 0:
+                    break
+                kind = data[pos]
+                line = data[pos + 1 : end]
+                if _LF in line:
+                    # readline() ends the line there, and the read fails
+                    break
+                end += 2
+                if kind == _BULK:
+                    length = int(line)
+                    if length < 0:
+                        if resp3 or line != b"-1":
+                            break
+                        value = None
+                    else:
+                        start = end
+                        end += length + 2
+                        if end > size:
+                            break
+                        value = data[start : end - 2]
+                        value = bytes(value) if decode is None else decode(value)
+                        if decode is None and length > LARGE_REPLY_LENGTH:
+                            self._large_values.append((start, value))
+                elif kind == _INT:
+                    value = int(line)
+                elif kind == _SIMPLE:
+                    value = bytes(line) if decode is None else decode(line)
+                elif kind == _ARRAY or (resp3 and kind in (_MAP, _SET)):
+                    length = int(line)
+                    if kind == _MAP:
+                        length *= 2
+                    if length < 0 or nesting == _BUFFERED_VALUES_MAX_NESTING:
+                        break
+                    value = []
+                    end = self._parse_values(
+                        data, end, value, length, decode, nesting + 1
+                    )
+                    if len(value) < length:
+                        break
+                    if kind == _MAP:
+                        pairs = iter(value)
+                        value = dict(zip(pairs, pairs))
+                elif resp3 and kind == _NULL:
+                    value = None
+                elif resp3 and kind == _DOUBLE:
+                    value = float(line)
+                elif resp3 and kind == _BOOL:
+                    value = line == b"t"
+                else:
+                    break
+                values.append(value)
+                pos = end
+        except ValueError:
+            # A malformed number or undecodable text. _read_response reads the
+            # value again and raises the error for it.
+            pass
+        return pos

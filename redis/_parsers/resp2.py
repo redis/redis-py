@@ -165,10 +165,14 @@ class _AsyncRESP2Parser(_AsyncRESPBase):
         elif byte == b"*" and response == b"-1":
             return None
         elif byte == b"*":
-            response = [
-                (await self._read_response(disable_decoding))
-                for _ in range(_parse_int(response, raw))  # noqa
-            ]
+            count = _parse_int(response, raw)
+            response = []
+            while len(response) < count:
+                size = self._parse_buffered(response, count, disable_decoding)
+                if size:
+                    await self._skip_parsed(size)
+                if len(response) < count:
+                    response.append(await self._read_response(disable_decoding))
         else:
             raise InvalidResponse(f"Protocol Error: {raw!r}")
 
