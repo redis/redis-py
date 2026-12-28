@@ -11457,6 +11457,40 @@ def test_node_commands_read_rehandshakes_after_a_successful_reset(handshake_fail
 
 
 @pytest.mark.fixed_client
+def test_node_commands_reset_reprepares_himport_fieldset_for_later_set():
+    """
+    RESET drops prepared HIMPORT fieldsets server-side, so an HIMPORT
+    SET routed to the same node after it in a non-transactional cluster
+    pipeline needs a re-PREPARE folded in between the two, even if the
+    fieldset was already prepared before the batch.
+    """
+    from redis.himport import HImportRegistry
+
+    registry = HImportRegistry()
+    fieldset = registry.prepare("fs", ["field"])
+    connection = Mock()
+    connection.himport_registry = registry
+    connection._himport_prepared = {"fs": fieldset.version}
+    connection.pack_commands = Mock(side_effect=lambda cmds: cmds)
+    parse_response = Mock(side_effect=[b"RESET", b"OK", True])
+    node_commands = redis.cluster.NodeCommands(parse_response, Mock(), connection)
+    for args in (("RESET",), ("HIMPORT", "SET", "key", "fs", "value")):
+        node_commands.append(redis.cluster.PipelineCommand(args))
+
+    node_commands.write()
+    node_commands.read()
+
+    wire = connection.send_packed_command.call_args[0][0]
+    assert wire == [
+        ("RESET",),
+        ("HIMPORT", "PREPARE", "fs", "field"),
+        ("HIMPORT", "SET", "key", "fs", "value"),
+    ]
+    assert [c.result for c in node_commands.commands] == [b"RESET", True]
+    assert parse_response.call_count == 3
+
+
+@pytest.mark.fixed_client
 class TestClusterOnConnectAuthError:
     """
     Cluster connections always run RedisCluster.on_connect. Without a user
