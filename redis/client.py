@@ -2446,8 +2446,21 @@ class Pipeline(Redis):
         try:
             for args, options in commands:
                 try:
+                    command_name = args[0]
                     responses.append(
-                        self.parse_response(connection, args[0], **options)
+                        self.parse_response(
+                            connection,
+                            command_name,
+                            **{
+                                "_block_time": (
+                                    _block_time_seconds(args)
+                                    if isinstance(command_name, str)
+                                    and command_name in _BLOCK_TIME_ARGUMENTS
+                                    else None
+                                ),
+                                **options,
+                            },
+                        )
                     )
                 except ResponseError as e:
                     responses.append(e)
