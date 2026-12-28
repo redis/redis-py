@@ -3261,7 +3261,8 @@ class BasicKeyCommands(CommandsProtocol):
         Set an expire flag on key ``name`` for ``time`` seconds with given
         ``option``. ``time`` can be represented by an integer or a Python timedelta
         object. A timedelta that is not a whole number of seconds is sent as
-        ``PEXPIRE`` in milliseconds so the fraction is not truncated.
+        ``PEXPIRE`` in milliseconds so the fraction is not truncated. A positive
+        timedelta shorter than 1 ms is sent as ``PEXPIRE`` with 1 millisecond.
 
         Valid options are:
             NX -> Set expiry only when the key has no expiry
@@ -3271,11 +3272,12 @@ class BasicKeyCommands(CommandsProtocol):
 
         For more information, see https://redis.io/commands/expire
         """
+        command = "EXPIRE"
         if isinstance(time, datetime.timedelta):
             unit, amount = _expiry_from_timedelta(time)
-            if unit == "milliseconds":
-                return self.pexpire(name, amount, nx=nx, xx=xx, gt=gt, lt=lt)
             time = amount
+            if unit == "milliseconds":
+                command = "PEXPIRE"
 
         exp_option = list()
         if nx:
@@ -3287,7 +3289,7 @@ class BasicKeyCommands(CommandsProtocol):
         if lt:
             exp_option.append("LT")
 
-        return self.execute_command("EXPIRE", name, time, *exp_option)
+        return self.execute_command(command, name, time, *exp_option)
 
     @overload
     def expireat(
@@ -4765,6 +4767,8 @@ class BasicKeyCommands(CommandsProtocol):
         seconds. ``time`` can be represented by an integer or a Python
         timedelta object. A timedelta that is not a whole number of seconds
         is sent as ``PSETEX`` in milliseconds so the fraction is not truncated.
+        A positive timedelta shorter than 1 ms is sent as ``PSETEX`` with 1
+        millisecond.
 
         Redis has deprecated SETEX since version 2.6.12. The command remains
         available for compatibility. Please use SET with the EX parameter in
@@ -4775,7 +4779,7 @@ class BasicKeyCommands(CommandsProtocol):
         if isinstance(time, datetime.timedelta):
             unit, amount = _expiry_from_timedelta(time)
             if unit == "milliseconds":
-                return self.psetex(name, amount, value)
+                return self.execute_command("PSETEX", name, amount, value)
             time = amount
         return self.execute_command("SETEX", name, time, value)
 
@@ -7288,7 +7292,10 @@ class SetCommands(CommandsProtocol):
         Args:
             name: The name of the set key.
             seconds: Expiration time in seconds, relative. Can be an integer, or a
-                     Python `timedelta` object.
+                     Python `timedelta` object. A timedelta that is not a whole
+                     number of seconds is sent as ``SPEXPIRE`` in milliseconds so
+                     the fraction is not truncated. A positive timedelta shorter
+                     than 1 ms is sent as ``SPEXPIRE`` with 1 millisecond.
             members: List of members within the set to apply the expiration time to.
             nx: Set expiry only when the member has no expiry.
             xx: Set expiry only when the member has an existing expiry.
@@ -7306,12 +7313,6 @@ class SetCommands(CommandsProtocol):
         if nx + xx + gt + lt > 1:
             raise ValueError("Only one of 'nx', 'xx', 'gt', 'lt' can be specified.")
 
-        if isinstance(seconds, datetime.timedelta):
-            unit, amount = _expiry_from_timedelta(seconds)
-            if unit == "milliseconds":
-                return self.spexpire(name, amount, *members, nx=nx, xx=xx, gt=gt, lt=lt)
-            seconds = amount
-
         options = []
         if nx:
             options.append("NX")
@@ -7322,8 +7323,15 @@ class SetCommands(CommandsProtocol):
         if lt:
             options.append("LT")
 
+        command = "SEXPIRE"
+        if isinstance(seconds, datetime.timedelta):
+            unit, amount = _expiry_from_timedelta(seconds)
+            seconds = amount
+            if unit == "milliseconds":
+                command = "SPEXPIRE"
+
         return self.execute_command(
-            "SEXPIRE", name, seconds, *options, "MEMBERS", len(members), *members
+            command, name, seconds, *options, "MEMBERS", len(members), *members
         )
 
     @overload
@@ -11422,7 +11430,10 @@ class HashCommands(CommandsProtocol):
         Args:
             name: The name of the hash key.
             seconds: Expiration time in seconds, relative. Can be an integer, or a
-                     Python `timedelta` object.
+                     Python `timedelta` object. A timedelta that is not a whole
+                     number of seconds is sent as ``HPEXPIRE`` in milliseconds so
+                     the fraction is not truncated. A positive timedelta shorter
+                     than 1 ms is sent as ``HPEXPIRE`` with 1 millisecond.
             fields: List of fields within the hash to apply the expiration time to.
             nx: Set expiry only when the field has no expiry.
             xx: Set expiry only when the field has an existing expiry.
@@ -11441,12 +11452,6 @@ class HashCommands(CommandsProtocol):
         if sum(conditions) > 1:
             raise ValueError("Only one of 'nx', 'xx', 'gt', 'lt' can be specified.")
 
-        if isinstance(seconds, datetime.timedelta):
-            unit, amount = _expiry_from_timedelta(seconds)
-            if unit == "milliseconds":
-                return self.hpexpire(name, amount, *fields, nx=nx, xx=xx, gt=gt, lt=lt)
-            seconds = amount
-
         options = []
         if nx:
             options.append("NX")
@@ -11457,8 +11462,15 @@ class HashCommands(CommandsProtocol):
         if lt:
             options.append("LT")
 
+        command = "HEXPIRE"
+        if isinstance(seconds, datetime.timedelta):
+            unit, amount = _expiry_from_timedelta(seconds)
+            seconds = amount
+            if unit == "milliseconds":
+                command = "HPEXPIRE"
+
         return self.execute_command(
-            "HEXPIRE", name, seconds, *options, "FIELDS", len(fields), *fields
+            command, name, seconds, *options, "FIELDS", len(fields), *fields
         )
 
     @overload

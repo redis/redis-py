@@ -10,7 +10,17 @@ import weakref
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from functools import cache, wraps
-from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, TypeVar, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    List,
+    Literal,
+    Mapping,
+    Optional,
+    TypeVar,
+    Union,
+)
 
 from redis.exceptions import DataError
 from redis.typing import AbsExpiryT, EncodableT, ExpiryT
@@ -535,19 +545,26 @@ def ensure_string(key):
 
 _ZERO_TIMEDELTA = datetime.timedelta(0)
 _ONE_MILLISECOND = datetime.timedelta(milliseconds=1)
+_ONE_SECOND = datetime.timedelta(seconds=1)
 
 
-def _expiry_from_timedelta(td: datetime.timedelta) -> tuple[str, int]:
+def _expiry_from_timedelta(
+    td: datetime.timedelta,
+) -> tuple[Literal["seconds", "milliseconds"], int]:
     """Return the unit and amount for a relative expiry timedelta.
 
     A whole number of seconds stays in seconds, so commands that take seconds
     keep sending the seconds form. A fractional second is converted to
     milliseconds; truncating it with ``int(total_seconds())`` would turn 500 ms
-    into 0 and 1.5 s into 1.
+    into 0 and 1.5 s into 1. A positive timedelta shorter than 1 ms is clamped
+    to 1 ms so ``PEXPIRE`` / ``PSETEX`` do not treat it as 0.
     """
-    if td % datetime.timedelta(seconds=1) == datetime.timedelta(0):
-        return "seconds", int(td.total_seconds())
-    return "milliseconds", _timedelta_to_ms(td)
+    if td % _ONE_SECOND == _ZERO_TIMEDELTA:
+        return "seconds", td // _ONE_SECOND
+    milliseconds = _timedelta_to_ms(td)
+    if milliseconds == 0 and td > _ZERO_TIMEDELTA:
+        return "milliseconds", 1
+    return "milliseconds", milliseconds
 
 
 def _timedelta_to_ms(td: datetime.timedelta) -> int:
