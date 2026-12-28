@@ -3048,6 +3048,39 @@ class TestResetRehandshake:
         # The re-handshake after the batch cleared the prepared tracking
         assert conn._himport_prepared == {}
 
+    async def test_pipeline_reset_rehandshakes_before_auth_error(self):
+        # A RESET that succeeds followed by an auth error (e.g. a queued
+        # AUTH with bad credentials) still leaves the socket in the reset
+        # session, so the re-handshake must run before the saved auth
+        # error is raised and the connection returns to the pool.
+        client, conn, pool, sent = self._client(db=2, protocol=3, client_name="ana")
+        conn._himport_prepared = {"fs": 1}
+        conn.read_response = mock.AsyncMock(
+            side_effect=[
+                b"RESET",
+                AuthenticationError("WRONGPASS"),
+                {b"proto": 3},
+                b"OK",
+                b"OK",
+                b"OK",
+                b"OK",
+            ]
+        )
+        conn.send_packed_command = mock.AsyncMock()
+
+        pipe = client.pipeline(transaction=False)
+        pipe.execute_command("RESET")
+        pipe.execute_command("AUTH", "bad")
+        with pytest.raises(AuthenticationError):
+            await pipe.execute()
+
+        assert sent[0] == ("HELLO", 3)
+        assert ("CLIENT", "SETNAME", "ana") in sent
+        assert sent[-1] == ("SELECT", 2)
+        assert not conn._needs_auth
+        assert conn._himport_prepared == {}
+        assert pool._available_connections == [conn]
+
     async def test_pipeline_failed_reset_does_not_rehandshake(self):
         error = ResponseError("ERR unknown command 'RESET'")
         client, conn, pool, sent = self._client(
