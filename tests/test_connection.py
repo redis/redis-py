@@ -5759,3 +5759,25 @@ class TestAuthErrorKeepsTheSocket:
 
         conn.send_command.assert_not_called()
         assert conn._re_auth_token is token
+
+
+class TestUnixDomainSocketConnectionHealth:
+    def test_connect_timeout_raises_timeout_error(self):
+        conn = UnixDomainSocketConnection(path="/tmp/nonexistent-redis.sock")
+        conn._connect = MagicMock(side_effect=socket.timeout("timed out"))
+
+        with pytest.raises(TimeoutError, match="Timeout connecting to server"):
+            conn.connect_check_health(retry_socket_connect=False)
+
+    def test_disconnect_after_exhausted_retries_does_not_raise(self):
+        conn = UnixDomainSocketConnection(
+            path="/tmp/nonexistent-redis.sock",
+            retry=Retry(NoBackoff(), 1),
+        )
+        conn._sock = MagicMock()
+
+        conn.disconnect(
+            error=ConnectionError("ping failed"),
+            failure_count=2,
+            health_check_failed=True,
+        )

@@ -1424,10 +1424,10 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         except socket.timeout:
             e = TimeoutError("Timeout connecting to server")
             record_error_count(
-                server_address=self.host,
-                server_port=self.port,
-                network_peer_address=self.host,
-                network_peer_port=self.port,
+                server_address=getattr(self, "host", None),
+                server_port=getattr(self, "port", None),
+                network_peer_address=getattr(self, "host", None),
+                network_peer_port=getattr(self, "port", None),
                 error_type=e,
                 retry_attempts=actual_retry_attempts[0],
                 otel_config=self.otel_config,
@@ -1792,10 +1792,10 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
 
             if failure_count is not None and failure_count > self.retry.get_retries():
                 record_error_count(
-                    server_address=self.host,
-                    server_port=self.port,
-                    network_peer_address=self.host,
-                    network_peer_port=self.port,
+                    server_address=getattr(self, "host", None),
+                    server_port=getattr(self, "port", None),
+                    network_peer_address=getattr(self, "host", None),
+                    network_peer_port=getattr(self, "port", None),
                     error_type=error,
                     retry_attempts=failure_count,
                     otel_config=self.otel_config,
