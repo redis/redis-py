@@ -6524,7 +6524,18 @@ class NodeCommands:
             # explicitly open the connection and all will be well.
             if c.result is _UNANSWERED:
                 try:
-                    c.result = self.parse_response(connection, c.args[0], **c.options)
+                    command_name = c.args[0]
+                    c.result = self.parse_response(
+                        connection,
+                        command_name,
+                        _block_time=(
+                            _block_time_seconds(c.args)
+                            if isinstance(command_name, str)
+                            and command_name in _BLOCK_TIME_ARGUMENTS
+                            else None
+                        ),
+                        **c.options,
+                    )
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
@@ -7858,7 +7869,17 @@ class TransactionStrategy(AbstractStrategy):
             output = redis_node._himport_execute_set(conn, key, fieldset_name, values)
         else:
             conn.send_command(*args)
-            output = redis_node.parse_response(conn, command_name, **options)
+            output = redis_node.parse_response(
+                conn,
+                command_name,
+                _block_time=(
+                    _block_time_seconds(args)
+                    if isinstance(command_name, str)
+                    and command_name in _BLOCK_TIME_ARGUMENTS
+                    else None
+                ),
+                **options,
+            )
 
         if command_name == "WATCH":
             self._watch_acknowledged = True

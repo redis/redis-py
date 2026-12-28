@@ -2501,8 +2501,19 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                 if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
                     await asyncio.sleep(0)
                 try:
+                    command_name = args[0]
                     response.append(
-                        await self.parse_response(connection, args[0], **options)
+                        await self.parse_response(
+                            connection,
+                            command_name,
+                            _block_time=(
+                                _block_time_seconds(args)
+                                if isinstance(command_name, str)
+                                and command_name in _BLOCK_TIME_ARGUMENTS
+                                else None
+                            ),
+                            **options,
+                        )
                     )
                 except ResponseError as e:
                     response.append(e)

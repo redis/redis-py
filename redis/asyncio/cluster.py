@@ -3140,8 +3140,17 @@ class ClusterNode:
                 if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
                     await _yield_in_read_loop(connection)
                 try:
+                    command_name = cmd.args[0]
                     cmd.result = await self.parse_response(
-                        connection, cmd.args[0], **cmd.kwargs
+                        connection,
+                        command_name,
+                        _block_time=(
+                            _block_time_seconds(cmd.args)
+                            if isinstance(command_name, str)
+                            and command_name in _BLOCK_TIME_ARGUMENTS
+                            else None
+                        ),
+                        **cmd.kwargs,
                     )
                 except Exception as e:
                     cmd.result = e
@@ -5558,7 +5567,15 @@ class TransactionStrategy(AbstractStrategy):
         else:
             await connection.send_command(*args)
             output = await redis_node.parse_response(
-                connection, command_name, **options
+                connection,
+                command_name,
+                _block_time=(
+                    _block_time_seconds(args)
+                    if isinstance(command_name, str)
+                    and command_name in _BLOCK_TIME_ARGUMENTS
+                    else None
+                ),
+                **options,
             )
 
         if command_name == "WATCH":
