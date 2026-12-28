@@ -6474,6 +6474,7 @@ class NodeCommands:
         self.connection_pool = connection_pool
         self.connection = connection
         self.commands = []
+        self._reset_reprepares = {}
 
     def append(self, c):
         """ """
@@ -6491,12 +6492,25 @@ class NodeCommands:
         for c in commands:
             c.result = _UNANSWERED
 
+        # A RESET queued in the batch drops the prepared HIMPORT
+        # fieldsets server-side, so fold a re-PREPARE for every fieldset
+        # referenced after it into the write right after the RESET.
+        self._reset_reprepares = _himport_exec.reset_reprepares(
+            connection, [c.args for c in commands], _is_reset_command
+        )
+        wire_commands = []
+        for i, c in enumerate(commands):
+            wire_commands.append(c.args)
+            wire_commands.extend(
+                _himport_exec.prepare_wire_commands(
+                    self._reset_reprepares.get(i, [])
+                )
+            )
+
         # build up all commands into a single request to increase network perf
         # send all the commands and catch connection and timeout errors.
         try:
-            connection.send_packed_command(
-                connection.pack_commands([c.args for c in commands])
-            )
+            connection.send_packed_command(connection.pack_commands(wire_commands))
         except (ConnectionError, TimeoutError) as e:
             for c in commands:
                 c.result = e
@@ -6509,7 +6523,7 @@ class NodeCommands:
         # read before every command of the node is failed with it
         auth_error = None
         reset_succeeded = False
-        for c in self.commands:
+        for i, c in enumerate(self.commands):
             # if there is a result on this command,
             # it means we ran into an exception
             # like a connection error. Trying to parse
@@ -6544,6 +6558,18 @@ class NodeCommands:
                     c.result = sys.exc_info()[1]
                     if _is_unblocked_by_failover(c.result):
                         unblocked = c.result
+                # Drain any re-PREPARE replies folded in after a RESET
+                # before the next queued reply, whatever the RESET
+                # itself returned. A failed PREPARE surfaces through
+                # the HIMPORT SET that follows it; an auth error fails
+                # the node's batch as any other auth error here does.
+                if i in self._reset_reprepares:
+                    reprepare_error = _himport_exec.drain_pipeline_prepares(
+                        self, connection, self._reset_reprepares[i]
+                    )
+                    if isinstance(reprepare_error, _AUTH_ERRORS):
+                        if auth_error is None:
+                            auth_error = reprepare_error
         if auth_error is not None:
             for c in self.commands:
                 c.result = auth_error
