@@ -11270,6 +11270,41 @@ class TestClusterNodeConnectionHandling:
             assert ("CLIENT", "SETNAME", "ana") in sent
         assert list(node._free) == [conn]
 
+    @pytest.mark.fixed_client
+    async def test_execute_pipeline_reset_reprepares_himport_fieldset(self) -> None:
+        # RESET drops prepared HIMPORT fieldsets server-side, so an
+        # HIMPORT SET routed to the same node after it in a
+        # non-transactional cluster pipeline needs a re-PREPARE folded
+        # in between the two, even if the fieldset was already
+        # prepared before the batch.
+        replies = iter(
+            [b"RESET", b"OK", b"OK", {b"proto": 3}, b"OK", b"OK", b"OK"]
+        )
+        node, conn, sent, packed = self._reset_connection(replies)
+        from redis.himport import HImportRegistry
+
+        registry = HImportRegistry()
+        conn.himport_registry = registry
+        fieldset = registry.prepare("fs", ["field"])
+        conn._himport_prepared = {"fs": fieldset.version}
+        conn._himport_reconciled_revision = registry.revision
+        commands = [
+            PipelineCommand(0, "RESET"),
+            PipelineCommand(1, "HIMPORT", "SET", "key", "fs", "value"),
+        ]
+        try:
+            assert await node.execute_pipeline(commands) is False
+        finally:
+            await conn.disconnect(nowait=True)
+
+        assert [cmd.result for cmd in commands] == [b"RESET", b"OK"]
+        wire = b"".join(
+            chunk if isinstance(chunk, bytes) else b"".join(chunk)
+            for chunk in packed
+        )
+        assert wire.index(b"\r\nRESET\r\n") < wire.index(b"\r\nPREPARE\r\n")
+        assert wire.index(b"\r\nPREPARE\r\n") < wire.index(b"\r\nSET\r\n")
+
     async def test_execute_pipeline_releases_connection_after_send_error(self) -> None:
         node = ClusterNode(
             default_host,
