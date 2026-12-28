@@ -5835,19 +5835,81 @@ class ListCommands(CommandsProtocol):
             alpha=alpha,
         )
         # Only pass keys=[key] for client-side caching when the command touches
-        # no external BY/GET keys and all arguments are hashable for CacheKey;
-        # otherwise server invalidation on external keys would not match a cache
-        # entry indexed only by ``key``, and unhashable bytes-like arguments
-        # (e.g. bytearray or writable memoryview) would raise TypeError in cache
-        # lookup.
-        can_cache = not reads_external_keys
-        if can_cache:
-            try:
-                hash(tuple(pieces))
-            except (TypeError, ValueError):
-                can_cache = False
+        # no external BY/GET keys, all arguments are hashable for CacheKey, and
+        # the configured encoder round-trips ``key`` through DefaultCache
+        # invalidation lookup (which matches bytes and UTF-8 spellings).
+        can_cache = not reads_external_keys and self._can_cache_sort_ro(key, pieces)
         options: dict[str, Any] = {"keys": [key]} if can_cache else {}
         return self.execute_command("SORT_RO", *pieces, **options)
+
+    def _can_cache_sort_ro(self, key: Any, pieces: list[EncodableT]) -> bool:
+        try:
+            hash(tuple(pieces))
+        except (TypeError, ValueError):
+            return False
+
+        get_encoder = getattr(self, "get_encoder", None)
+        encoder = get_encoder() if callable(get_encoder) else None
+        if encoder is None:
+            return False
+
+        try:
+            # Verify encoded wire bytes for BY/GET patterns (e.g. encodings like
+            # utf-16 or cp500 where '#' or ASCII patterns encode differently).
+            idx = 1
+            while idx < len(pieces):
+                token = pieces[idx]
+                if token == b"BY":
+                    encoded_by = encoder.encode(pieces[idx + 1])
+                    if isinstance(encoded_by, memoryview):
+                        encoded_by = encoded_by.tobytes()
+                    if b"*" in encoded_by:
+                        return False
+                    idx += 2
+                elif token == b"GET":
+                    encoded_get = encoder.encode(pieces[idx + 1])
+                    if isinstance(encoded_get, memoryview):
+                        encoded_get = encoded_get.tobytes()
+                    if encoded_get != b"#":
+                        return False
+                    idx += 2
+                elif token == b"LIMIT":
+                    idx += 3
+                else:
+                    idx += 1
+
+            # Verify that server invalidation for ``key`` will match the entry
+            # indexed by CacheProxyConnection / DefaultCache.delete_by_redis_keys.
+            wire_key = encoder.encode(key)
+            if isinstance(wire_key, memoryview):
+                wire_key = wire_key.tobytes()
+            elif not isinstance(wire_key, bytes):
+                wire_key = bytes(wire_key)
+
+            if encoder.decode_responses:
+                invalidated = encoder.decode(wire_key)
+                candidates: tuple[Any, ...] = (
+                    invalidated,
+                    invalidated.encode("utf-8"),
+                )
+            else:
+                try:
+                    candidates = (wire_key, wire_key.decode("utf-8"))
+                except UnicodeDecodeError:
+                    candidates = (wire_key,)
+        except (AttributeError, LookupError, TypeError, UnicodeError, DataError):
+            return False
+
+        stored_key: Any = wire_key if isinstance(key, (int, float)) else key
+        return any(
+            (isinstance(stored_key, str) and isinstance(c, str) and c == stored_key)
+            or (
+                isinstance(stored_key, (bytes, memoryview))
+                and isinstance(c, bytes)
+                and c == stored_key
+            )
+            for c in candidates
+        )
 
 
 AsyncListCommands = ListCommands

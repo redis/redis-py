@@ -298,6 +298,45 @@ class TestSortRoClientSideCache:
         assert cache.size == 0
         conn.send_command.assert_called_once()
 
+    @pytest.mark.parametrize(
+        ("encoding", "decode_responses", "key", "kwargs", "expect_cached"),
+        [
+            ("utf-8", False, "\u00e9", {}, True),
+            ("latin-1", False, "mylist", {}, True),
+            ("latin-1", False, "\u00e9", {}, False),
+            ("latin-1", False, "\u00c3\u00a9", {}, False),
+            ("latin-1", False, b"\xe9", {}, True),
+            ("latin-1", True, "\u00e9", {}, True),
+            ("latin-1", True, b"\xe9", {}, False),
+            ("utf-16", False, "a", {}, False),
+            ("utf-16", False, b"a", {"get": "#"}, False),
+        ],
+    )
+    def test_sort_ro_cache_respects_encoder_invalidation_compatibility(
+        self, encoding, decode_responses, key, kwargs, expect_cached
+    ):
+        proxy, conn, cache = self._make_proxy(
+            TrackingMode.PLAIN, replies=[[b"1", b"2"]]
+        )
+        conn.encoder = Encoder(encoding, "strict", decode_responses)
+        client = redis.Redis(encoding=encoding, decode_responses=decode_responses)
+        client.execute_command = lambda *args, **opts: (
+            proxy.send_command(*args, **opts),
+            proxy.read_response(),
+        )[1]
+
+        res = client.sort_ro(key, **kwargs)
+
+        assert res == [b"1", b"2"]
+        if expect_cached:
+            assert cache.size == 1
+            wire_key = conn.encoder.encode(key)
+            inv_key = conn.encoder.decode(wire_key) if decode_responses else wire_key
+            cache.delete_by_redis_keys([inv_key])
+            assert cache.size == 0
+        else:
+            assert cache.size == 0
+
 
 class TestSortRoCluster:
     def test_sort_ro_routes_to_replica_when_replica_reads_enabled(self):
