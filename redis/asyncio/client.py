@@ -2506,13 +2506,15 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
                         await self.parse_response(
                             connection,
                             command_name,
-                            _block_time=(
-                                _block_time_seconds(args)
-                                if isinstance(command_name, str)
-                                and command_name in _BLOCK_TIME_ARGUMENTS
-                                else None
-                            ),
-                            **options,
+                            **{
+                                "_block_time": (
+                                    _block_time_seconds(args)
+                                    if isinstance(command_name, str)
+                                    and command_name in _BLOCK_TIME_ARGUMENTS
+                                    else None
+                                ),
+                                **options,
+                            },
                         )
                     )
                 except ResponseError as e:

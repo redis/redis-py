@@ -3144,13 +3144,15 @@ class ClusterNode:
                     cmd.result = await self.parse_response(
                         connection,
                         command_name,
-                        _block_time=(
-                            _block_time_seconds(cmd.args)
-                            if isinstance(command_name, str)
-                            and command_name in _BLOCK_TIME_ARGUMENTS
-                            else None
-                        ),
-                        **cmd.kwargs,
+                        **{
+                            "_block_time": (
+                                _block_time_seconds(cmd.args)
+                                if isinstance(command_name, str)
+                                and command_name in _BLOCK_TIME_ARGUMENTS
+                                else None
+                            ),
+                            **cmd.kwargs,
+                        },
                     )
                 except Exception as e:
                     cmd.result = e
@@ -5569,13 +5571,15 @@ class TransactionStrategy(AbstractStrategy):
             output = await redis_node.parse_response(
                 connection,
                 command_name,
-                _block_time=(
-                    _block_time_seconds(args)
-                    if isinstance(command_name, str)
-                    and command_name in _BLOCK_TIME_ARGUMENTS
-                    else None
-                ),
-                **options,
+                **{
+                    "_block_time": (
+                        _block_time_seconds(args)
+                        if isinstance(command_name, str)
+                        and command_name in _BLOCK_TIME_ARGUMENTS
+                        else None
+                    ),
+                    **options,
+                },
             )
 
         if command_name == "WATCH":

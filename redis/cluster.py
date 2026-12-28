@@ -6528,13 +6528,15 @@ class NodeCommands:
                     c.result = self.parse_response(
                         connection,
                         command_name,
-                        _block_time=(
-                            _block_time_seconds(c.args)
-                            if isinstance(command_name, str)
-                            and command_name in _BLOCK_TIME_ARGUMENTS
-                            else None
-                        ),
-                        **c.options,
+                        **{
+                            "_block_time": (
+                                _block_time_seconds(c.args)
+                                if isinstance(command_name, str)
+                                and command_name in _BLOCK_TIME_ARGUMENTS
+                                else None
+                            ),
+                            **c.options,
+                        },
                     )
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
@@ -7872,13 +7874,15 @@ class TransactionStrategy(AbstractStrategy):
             output = redis_node.parse_response(
                 conn,
                 command_name,
-                _block_time=(
-                    _block_time_seconds(args)
-                    if isinstance(command_name, str)
-                    and command_name in _BLOCK_TIME_ARGUMENTS
-                    else None
-                ),
-                **options,
+                **{
+                    "_block_time": (
+                        _block_time_seconds(args)
+                        if isinstance(command_name, str)
+                        and command_name in _BLOCK_TIME_ARGUMENTS
+                        else None
+                    ),
+                    **options,
+                },
             )
 
         if command_name == "WATCH":
