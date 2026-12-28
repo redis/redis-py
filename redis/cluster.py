@@ -6573,7 +6573,6 @@ class NodeCommands:
         if auth_error is not None:
             for c in self.commands:
                 c.result = auth_error
-            return
         if unblocked is not None:
             # The server closes the connection after the UNBLOCKED reply. It
             # was the last reply of this node: a command sent after it gets
@@ -6583,10 +6582,12 @@ class NodeCommands:
             connection.disconnect(error=unblocked)
             return
         # Re-handshake after a successful RESET before releasing the
-        # connection. An auth error already marks it for a new handshake.
-        # The batch already executed, so a handshake failure drops the
-        # connection instead of failing (and retrying) its commands.
-        if reset_succeeded and auth_error is None:
+        # connection, even when a later command in the batch hit an
+        # auth error: the socket is still in the reset session until
+        # the handshake runs again. The batch already executed, so a
+        # handshake failure drops the connection instead of failing
+        # (and retrying) its commands.
+        if reset_succeeded:
             try:
                 connection._after_reset()
             except Exception:
