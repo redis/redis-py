@@ -76,6 +76,7 @@ from redis.commands import (
 )
 from redis.commands.helpers import parse_pubsub_subscriptions, pubsub_subscription_args
 from redis.commands.metadata import _BLOCK_TIME_ARGUMENTS, _block_time_seconds
+from redis.connection import _is_reset_command
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
 from redis.driver_info import DriverInfo, resolve_driver_info
 from redis.event import (
@@ -964,7 +965,7 @@ class Redis(
             key, fieldset_name, values = himport_set
             return await self._himport_execute_set(conn, key, fieldset_name, values)
         await conn.send_command(*args)
-        return await self.parse_response(
+        response = await self.parse_response(
             conn,
             command_name,
             _block_time=(
@@ -975,6 +976,11 @@ class Redis(
             ),
             **options,
         )
+        if _is_reset_command(args):
+            # Re-run the handshake before this connection is reused;
+            # a failed RESET raises above and never gets here.
+            await conn._after_reset()
+        return response
 
     async def _himport_reconcile_discards(self, conn):
         """Delegate to the shared async HIMPORT executor."""
@@ -2478,10 +2484,20 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
             self, connection, [args for args, _ in commands]
         )
         preflight = _himport_exec.prepare_wire_commands(fieldsets)
-        # build up all commands into a single request to increase network perf
-        all_cmds = await _pack_pipeline_commands(
-            connection, preflight + [args for args, _ in commands]
+        # A RESET queued in the batch drops the prepared fieldsets
+        # server-side, so fold a re-PREPARE for every fieldset referenced
+        # after it into the write right after the RESET itself.
+        reprepares = _himport_exec.reset_reprepares(
+            connection, [args for args, _ in commands], _is_reset_command
         )
+        wire_commands = list(preflight)
+        for i, (args, _) in enumerate(commands):
+            wire_commands.append(args)
+            wire_commands.extend(
+                _himport_exec.prepare_wire_commands(reprepares.get(i, []))
+            )
+        # build up all commands into a single request to increase network perf
+        all_cmds = await _pack_pipeline_commands(connection, wire_commands)
         await connection.send_packed_command(all_cmds)
 
         # Drain the leading PREPARE replies (bookkeeping + capture the first error)
@@ -2496,19 +2512,31 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         # An auth error keeps the socket, so the rest of the batch is read
         # before it is raised
         auth_error = None
+        reset_succeeded = False
         try:
             for i, (args, options) in enumerate(commands):
                 if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
                     await asyncio.sleep(0)
                 try:
-                    response.append(
-                        await self.parse_response(connection, args[0], **options)
-                    )
+                    result = await self.parse_response(connection, args[0], **options)
                 except ResponseError as e:
                     response.append(e)
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
+                else:
+                    response.append(result)
+                    if EMPTY_RESPONSE not in options and _is_reset_command(args):
+                        reset_succeeded = True
+                # Drain any re-PREPARE replies folded in after a RESET
+                # before the next queued reply, whatever the RESET
+                # itself returned.
+                if i in reprepares:
+                    reprepare_error = await _himport_exec.drain_pipeline_prepares(
+                        self, connection, reprepares[i]
+                    )
+                    if prep_error is None:
+                        prep_error = reprepare_error
         except BaseException:
             # A response callback raised, or the task was cancelled at the yield,
             # so the replies of the rest of the batch are still on the socket.
@@ -2520,6 +2548,11 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         # A PREPARE failure (rare: an invalid fieldset definition) is a hard error,
         # raised regardless of raise_on_error as it was before folding -- only now
         # every reply has already been drained.
+        # Finalize a successful RESET before surfacing a saved auth
+        # error: the batch was drained, but the socket is still in the
+        # reset session (db 0, RESP2, default user) until the handshake
+        # runs again, and it must not return to the pool that way.
+        await self._after_reset_if_needed(connection, reset_succeeded)
         if auth_error is not None:
             raise auth_error
         if prep_error is not None:
@@ -2527,6 +2560,20 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         if raise_on_error:
             self.raise_first_error(commands, response)
         return response
+
+    async def _after_reset_if_needed(self, connection, reset_succeeded):
+        # Re-handshake before the connection returns to the pool. The batch
+        # already executed, so a handshake failure drops the connection
+        # instead of failing (and retrying) its commands.
+        if not reset_succeeded:
+            return
+        try:
+            await connection._after_reset()
+        except Exception:
+            try:
+                await connection.disconnect(nowait=True)
+            except Exception:
+                pass
 
     def raise_first_error(self, commands: CommandStackT, response: Iterable[Any]):
         for i, r in enumerate(response):

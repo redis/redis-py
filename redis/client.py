@@ -59,6 +59,7 @@ from redis.connection import (
     ConnectionPool,
     SSLConnection,
     UnixDomainSocketConnection,
+    _is_reset_command,
 )
 from redis.credentials import CredentialProvider, StreamingCredentialProvider
 from redis.driver_info import DriverInfo, resolve_driver_info
@@ -949,7 +950,7 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             key, fieldset_name, values = himport_set
             return self._himport_execute_set(conn, key, fieldset_name, values)
         conn.send_command(*args, **options)
-        return self.parse_response(
+        response = self.parse_response(
             conn,
             command_name,
             _block_time=(
@@ -960,6 +961,11 @@ class Redis(RedisModuleCommands, CoreCommands, SentinelCommands):
             ),
             **options,
         )
+        if _is_reset_command(args):
+            # Re-run the handshake before this connection is reused;
+            # a failed RESET raises above and never gets here.
+            conn._after_reset()
+        return response
 
     def _himport_reconcile_discards(self, conn):
         """Delegate to the shared sync HIMPORT executor."""
@@ -2430,8 +2436,20 @@ class Pipeline(Redis):
             self, connection, [args for args, _ in commands]
         )
         preflight = _himport_exec.prepare_wire_commands(fieldsets)
+        # A RESET queued in the batch drops the prepared fieldsets
+        # server-side, so fold a re-PREPARE for every fieldset referenced
+        # after it into the write right after the RESET itself.
+        reprepares = _himport_exec.reset_reprepares(
+            connection, [args for args, _ in commands], _is_reset_command
+        )
+        wire_commands = list(preflight)
+        for i, (args, _) in enumerate(commands):
+            wire_commands.append(args)
+            wire_commands.extend(
+                _himport_exec.prepare_wire_commands(reprepares.get(i, []))
+            )
         # build up all commands into a single request to increase network perf
-        all_cmds = connection.pack_commands(preflight + [args for args, _ in commands])
+        all_cmds = connection.pack_commands(wire_commands)
         connection.send_packed_command(all_cmds)
 
         # Drain the leading PREPARE replies (bookkeeping + capture the first error)
@@ -2443,17 +2461,29 @@ class Pipeline(Redis):
         # An auth error keeps the socket, so the rest of the batch is read
         # before it is raised
         auth_error = None
+        reset_succeeded = False
         try:
-            for args, options in commands:
+            for i, (args, options) in enumerate(commands):
                 try:
-                    responses.append(
-                        self.parse_response(connection, args[0], **options)
-                    )
+                    response = self.parse_response(connection, args[0], **options)
                 except ResponseError as e:
                     responses.append(e)
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
+                else:
+                    responses.append(response)
+                    if EMPTY_RESPONSE not in options and _is_reset_command(args):
+                        reset_succeeded = True
+                # Drain any re-PREPARE replies folded in after a RESET
+                # before the next queued reply, whatever the RESET
+                # itself returned.
+                if i in reprepares:
+                    reprepare_error = _himport_exec.drain_pipeline_prepares(
+                        self, connection, reprepares[i]
+                    )
+                    if prep_error is None:
+                        prep_error = reprepare_error
         except BaseException:
             # A response callback raised, so the replies of the rest of the batch
             # are still on the socket. Drop the connection rather than hand them to
@@ -2464,6 +2494,11 @@ class Pipeline(Redis):
         # A PREPARE failure (rare: an invalid fieldset definition) is a hard error,
         # raised regardless of raise_on_error as it was before folding -- only now
         # every reply has already been drained.
+        # Finalize a successful RESET before surfacing a saved auth
+        # error: the batch was drained, but the socket is still in the
+        # reset session (db 0, RESP2, default user) until the handshake
+        # runs again, and it must not return to the pool that way.
+        self._after_reset_if_needed(connection, reset_succeeded)
         if auth_error is not None:
             raise auth_error
         if prep_error is not None:
@@ -2472,6 +2507,20 @@ class Pipeline(Redis):
             self.raise_first_error(commands, responses)
 
         return responses
+
+    def _after_reset_if_needed(self, connection, reset_succeeded):
+        # Re-handshake before the connection returns to the pool. The batch
+        # already executed, so a handshake failure drops the connection
+        # instead of failing (and retrying) its commands.
+        if not reset_succeeded:
+            return
+        try:
+            connection._after_reset()
+        except Exception:
+            try:
+                connection.disconnect()
+            except Exception:
+                pass
 
     def raise_first_error(self, commands, response):
         for i, r in enumerate(response):

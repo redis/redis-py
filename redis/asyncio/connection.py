@@ -1287,6 +1287,16 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         """Initialize the connection, authenticate and select a database"""
         await self.on_connect_check_health(check_health=True)
 
+    async def _after_reset(self) -> None:
+        # RESET cleared the handshaken session (db, protocol, client
+        # name, user, tracking). Re-run the handshake on this socket
+        # before the connection is reused; a failure leaves it
+        # disconnected or marked ``_needs_auth``.
+        self._reset_himport_state()
+        self.handshake_metadata = {}
+        self._needs_auth = True
+        await self.connect()
+
     async def _do_resp2_auth(self, auth_args) -> None:
         """Authenticate with the original credentials, retrying pre-6.0 AUTH."""
         # avoid checking health here -- PING will fail if we try

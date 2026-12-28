@@ -344,6 +344,18 @@ class ConnectionInterface:
     def on_connect(self):
         pass
 
+    def _after_reset(self):
+        """
+        Restore the configured session after a successful ``RESET``.
+
+        ``RESET`` returns the server-side context to its defaults (db 0,
+        RESP2, no client name, the default user), so the connection must
+        not be reused until the handshake has run again. Implementations
+        that cannot re-run the handshake drop the connection instead, so
+        the next use opens a fresh, fully handshaken socket.
+        """
+        self.disconnect()
+
     @abstractmethod
     def disconnect(self, *args, **kwargs):
         pass
@@ -1533,6 +1545,16 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
     def on_connect(self):
         self.on_connect_check_health(check_health=True)
 
+    def _after_reset(self):
+        # RESET cleared the handshaken session (db, protocol, client
+        # name, user, tracking). Re-run the handshake on this socket
+        # before the connection is reused; a failure leaves it
+        # disconnected or marked ``_needs_auth``.
+        self._reset_himport_state()
+        self.handshake_metadata = {}
+        self._needs_auth = True
+        self.connect()
+
     def _do_resp2_auth(self, auth_args) -> None:
         """Authenticate with the original credentials, retrying pre-6.0 AUTH."""
         # avoid checking health here -- PING will fail if we try
@@ -2378,6 +2400,18 @@ def _cache_owned_command(args) -> str | None:
     return None
 
 
+def _is_reset_command(args) -> bool:
+    """
+    Whether ``args`` is a ``RESET`` command the server would accept.
+
+    Matches every spelling ``pack_command`` accepts, like
+    ``_cache_owned_command``, but ``RESET`` takes no arguments: a call
+    with extra arguments is an arity error on the server and resets
+    nothing, so it must not trigger a re-handshake either.
+    """
+    return len(args) == 1 and _cache_owned_command(args) == "RESET"
+
+
 _IMMUTABLE_TYPES = (bytes, str, int, float, bool, type(None))
 
 
@@ -2512,6 +2546,11 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
 
     def on_connect(self):
         self._conn.on_connect()
+
+    def _after_reset(self):
+        # Re-running the handshake flushes the cache and re-enables
+        # tracking on the reset session.
+        self._conn._after_reset()
 
     def disconnect(self, *args, **kwargs):
         with self._cache_lock:

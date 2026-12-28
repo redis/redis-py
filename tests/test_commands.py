@@ -1280,6 +1280,58 @@ class TestRedisCommands:
     def test_reset(self, r):
         assert_resp_response(r, r.reset(), "RESET", b"RESET", "RESET")
 
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("6.2.0")
+    @skip_if_redis_enterprise()
+    @pytest.mark.parametrize("use_execute_command", [False, True])
+    def test_reset_rehandshake_real_server(self, request, use_execute_command):
+        client = _get_client(
+            redis.Redis,
+            request,
+            db=1,
+            client_name="reset-test",
+            protocol=3,
+            decode_responses=True,
+        )
+        try:
+            client.set("reset-key", "value")
+            client.hset("reset-hash", "field", "value")
+            if use_execute_command:
+                assert client.execute_command("RESET") == "RESET"
+            else:
+                assert client.reset() == "RESET"
+            # name, db and RESP3 reply shapes survive the re-handshake
+            assert client.client_getname() == "reset-test"
+            assert client.get("reset-key") == "value"
+            assert client.hgetall("reset-hash") == {"field": "value"}
+        finally:
+            client.close()
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("6.2.0")
+    @skip_if_redis_enterprise()
+    def test_reset_in_non_transaction_pipeline_real_server(self, request):
+        client = _get_client(
+            redis.Redis,
+            request,
+            db=1,
+            client_name="reset-pipe",
+            protocol=3,
+            decode_responses=True,
+        )
+        try:
+            client.set("reset-key", "value")
+            client.hset("reset-hash", "field", "value")
+            pipe = client.pipeline(transaction=False)
+            pipe.execute_command("RESET")
+            pipe.ping()
+            assert pipe.execute() == ["RESET", True]
+            assert client.client_getname() == "reset-pipe"
+            assert client.get("reset-key") == "value"
+            assert client.hgetall("reset-hash") == {"field": "value"}
+        finally:
+            client.close()
+
     def test_object(self, r):
         r["a"] = "foo"
         assert isinstance(r.object("refcount", "a"), int)

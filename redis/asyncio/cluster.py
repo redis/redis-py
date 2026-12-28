@@ -134,7 +134,11 @@ from redis.commands.metadata import (
     _block_time_seconds,
 )
 from redis.commands.policies import AsyncPolicyResolver, AsyncStaticPolicyResolver
-from redis.connection import _builtin_connect_func, _re_auth_checkout_wait
+from redis.connection import (
+    _builtin_connect_func,
+    _is_reset_command,
+    _re_auth_checkout_wait,
+)
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
 from redis.credentials import CredentialProvider, ReAuthCredentialsT, _re_auth_args
 from redis.driver_info import DriverInfo, resolve_driver_info
@@ -3046,7 +3050,7 @@ class ClusterNode:
                 )
             else:
                 callback_name = command
-            return await self.parse_response(
+            response = await self.parse_response(
                 connection,
                 callback_name,
                 _block_time=(
@@ -3056,6 +3060,11 @@ class ClusterNode:
                 ),
                 **kwargs,
             )
+            if _is_reset_command(args):
+                # Re-run the handshake before releasing this connection;
+                # a failed RESET raises above and never gets here.
+                await connection._after_reset()
+            return response
         except ResponseError as e:
             if _is_unblocked_by_failover(e):
                 # The server closes the connection after this reply
@@ -3119,15 +3128,27 @@ class ClusterNode:
             # batched write (it bypasses the per-command lazy prepare path).
             await self._himport_prepare_pipeline(connection, commands)
 
+            # A RESET queued in the batch drops the prepared fieldsets
+            # server-side, so fold a re-PREPARE for every fieldset
+            # referenced after it into the write right after the RESET.
+            reprepares = _himport_exec.reset_reprepares(
+                connection, [cmd.args for cmd in commands], _is_reset_command
+            )
+            wire_commands = []
+            for i, cmd in enumerate(commands):
+                wire_commands.append(cmd.args)
+                wire_commands.extend(
+                    _himport_exec.prepare_wire_commands(reprepares.get(i, []))
+                )
+
             # Execute command
             await connection.send_packed_command(
-                await _pack_pipeline_commands(
-                    connection, [cmd.args for cmd in commands]
-                )
+                await _pack_pipeline_commands(connection, wire_commands)
             )
 
             # Read responses
             ret = False
+            reset_succeeded = False
             unblocked = None
             closed = None
             may_yield = len(commands) >= _PIPELINE_YIELD_MIN_COMMANDS
@@ -3143,15 +3164,43 @@ class ClusterNode:
                     cmd.result = await self.parse_response(
                         connection, cmd.args[0], **cmd.kwargs
                     )
+                    if EMPTY_RESPONSE not in cmd.kwargs and _is_reset_command(
+                        cmd.args
+                    ):
+                        reset_succeeded = True
                 except Exception as e:
                     cmd.result = e
                     ret = True
                     if _is_unblocked_by_failover(e):
                         unblocked = e
                         closed = ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
+                # Drain any re-PREPARE replies folded in after a RESET
+                # before the next queued reply, whatever the RESET
+                # itself returned. A failed PREPARE surfaces through
+                # the HIMPORT SET that follows it.
+                if closed is None and i in reprepares:
+                    reprepare_error = await _himport_exec.drain_pipeline_prepares(
+                        self, connection, reprepares[i]
+                    )
+                    if isinstance(reprepare_error, _AUTH_ERRORS):
+                        ret = True
             if unblocked is not None:
                 # The server closes the connection after the UNBLOCKED reply
                 await connection.disconnect(nowait=True, error=unblocked)
+            elif reset_succeeded:
+                # Re-handshake before releasing the connection, even
+                # when a later command in the batch hit an auth error:
+                # the socket is still in the reset session until
+                # the handshake runs again. The batch already executed, so
+                # a handshake failure drops the connection instead of
+                # failing (and retrying) commands.
+                try:
+                    await connection._after_reset()
+                except Exception:
+                    try:
+                        await connection.disconnect(nowait=True)
+                    except Exception:
+                        pass
 
             return ret
         finally:

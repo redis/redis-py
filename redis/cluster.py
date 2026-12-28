@@ -67,6 +67,7 @@ from redis.connection import (
     ConnectionPool,
     SSLConnection,
     _builtin_connect_func,
+    _is_reset_command,
     parse_url,
 )
 from redis.crc import REDIS_CLUSTER_HASH_SLOTS, key_slot
@@ -2957,6 +2958,10 @@ class RedisCluster(
                         ),
                         **kwargs,
                     )
+                    if _is_reset_command(args):
+                        # Re-run the handshake before releasing this
+                        # connection; a failed RESET raises above.
+                        connection._after_reset()
 
                     # Remove keys entry, it needs only for cache.
                     kwargs.pop("keys", None)
@@ -6469,6 +6474,7 @@ class NodeCommands:
         self.connection_pool = connection_pool
         self.connection = connection
         self.commands = []
+        self._reset_reprepares = {}
 
     def append(self, c):
         """ """
@@ -6486,12 +6492,25 @@ class NodeCommands:
         for c in commands:
             c.result = _UNANSWERED
 
+        # A RESET queued in the batch drops the prepared HIMPORT
+        # fieldsets server-side, so fold a re-PREPARE for every fieldset
+        # referenced after it into the write right after the RESET.
+        self._reset_reprepares = _himport_exec.reset_reprepares(
+            connection, [c.args for c in commands], _is_reset_command
+        )
+        wire_commands = []
+        for i, c in enumerate(commands):
+            wire_commands.append(c.args)
+            wire_commands.extend(
+                _himport_exec.prepare_wire_commands(
+                    self._reset_reprepares.get(i, [])
+                )
+            )
+
         # build up all commands into a single request to increase network perf
         # send all the commands and catch connection and timeout errors.
         try:
-            connection.send_packed_command(
-                connection.pack_commands([c.args for c in commands])
-            )
+            connection.send_packed_command(connection.pack_commands(wire_commands))
         except (ConnectionError, TimeoutError) as e:
             for c in commands:
                 c.result = e
@@ -6503,7 +6522,8 @@ class NodeCommands:
         # An auth error keeps the socket, so the node's remaining replies are
         # read before every command of the node is failed with it
         auth_error = None
-        for c in self.commands:
+        reset_succeeded = False
+        for i, c in enumerate(self.commands):
             # if there is a result on this command,
             # it means we ran into an exception
             # like a connection error. Trying to parse
@@ -6525,6 +6545,8 @@ class NodeCommands:
             if c.result is _UNANSWERED:
                 try:
                     c.result = self.parse_response(connection, c.args[0], **c.options)
+                    if EMPTY_RESPONSE not in c.options and _is_reset_command(c.args):
+                        reset_succeeded = True
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
@@ -6536,10 +6558,21 @@ class NodeCommands:
                     c.result = sys.exc_info()[1]
                     if _is_unblocked_by_failover(c.result):
                         unblocked = c.result
+                # Drain any re-PREPARE replies folded in after a RESET
+                # before the next queued reply, whatever the RESET
+                # itself returned. A failed PREPARE surfaces through
+                # the HIMPORT SET that follows it; an auth error fails
+                # the node's batch as any other auth error here does.
+                if i in self._reset_reprepares:
+                    reprepare_error = _himport_exec.drain_pipeline_prepares(
+                        self, connection, self._reset_reprepares[i]
+                    )
+                    if isinstance(reprepare_error, _AUTH_ERRORS):
+                        if auth_error is None:
+                            auth_error = reprepare_error
         if auth_error is not None:
             for c in self.commands:
                 c.result = auth_error
-            return
         if unblocked is not None:
             # The server closes the connection after the UNBLOCKED reply. It
             # was the last reply of this node: a command sent after it gets
@@ -6547,6 +6580,21 @@ class NodeCommands:
             # and sends all commands of the node again. That path is left as
             # it is on purpose.
             connection.disconnect(error=unblocked)
+            return
+        # Re-handshake after a successful RESET before releasing the
+        # connection, even when a later command in the batch hit an
+        # auth error: the socket is still in the reset session until
+        # the handshake runs again. The batch already executed, so a
+        # handshake failure drops the connection instead of failing
+        # (and retrying) its commands.
+        if reset_succeeded:
+            try:
+                connection._after_reset()
+            except Exception:
+                try:
+                    connection.disconnect()
+                except Exception:
+                    pass
 
 
 class ExecutionStrategy(ABC):
