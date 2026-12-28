@@ -949,6 +949,17 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
         if now - self._last_topology_check < self._topology_check_interval:
             return
         self._last_topology_check = now
+        nodes_manager = getattr(self.cluster, "nodes_manager", None)
+        if nodes_manager is not None and hasattr(nodes_manager, "initialize"):
+            try:
+                res = nodes_manager.initialize()
+                if inspect.isawaitable(res):
+                    await res
+            except Exception:
+                logger.warning(
+                    "Failed to refresh cluster topology",
+                    exc_info=True,
+                )
         current_primaries = {node.name for node in self._get_all_primary_nodes()}
         if current_primaries != set(self._node_pubsubs.keys()):
             await self._refresh_subscriptions_on_error()

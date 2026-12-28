@@ -832,6 +832,7 @@ class TestClusterKeyspaceNotificationsMocked:
         notifications._last_topology_check = 0.0
 
         assert notifications.get_message(timeout=0.0) is None
+        cluster.nodes_manager.initialize.assert_called_once()
         assert node3.name in notifications._node_pubsubs
         pubsub3.subscribe.assert_called_once()
 
