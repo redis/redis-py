@@ -11457,6 +11457,28 @@ def test_node_commands_read_rehandshakes_after_a_successful_reset(handshake_fail
 
 
 @pytest.mark.fixed_client
+def test_node_commands_read_rehandshakes_after_reset_then_auth_error():
+    """
+    A RESET that succeeds followed by an auth error still leaves the
+    node's socket in the reset session, so the re-handshake must run
+    before the connection is released, even though every command of
+    the node fails with the auth error.
+    """
+    connection = Mock()
+    auth_error = AuthenticationError("WRONGPASS")
+    parse_response = Mock(side_effect=[b"RESET", auth_error])
+    node_commands = redis.cluster.NodeCommands(parse_response, Mock(), connection)
+    for args in (("RESET",), ("AUTH", "bad")):
+        node_commands.append(redis.cluster.PipelineCommand(args))
+
+    node_commands.write()
+    node_commands.read()
+
+    assert all(c.result is auth_error for c in node_commands.commands)
+    connection._after_reset.assert_called_once_with()
+    connection.disconnect.assert_not_called()
+
+@pytest.mark.fixed_client
 def test_node_commands_reset_reprepares_himport_fieldset_for_later_set():
     """
     RESET drops prepared HIMPORT fieldsets server-side, so an HIMPORT
