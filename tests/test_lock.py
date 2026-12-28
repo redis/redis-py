@@ -1,5 +1,7 @@
+import threading
 import time
 import uuid
+from unittest.mock import MagicMock
 
 import pytest
 from redis import lock as lock_module
@@ -443,3 +445,33 @@ class TestLockClassSelection:
 
         lock = r.lock("foo", lock_class=MyLock)
         assert isinstance(lock, MyLock)
+
+
+class TestLockThreadLocalToken:
+    def test_other_thread_sees_an_unlocked_lock(self):
+        fake_redis = MagicMock()
+        fake_redis.get.return_value = b"other-token"
+        lock = Lock(fake_redis, "shared-lock", timeout=10, thread_local=True)
+
+        results = {}
+
+        def worker():
+            for name, args in (
+                ("owned", ()),
+                ("release", ()),
+                ("extend", (5,)),
+                ("reacquire", ()),
+            ):
+                try:
+                    results[name] = getattr(lock, name)(*args)
+                except Exception as exc:  # noqa: BLE001
+                    results[name] = exc
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+
+        assert results["owned"] is False
+        assert isinstance(results["release"], LockError)
+        assert isinstance(results["extend"], LockError)
+        assert isinstance(results["reacquire"], LockError)
