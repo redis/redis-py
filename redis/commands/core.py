@@ -5621,6 +5621,70 @@ class ListCommands(CommandsProtocol):
 
         return self.execute_command("LPOS", *pieces, keys=[name])
 
+    @staticmethod
+    def _by_reads_external_keys(by: Any) -> bool:
+        if by is None:
+            return False
+        if isinstance(by, str):
+            return "*" in by or not by.isascii()
+        if isinstance(by, (bytes, bytearray)):
+            return b"*" in by
+        if isinstance(by, memoryview):
+            return b"*" in by.tobytes()
+        return True
+
+    @staticmethod
+    def _is_self_get_pattern(pattern: Any) -> bool:
+        if isinstance(pattern, str):
+            return pattern == "#"
+        if isinstance(pattern, (bytes, bytearray)):
+            return pattern == b"#"
+        if isinstance(pattern, memoryview):
+            return pattern.tobytes() == b"#"
+        return False
+
+    def _build_sort_pieces(
+        self,
+        name: KeyT,
+        start: int | None = None,
+        num: int | None = None,
+        by: str | None = None,
+        get: list[str] | None = None,
+        desc: bool = False,
+        alpha: bool = False,
+        store: str | None = None,
+    ) -> tuple[list[EncodableT], bool]:
+        if (start is not None and num is None) or (num is not None and start is None):
+            raise DataError("``start`` and ``num`` must both be specified")
+
+        pieces: list[EncodableT] = [name]
+        reads_external_keys = self._by_reads_external_keys(by)
+        if by is not None:
+            pieces.extend([b"BY", by])
+        if start is not None and num is not None:
+            pieces.extend([b"LIMIT", start, num])
+        if get is not None:
+            # If get is a string assume we want to get a single value.
+            # Otherwise assume it's an iterable and we want to get multiple
+            # values. We can't just iterate blindly because strings are
+            # iterable.
+            if isinstance(get, (bytes, str)):
+                pieces.extend([b"GET", get])
+                if not self._is_self_get_pattern(get):
+                    reads_external_keys = True
+            else:
+                for g in get:
+                    pieces.extend([b"GET", g])
+                    if not self._is_self_get_pattern(g):
+                        reads_external_keys = True
+        if desc:
+            pieces.append(b"DESC")
+        if alpha:
+            pieces.append(b"ALPHA")
+        if store is not None:
+            pieces.extend([b"STORE", store])
+        return pieces, reads_external_keys
+
     @overload
     def sort(
         self: SyncClientProtocol,
@@ -5686,30 +5750,16 @@ class ListCommands(CommandsProtocol):
 
         For more information, see https://redis.io/commands/sort
         """
-        if (start is not None and num is None) or (num is not None and start is None):
-            raise DataError("``start`` and ``num`` must both be specified")
-
-        pieces: list[EncodableT] = [name]
-        if by is not None:
-            pieces.extend([b"BY", by])
-        if start is not None and num is not None:
-            pieces.extend([b"LIMIT", start, num])
-        if get is not None:
-            # If get is a string assume we want to get a single value.
-            # Otherwise assume it's an iterable and we want to get multiple
-            # values. We can't just iterate blindly because strings are
-            # iterable.
-            if isinstance(get, (bytes, str)):
-                pieces.extend([b"GET", get])
-            else:
-                for g in get:
-                    pieces.extend([b"GET", g])
-        if desc:
-            pieces.append(b"DESC")
-        if alpha:
-            pieces.append(b"ALPHA")
-        if store is not None:
-            pieces.extend([b"STORE", store])
+        pieces, _ = self._build_sort_pieces(
+            name,
+            start=start,
+            num=num,
+            by=by,
+            get=get,
+            desc=desc,
+            alpha=alpha,
+            store=store,
+        )
         if groups:
             if not get or isinstance(get, (bytes, str)) or len(get) < 2:
                 raise DataError(
@@ -5775,8 +5825,90 @@ class ListCommands(CommandsProtocol):
 
         For more information, see https://redis.io/commands/sort_ro
         """
-        return self.sort(
-            key, start=start, num=num, by=by, get=get, desc=desc, alpha=alpha
+        pieces, reads_external_keys = self._build_sort_pieces(
+            key,
+            start=start,
+            num=num,
+            by=by,
+            get=get,
+            desc=desc,
+            alpha=alpha,
+        )
+        # Only pass keys=[key] for client-side caching when the command touches
+        # no external BY/GET keys, all arguments are hashable for CacheKey, and
+        # the configured encoder round-trips ``key`` through DefaultCache
+        # invalidation lookup (which matches bytes and UTF-8 spellings).
+        can_cache = not reads_external_keys and self._can_cache_sort_ro(key, pieces)
+        options: dict[str, Any] = {"keys": [key]} if can_cache else {}
+        return self.execute_command("SORT_RO", *pieces, **options)
+
+    def _can_cache_sort_ro(self, key: Any, pieces: list[EncodableT]) -> bool:
+        try:
+            hash(tuple(pieces))
+        except (TypeError, ValueError):
+            return False
+
+        get_encoder = getattr(self, "get_encoder", None)
+        encoder = get_encoder() if callable(get_encoder) else None
+        if encoder is None:
+            return False
+
+        try:
+            # Verify encoded wire bytes for BY/GET patterns (e.g. encodings like
+            # utf-16 or cp500 where '#' or ASCII patterns encode differently).
+            idx = 1
+            while idx < len(pieces):
+                token = pieces[idx]
+                if token == b"BY":
+                    encoded_by = encoder.encode(pieces[idx + 1])
+                    if isinstance(encoded_by, memoryview):
+                        encoded_by = encoded_by.tobytes()
+                    if b"*" in encoded_by:
+                        return False
+                    idx += 2
+                elif token == b"GET":
+                    encoded_get = encoder.encode(pieces[idx + 1])
+                    if isinstance(encoded_get, memoryview):
+                        encoded_get = encoded_get.tobytes()
+                    if encoded_get != b"#":
+                        return False
+                    idx += 2
+                elif token == b"LIMIT":
+                    idx += 3
+                else:
+                    idx += 1
+
+            # Verify that server invalidation for ``key`` will match the entry
+            # indexed by CacheProxyConnection / DefaultCache.delete_by_redis_keys.
+            wire_key = encoder.encode(key)
+            if isinstance(wire_key, memoryview):
+                wire_key = wire_key.tobytes()
+            elif not isinstance(wire_key, bytes):
+                wire_key = bytes(wire_key)
+
+            if encoder.decode_responses:
+                invalidated = encoder.decode(wire_key)
+                candidates: tuple[Any, ...] = (
+                    invalidated,
+                    invalidated.encode("utf-8"),
+                )
+            else:
+                try:
+                    candidates = (wire_key, wire_key.decode("utf-8"))
+                except UnicodeDecodeError:
+                    candidates = (wire_key,)
+        except (AttributeError, LookupError, TypeError, UnicodeError, DataError):
+            return False
+
+        stored_key: Any = wire_key if isinstance(key, (int, float)) else key
+        return any(
+            (isinstance(stored_key, str) and isinstance(c, str) and c == stored_key)
+            or (
+                isinstance(stored_key, (bytes, memoryview))
+                and isinstance(c, bytes)
+                and c == stored_key
+            )
+            for c in candidates
         )
 
 
