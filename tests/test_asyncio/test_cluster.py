@@ -11271,6 +11271,32 @@ class TestClusterNodeConnectionHandling:
         assert list(node._free) == [conn]
 
     @pytest.mark.fixed_client
+    async def test_execute_pipeline_reset_rehandshakes_after_auth_error(
+        self,
+    ) -> None:
+        # A RESET that succeeds followed by an auth error still leaves
+        # the node's socket in the reset session, so the re-handshake
+        # must run before the connection is released.
+        auth_error = AuthenticationError("WRONGPASS")
+        replies = iter([b"RESET", auth_error, {b"proto": 3}, b"OK", b"OK", b"OK"])
+        node, conn, sent, packed = self._reset_connection(replies)
+        commands = [
+            PipelineCommand(0, "RESET"),
+            PipelineCommand(1, "AUTH", "bad"),
+        ]
+        try:
+            assert await node.execute_pipeline(commands) is True
+            assert not conn._needs_auth
+        finally:
+            await conn.disconnect(nowait=True)
+
+        assert commands[0].result == b"RESET"
+        assert commands[1].result is auth_error
+        assert sent[0] == ("HELLO", 3, "AUTH", "user", "pass")
+        assert ("CLIENT", "SETNAME", "ana") in sent
+        assert list(node._free) == [conn]
+
+    @pytest.mark.fixed_client
     async def test_execute_pipeline_reset_reprepares_himport_fieldset(self) -> None:
         # RESET drops prepared HIMPORT fieldsets server-side, so an
         # HIMPORT SET routed to the same node after it in a
