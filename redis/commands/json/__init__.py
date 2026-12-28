@@ -310,7 +310,7 @@ class AsyncJSON(_JSONBase):
         from redis.asyncio.cluster import RedisCluster
 
         if isinstance(self.client, RedisCluster):
-            p = AsyncClusterPipeline(self.client, transaction)
+            p = AsyncClusterPipeline(self.client)
         else:
             p = AsyncPipeline(
                 connection_pool=self.client.connection_pool,

@@ -198,7 +198,7 @@ class AsyncTimeSeries(_TimeSeriesBase):
         from redis.asyncio.cluster import RedisCluster
 
         if isinstance(self.client, RedisCluster):
-            return AsyncClusterPipeline(self.client, transaction)
+            return AsyncClusterPipeline(self.client)
         p = AsyncPipeline(
             connection_pool=self.client.connection_pool,
             response_callbacks=self._MODULE_CALLBACKS,
