@@ -94,6 +94,7 @@ from redis.typing import (
 )
 from redis.utils import (
     _datetime_to_unix_ms,
+    _expiry_from_timedelta,
     _timedelta_to_ms,
     experimental_args,
     experimental_method,
@@ -3259,7 +3260,8 @@ class BasicKeyCommands(CommandsProtocol):
         """
         Set an expire flag on key ``name`` for ``time`` seconds with given
         ``option``. ``time`` can be represented by an integer or a Python timedelta
-        object.
+        object. A timedelta that is not a whole number of seconds is sent as
+        ``PEXPIRE`` in milliseconds so the fraction is not truncated.
 
         Valid options are:
             NX -> Set expiry only when the key has no expiry
@@ -3270,7 +3272,10 @@ class BasicKeyCommands(CommandsProtocol):
         For more information, see https://redis.io/commands/expire
         """
         if isinstance(time, datetime.timedelta):
-            time = int(time.total_seconds())
+            unit, amount = _expiry_from_timedelta(time)
+            if unit == "milliseconds":
+                return self.pexpire(name, amount, nx=nx, xx=xx, gt=gt, lt=lt)
+            time = amount
 
         exp_option = list()
         if nx:
@@ -4758,7 +4763,8 @@ class BasicKeyCommands(CommandsProtocol):
         """
         Set the value of key ``name`` to ``value`` that expires in ``time``
         seconds. ``time`` can be represented by an integer or a Python
-        timedelta object.
+        timedelta object. A timedelta that is not a whole number of seconds
+        is sent as ``PSETEX`` in milliseconds so the fraction is not truncated.
 
         Redis has deprecated SETEX since version 2.6.12. The command remains
         available for compatibility. Please use SET with the EX parameter in
@@ -4767,7 +4773,10 @@ class BasicKeyCommands(CommandsProtocol):
         For more information, see https://redis.io/commands/setex
         """
         if isinstance(time, datetime.timedelta):
-            time = int(time.total_seconds())
+            unit, amount = _expiry_from_timedelta(time)
+            if unit == "milliseconds":
+                return self.psetex(name, amount, value)
+            time = amount
         return self.execute_command("SETEX", name, time, value)
 
     @overload
@@ -7298,7 +7307,10 @@ class SetCommands(CommandsProtocol):
             raise ValueError("Only one of 'nx', 'xx', 'gt', 'lt' can be specified.")
 
         if isinstance(seconds, datetime.timedelta):
-            seconds = int(seconds.total_seconds())
+            unit, amount = _expiry_from_timedelta(seconds)
+            if unit == "milliseconds":
+                return self.spexpire(name, amount, *members, nx=nx, xx=xx, gt=gt, lt=lt)
+            seconds = amount
 
         options = []
         if nx:
@@ -11430,7 +11442,10 @@ class HashCommands(CommandsProtocol):
             raise ValueError("Only one of 'nx', 'xx', 'gt', 'lt' can be specified.")
 
         if isinstance(seconds, datetime.timedelta):
-            seconds = int(seconds.total_seconds())
+            unit, amount = _expiry_from_timedelta(seconds)
+            if unit == "milliseconds":
+                return self.hpexpire(name, amount, *fields, nx=nx, xx=xx, gt=gt, lt=lt)
+            seconds = amount
 
         options = []
         if nx:

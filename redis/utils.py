@@ -537,6 +537,19 @@ _ZERO_TIMEDELTA = datetime.timedelta(0)
 _ONE_MILLISECOND = datetime.timedelta(milliseconds=1)
 
 
+def _expiry_from_timedelta(td: datetime.timedelta) -> tuple[str, int]:
+    """Return the unit and amount for a relative expiry timedelta.
+
+    A whole number of seconds stays in seconds, so commands that take seconds
+    keep sending the seconds form. A fractional second is converted to
+    milliseconds; truncating it with ``int(total_seconds())`` would turn 500 ms
+    into 0 and 1.5 s into 1.
+    """
+    if td % datetime.timedelta(seconds=1) == datetime.timedelta(0):
+        return "seconds", int(td.total_seconds())
+    return "milliseconds", _timedelta_to_ms(td)
+
+
 def _timedelta_to_ms(td: datetime.timedelta) -> int:
     # Integer arithmetic: total_seconds() * 1000 goes through a float and can
     # come out 1 ms low (1.001 * 1000 == 1000.9999999999999). Truncates toward
