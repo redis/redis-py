@@ -2548,9 +2548,13 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         # A PREPARE failure (rare: an invalid fieldset definition) is a hard error,
         # raised regardless of raise_on_error as it was before folding -- only now
         # every reply has already been drained.
+        # Finalize a successful RESET before surfacing a saved auth
+        # error: the batch was drained, but the socket is still in the
+        # reset session (db 0, RESP2, default user) until the handshake
+        # runs again, and it must not return to the pool that way.
+        await self._after_reset_if_needed(connection, reset_succeeded)
         if auth_error is not None:
             raise auth_error
-        await self._after_reset_if_needed(connection, reset_succeeded)
         if prep_error is not None:
             raise prep_error
         if raise_on_error:
