@@ -3825,3 +3825,35 @@ class TestUnitCacheProxyConnectionInvalidations:
 
         assert pool_lock.acquire(blocking=False)
         pool_lock.release()
+
+
+@pytest.mark.fixed_client
+class TestCacheEntryEquality:
+    def test_equality_compares_fields_and_type(self):
+        key = CacheKey("GET", ("a",))
+        entry1 = CacheEntry(key, b"v1", CacheEntryStatus.VALID, None)
+        entry2 = CacheEntry(key, b"v1", CacheEntryStatus.VALID, None)
+        entry3 = CacheEntry(key, b"v2", CacheEntryStatus.VALID, None)
+
+        assert entry1 == entry2
+        assert entry1 != entry3
+
+        # Unrelated types must not compare equal (even on hash collision) or raise
+        class SameHash:
+            def __hash__(self):
+                return hash(entry1)
+
+        assert entry1 != SameHash()
+        assert entry1 != []
+        assert entry1 != {}
+        assert entry1 is not None
+        assert entry1.__eq__(object()) is NotImplemented
+
+    def test_equality_supports_unhashable_cache_values(self):
+        key = CacheKey("MGET", ("a", "b"))
+        entry1 = CacheEntry(key, [b"1", b"2"], CacheEntryStatus.VALID, None)
+        entry2 = CacheEntry(key, [b"1", b"2"], CacheEntryStatus.VALID, None)
+        entry3 = CacheEntry(key, [b"1", b"3"], CacheEntryStatus.VALID, None)
+
+        assert entry1 == entry2
+        assert entry1 != entry3
