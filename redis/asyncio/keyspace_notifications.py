@@ -830,29 +830,33 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
         if self._closed:
             return None
 
-        await self._maybe_refresh_subscriptions()
-
-        total_nodes = len(self._node_pubsubs)
-        if total_nodes == 0:
-            # Sleep for the requested timeout so callers that loop
-            # (run(), listen) don't spin the CPU when all node
-            # connections have been cleaned up.
-            if timeout > 0:
-                await asyncio.sleep(timeout)
-            return None
-
         if ignore_subscribe_messages is None:
             ignore_subscribe_messages = self.ignore_subscribe_messages
 
         # Handle timeout=0 as a single non-blocking poll over all pubsubs
+        # without triggering blocking topology rediscovery I/O.
         if timeout == 0.0:
+            if not self._node_pubsubs:
+                return None
             return await self._poll_all_nodes_once(ignore_subscribe_messages)
-
-        # Calculate per-node timeout for each poll
-        per_node_timeout = min(0.1, timeout / max(total_nodes, 1))
 
         start_time = time.monotonic()
         end_time = start_time + timeout
+
+        await self._maybe_refresh_subscriptions()
+
+        total_nodes = len(self._node_pubsubs)
+        if total_nodes == 0:
+            # Sleep for the remaining timeout so callers that loop
+            # (run(), listen) don't spin the CPU when all node
+            # connections have been cleaned up.
+            remaining = end_time - time.monotonic()
+            if remaining > 0:
+                await asyncio.sleep(remaining)
+            return None
+
+        # Calculate per-node timeout for each poll
+        per_node_timeout = min(0.1, timeout / max(total_nodes, 1))
 
         while True:
             if time.monotonic() >= end_time:
@@ -955,6 +959,15 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
                 res = nodes_manager.initialize()
                 if inspect.isawaitable(res):
                     await res
+                commands_parser = getattr(self.cluster, "commands_parser", None)
+                default_node = getattr(nodes_manager, "default_node", None)
+                if commands_parser is not None and default_node is not None:
+                    if getattr(commands_parser, "commands", None):
+                        commands_parser.node = default_node
+                    elif hasattr(commands_parser, "initialize"):
+                        init_res = commands_parser.initialize(default_node)
+                        if inspect.isawaitable(init_res):
+                            await init_res
             except Exception:
                 logger.warning(
                     "Failed to refresh cluster topology",

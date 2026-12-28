@@ -736,11 +736,19 @@ class TestAsyncClusterKeyspaceNotificationsMocked:
 
         await notifications._cleanup_node(node2.name)
         cluster.nodes_manager.initialize = AsyncMock()
+        cluster.nodes_manager.default_node = node3
+        cluster.commands_parser = Mock(commands={"GET": {}}, node=node2)
         cluster.get_primaries.return_value = [node1, node3]
         notifications._last_topology_check = 0.0
 
         assert await notifications.get_message(timeout=0.0) is None
+        cluster.nodes_manager.initialize.assert_not_awaited()
+        assert cluster.commands_parser.node is node2
+        assert node3.name not in notifications._node_pubsubs
+
+        assert await notifications.get_message(timeout=0.1) is None
         cluster.nodes_manager.initialize.assert_awaited_once()
+        assert cluster.commands_parser.node is node3
         assert node3.name in notifications._node_pubsubs
         pubsub3.subscribe.assert_called_once()
 

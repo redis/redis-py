@@ -1991,32 +1991,36 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
         if self._closed:
             return None
 
-        self._maybe_refresh_subscriptions()
-
-        total_nodes = len(self._node_pubsubs)
-        if total_nodes == 0:
-            # Sleep for the requested timeout so callers that loop
-            # (run_in_thread, listen) don't spin the CPU when all node
-            # connections have been cleaned up.
-            if timeout > 0:
-                time.sleep(timeout)
-            return None
-
         # Use instance default if not specified
         if ignore_subscribe_messages is None:
             ignore_subscribe_messages = self.ignore_subscribe_messages
 
         # Handle timeout=0 as a single non-blocking poll over all pubsubs
         # This matches the expected semantics of PubSub.get_message(timeout=0)
+        # without triggering blocking topology rediscovery I/O.
         if timeout == 0.0:
+            if not self._node_pubsubs:
+                return None
             return self._poll_all_nodes_once(ignore_subscribe_messages)
+
+        start_time = time.monotonic()
+        end_time = start_time + timeout
+
+        self._maybe_refresh_subscriptions()
+
+        total_nodes = len(self._node_pubsubs)
+        if total_nodes == 0:
+            # Sleep for the remaining timeout so callers that loop
+            # (run_in_thread, listen) don't spin the CPU when all node
+            # connections have been cleaned up.
+            remaining = end_time - time.monotonic()
+            if remaining > 0:
+                time.sleep(remaining)
+            return None
 
         # Calculate per-node timeout for each poll
         # Use a small timeout per node to allow round-robin polling
         per_node_timeout = min(0.1, timeout / max(total_nodes, 1))
-
-        start_time = time.monotonic()
-        end_time = start_time + timeout
 
         while True:
             # Check if we've exceeded the total timeout
