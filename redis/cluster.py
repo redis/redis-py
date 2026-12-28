@@ -2959,16 +2959,8 @@ class RedisCluster(
                         **kwargs,
                     )
                     if _is_reset_command(args):
-                        # RESET succeeded, so this node's connection is
-                        # back to the server-side defaults (RESP2, the
-                        # default user, no client name) while it is
-                        # still configured for the handshaken session.
-                        # Re-run the handshake before the connection is
-                        # released to the node's pool, as the standalone
-                        # client does, or the next command on it would
-                        # silently run in the reset state. A failed
-                        # RESET raises from parse_response above and
-                        # never gets here.
+                        # Re-run the handshake before releasing this
+                        # connection; a failed RESET raises above.
                         connection._after_reset()
 
                     # Remove keys entry, it needs only for cache.
@@ -6516,6 +6508,7 @@ class NodeCommands:
         # An auth error keeps the socket, so the node's remaining replies are
         # read before every command of the node is failed with it
         auth_error = None
+        reset_succeeded = False
         for c in self.commands:
             # if there is a result on this command,
             # it means we ran into an exception
@@ -6538,6 +6531,8 @@ class NodeCommands:
             if c.result is _UNANSWERED:
                 try:
                     c.result = self.parse_response(connection, c.args[0], **c.options)
+                    if EMPTY_RESPONSE not in c.options and _is_reset_command(c.args):
+                        reset_succeeded = True
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         auth_error = e
@@ -6561,28 +6556,18 @@ class NodeCommands:
             # it is on purpose.
             connection.disconnect(error=unblocked)
             return
-        # A RESET that succeeded in this node's batch returned the
-        # connection's server-side session to its defaults, so re-run
-        # the handshake before the connection is released to the pool,
-        # as the standalone pipeline does. This node's batch has
-        # already executed and its replies were read, so a
-        # handshake-only failure must not fail its commands: the
-        # pipeline retry would send them again. Drop the connection
-        # instead, so it is never reused in the reset state.
-        for c in self.commands:
-            if (
-                EMPTY_RESPONSE not in c.options
-                and _is_reset_command(c.args)
-                and not isinstance(c.result, Exception)
-            ):
+        # Re-handshake after a successful RESET before releasing the
+        # connection. An auth error already marks it for a new handshake.
+        # The batch already executed, so a handshake failure drops the
+        # connection instead of failing (and retrying) its commands.
+        if reset_succeeded and auth_error is None:
+            try:
+                connection._after_reset()
+            except Exception:
                 try:
-                    connection._after_reset()
+                    connection.disconnect()
                 except Exception:
-                    try:
-                        connection.disconnect()
-                    except Exception:
-                        pass
-                break
+                    pass
 
 
 class ExecutionStrategy(ABC):

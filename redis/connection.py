@@ -1546,17 +1546,10 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
         self.on_connect_check_health(check_health=True)
 
     def _after_reset(self):
-        # A successful RESET cleared the server-side session this
-        # connection was handshaken into: db 0, RESP2, no client name or
-        # library info, the default user, and no prepared HIMPORT
-        # fieldsets, tracking or maintenance notifications. Mark the
-        # connection as needing the handshake again and run it now, on
-        # the same socket, so the connection is never handed back to a
-        # pool (or reused by its owner) in the reset state. ``connect``
-        # reuses the kept-socket handshake path, including its retry and
-        # connect callbacks; if the handshake fails, that path leaves
-        # the connection disconnected or marked ``_needs_auth``, never
-        # silently reusable.
+        # RESET cleared the handshaken session (db, protocol, client
+        # name, user, tracking). Re-run the handshake on this socket
+        # before the connection is reused; a failure leaves it
+        # disconnected or marked ``_needs_auth``.
         self._reset_himport_state()
         self.handshake_metadata = {}
         self._needs_auth = True
@@ -2419,41 +2412,6 @@ def _is_reset_command(args) -> bool:
     return len(args) == 1 and _cache_owned_command(args) == "RESET"
 
 
-def _hello_protocol(args) -> int | None:
-    """
-    The protocol version a ``HELLO`` command in ``args`` switches to.
-
-    Matches the spellings ``pack_command`` accepts, like
-    ``_cache_owned_command``: ``"HELLO 3"`` as one argument or
-    ``"HELLO"``, ``3`` as two, in any case, padded with whitespace or
-    not. ``None`` for any other command, and for a ``HELLO`` whose
-    version the server would reject.
-    """
-    command = args[0]
-    if isinstance(command, (bytearray, memoryview)):
-        command = bytes(command)
-    if not isinstance(command, (str, bytes)):
-        return None
-    words = str_if_bytes(command).upper().split()
-    if not words or words[0] != "HELLO":
-        return None
-    if len(words) > 1:
-        version = words[1]
-    elif len(args) > 1:
-        version = args[1]
-        if isinstance(version, (bytearray, memoryview)):
-            version = bytes(version)
-        if isinstance(version, bytes):
-            version = str_if_bytes(version)
-    else:
-        return None
-    if version in (2, "2"):
-        return 2
-    if version in (3, "3"):
-        return 3
-    return None
-
-
 _IMMUTABLE_TYPES = (bytes, str, int, float, bool, type(None))
 
 
@@ -2590,10 +2548,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         self._conn.on_connect()
 
     def _after_reset(self):
-        # ``RESET`` is refused on a cache-managed connection before it is
-        # sent, so this is only reachable if the wrapped connection was
-        # reset some other way. Re-running its handshake fires the
-        # tracking callback, which flushes the cache and re-enables
+        # Re-running the handshake flushes the cache and re-enables
         # tracking on the reset session.
         self._conn._after_reset()
 

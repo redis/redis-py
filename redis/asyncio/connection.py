@@ -1288,17 +1288,10 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         await self.on_connect_check_health(check_health=True)
 
     async def _after_reset(self) -> None:
-        # A successful RESET cleared the server-side session this
-        # connection was handshaken into: db 0, RESP2, no client name or
-        # library info, the default user, and no prepared HIMPORT
-        # fieldsets, tracking or maintenance notifications. Mark the
-        # connection as needing the handshake again and run it now, on
-        # the same socket, so the connection is never handed back to a
-        # pool (or reused by its owner) in the reset state. ``connect``
-        # reuses the kept-socket handshake path, including its retry and
-        # connect callbacks; if the handshake fails, that path leaves
-        # the connection disconnected or marked ``_needs_auth``, never
-        # silently reusable.
+        # RESET cleared the handshaken session (db, protocol, client
+        # name, user, tracking). Re-run the handshake on this socket
+        # before the connection is reused; a failure leaves it
+        # disconnected or marked ``_needs_auth``.
         self._reset_himport_state()
         self.handshake_metadata = {}
         self._needs_auth = True

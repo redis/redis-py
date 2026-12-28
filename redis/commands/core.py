@@ -1850,7 +1850,9 @@ class ManagementCommands(CommandsProtocol):
         RESP2, no client name, the default user), so the client re-runs
         its connection handshake (authentication, protocol, client name
         and database selection) before the connection is reused or
-        returned to the pool.
+        returned to the pool. Commands queued after ``RESET`` in the
+        same pipeline run in the reset session; the handshake is
+        re-run once the batch completes.
 
         On a client with client-side caching enabled this raises ``RedisError``:
         the reset turns off the tracking the cache relies on for invalidations.

@@ -5895,118 +5895,10 @@ class TestResetRehandshake:
         assert sent[-1] == ("SELECT", 2)
         assert pool._available_connections == [conn]
 
-    @pytest.mark.parametrize(
-        "protocol,legacy_responses,reset_reply",
-        [
-            (3, False, "RESET"),
-            (3, True, b"RESET"),
-            (None, False, "RESET"),
-            (None, True, "RESET"),
-        ],
-    )
-    def test_pipeline_replies_after_reset_use_resp2_callbacks(
-        self, protocol, legacy_responses, reset_reply
-    ):
-        # RESET switches the connection to RESP2, so the HGETALL replies
-        # after it in the same batch arrive as flat lists even though the
-        # client's callback table is the RESP3 one. They must still come
-        # back as dicts, in unified mode exactly as on RESP3.
-        replies = iter(
-            [
-                {b"field": b"before"},
-                b"RESET",
-                [b"field", b"after"],
-                [b"field", b"again"],
-                {b"proto": 3},
-                b"OK",
-                b"OK",
-                b"OK",
-            ]
-        )
-        client, conn, pool, sent = self._client(
-            replies=replies,
-            db=2,
-            protocol=protocol,
-            legacy_responses=legacy_responses,
-        )
-        conn.send_packed_command = mock.Mock()
 
-        pipe = client.pipeline(transaction=False)
-        pipe.hgetall("key")
-        pipe.execute_command("RESET")
-        pipe.hgetall("key")
-        pipe.hgetall("key")
 
-        assert pipe.execute() == [
-            {b"field": b"before"},
-            reset_reply,
-            {b"field": b"after"},
-            {b"field": b"again"},
-        ]
-        assert pool._available_connections == [conn]
 
-    def test_transaction_replies_after_reset_use_resp2_callbacks(self):
-        replies = iter(
-            [
-                b"OK",
-                b"QUEUED",
-                b"QUEUED",
-                b"QUEUED",
-                [b"RESET", [b"field", b"after"], [b"field", b"again"]],
-                {b"proto": 3},
-                b"OK",
-                b"OK",
-                b"OK",
-            ]
-        )
-        client, conn, pool, sent = self._client(
-            replies=replies, db=2, protocol=3, legacy_responses=False
-        )
-        conn.send_packed_command = mock.Mock()
-
-        pipe = client.pipeline(transaction=True)
-        pipe.execute_command("RESET")
-        pipe.hgetall("key")
-        pipe.hgetall("key")
-
-        assert pipe.execute() == [
-            "RESET",
-            {b"field": b"after"},
-            {b"field": b"again"},
-        ]
-
-    def test_pipeline_hello3_after_reset_restores_resp3_callbacks(self):
-        replies = iter(
-            [
-                b"RESET",
-                [b"field", b"resp2"],
-                {b"proto": 3},
-                {b"field": b"resp3"},
-                {b"proto": 3},
-                b"OK",
-                b"OK",
-                b"OK",
-            ]
-        )
-        client, conn, pool, sent = self._client(
-            replies=replies, db=2, protocol=3, legacy_responses=False
-        )
-        conn.send_packed_command = mock.Mock()
-
-        pipe = client.pipeline(transaction=False)
-        pipe.execute_command("RESET")
-        pipe.hgetall("key")
-        pipe.execute_command("HELLO", 3)
-        pipe.hgetall("key")
-
-        assert pipe.execute() == [
-            "RESET",
-            {b"field": b"resp2"},
-            {b"proto": 3},
-            {b"field": b"resp3"},
-        ]
-
-    def test_pipeline_failed_reset_keeps_resp3_callbacks(self):
+    def test_pipeline_failed_reset_does_not_rehandshake(self):
         error = ResponseError("ERR unknown command 'RESET'")
         client, conn, pool, sent = self._client(
             db=2, protocol=3, legacy_responses=False
@@ -6038,31 +5930,13 @@ class TestResetRehandshake:
         # never returned to the pool as if it were still handshaken
         assert not conn.is_connected or conn._needs_auth
 
-    @pytest.mark.parametrize("transaction", [False, True])
-    def test_pipeline_handshake_failure_after_reset_does_not_replay_batch(
-        self, transaction
-    ):
+    def test_pipeline_handshake_failure_after_reset_does_not_replay_batch(self):
         # The batch has already executed and its replies were read when
         # the re-handshake after RESET fails. Retrying the batch would
         # run its non-idempotent commands a second time (INCR would
         # count twice), so the completed results are returned and the
         # connection is dropped instead.
-        if transaction:
-            replies = iter(
-                [
-                    b"OK",
-                    b"QUEUED",
-                    b"QUEUED",
-                    [1, b"RESET"],
-                    # A replayed batch would read these and return 2.
-                    b"OK",
-                    b"QUEUED",
-                    b"QUEUED",
-                    [2, b"RESET"],
-                ]
-            )
-        else:
-            replies = iter([1, b"RESET", 2, b"RESET"])
+        replies = iter([1, b"RESET", 2, b"RESET"])
         client, conn, pool, sent = self._client(replies=replies, db=2, protocol=3)
         conn.retry = Retry(NoBackoff(), 3)
         conn.send_packed_command = mock.Mock()
@@ -6070,7 +5944,7 @@ class TestResetRehandshake:
             side_effect=[ConnectionError("transient handshake failure"), None]
         )
 
-        pipe = client.pipeline(transaction=transaction)
+        pipe = client.pipeline(transaction=False)
         pipe.incr("counter")
         pipe.execute_command("RESET")
 

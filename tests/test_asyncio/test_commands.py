@@ -574,6 +574,45 @@ class TestRedisCommands:
         assert not await r.client_unblock(myid, error=True)
         assert not await r.client_unblock(myid, error=False)
 
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("6.2.0")
+    @skip_if_redis_enterprise()
+    @pytest.mark.parametrize("use_execute_command", [False, True])
+    async def test_reset_rehandshake_real_server(
+        self, create_redis, use_execute_command
+    ):
+        client = await create_redis(
+            db=1, client_name="reset-test", protocol=3, decode_responses=True
+        )
+        await client.set("reset-key", "value")
+        await client.hset("reset-hash", "field", "value")
+        if use_execute_command:
+            assert await client.execute_command("RESET") == "RESET"
+        else:
+            assert await client.reset() == "RESET"
+        assert await client.client_getname() == "reset-test"
+        assert await client.get("reset-key") == "value"
+        assert await client.hgetall("reset-hash") == {"field": "value"}
+
+    @pytest.mark.onlynoncluster
+    @skip_if_server_version_lt("6.2.0")
+    @skip_if_redis_enterprise()
+    async def test_reset_in_non_transaction_pipeline_real_server(
+        self, create_redis
+    ):
+        client = await create_redis(
+            db=1, client_name="reset-pipe", protocol=3, decode_responses=True
+        )
+        await client.set("reset-key", "value")
+        await client.hset("reset-hash", "field", "value")
+        pipe = client.pipeline(transaction=False)
+        pipe.execute_command("RESET")
+        pipe.ping()
+        assert await pipe.execute() == ["RESET", True]
+        assert await client.client_getname() == "reset-pipe"
+        assert await client.get("reset-key") == "value"
+        assert await client.hgetall("reset-hash") == {"field": "value"}
+
     @skip_if_server_version_lt("2.6.9")
     @pytest.mark.onlynoncluster
     async def test_client_getname(self, r: redis.Redis):
