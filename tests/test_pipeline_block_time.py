@@ -11,7 +11,9 @@ from unittest.mock import MagicMock
 import pytest
 
 import redis
-from redis.cluster import NodeCommands, PipelineCommand
+from redis.backoff import NoBackoff
+from redis.cluster import NodeCommands, PipelineCommand, TransactionStrategy
+from redis.retry import Retry
 
 
 def _sync_retry(do, fail, is_retryable=None, with_failure_count=False):
@@ -38,14 +40,24 @@ def _read_block_times(conn):
     return times
 
 
-@pytest.mark.fixed_client
-def test_pipeline_reads_blocking_command_with_block_time():
-    conn = _mock_sync_connection([None, b"v"])
+def _sync_pipeline(replies):
+    conn = _mock_sync_connection(replies)
     client = redis.Redis(host="localhost", socket_timeout=0.25)
     client.connection_pool.get_connection = MagicMock(return_value=conn)
     client.connection_pool.release = MagicMock()
+    return conn, client.pipeline(transaction=False)
 
-    pipe = client.pipeline(transaction=False)
+
+def _sync_transaction_strategy():
+    pipe = MagicMock()
+    pipe.retry = Retry(NoBackoff(), 0)
+    pipe.nodes_manager = MagicMock()
+    return TransactionStrategy(pipe)
+
+
+@pytest.mark.fixed_client
+def test_pipeline_reads_blocking_command_with_block_time():
+    conn, pipe = _sync_pipeline([None, b"v"])
     pipe.blpop("q", 5)
     pipe.get("k")
     pipe.execute()
@@ -55,16 +67,41 @@ def test_pipeline_reads_blocking_command_with_block_time():
 
 @pytest.mark.fixed_client
 def test_pipeline_reads_xread_block_in_seconds():
-    conn = _mock_sync_connection([None])
-    client = redis.Redis(host="localhost", socket_timeout=0.25)
-    client.connection_pool.get_connection = MagicMock(return_value=conn)
-    client.connection_pool.release = MagicMock()
-
-    pipe = client.pipeline(transaction=False)
+    conn, pipe = _sync_pipeline([None])
     pipe.xread({"s": "0-0"}, block=1500)
     pipe.execute()
 
     assert _read_block_times(conn) == [1.5]
+
+
+@pytest.mark.fixed_client
+def test_pipeline_reads_zero_timeout_as_infinite_block():
+    conn, pipe = _sync_pipeline([None])
+    pipe.blpop("q", 0)
+    pipe.execute()
+
+    assert _read_block_times(conn) == [0.0]
+
+
+@pytest.mark.fixed_client
+def test_pipeline_reads_float_timeouts():
+    conn, pipe = _sync_pipeline([None, None])
+    pipe.blpop("q", 0.5)
+    pipe.bzpopmin("z", 0.5)
+    pipe.execute()
+
+    assert _read_block_times(conn) == [0.5, 0.5]
+
+
+@pytest.mark.fixed_client
+def test_pipeline_reads_multiple_blocking_commands_with_own_block_times():
+    conn, pipe = _sync_pipeline([None, None, b"v"])
+    pipe.blpop("q", 3)
+    pipe.blpop("q", 5)
+    pipe.get("k")
+    pipe.execute()
+
+    assert _read_block_times(conn) == [3.0, 5.0, None]
 
 
 @pytest.mark.fixed_client
@@ -82,3 +119,17 @@ def test_cluster_pipeline_reads_blocking_command_with_block_time():
 
     assert parse_response.call_args_list[0].kwargs.get("_block_time") == 5.0
     assert parse_response.call_args_list[1].kwargs.get("_block_time") is None
+
+
+@pytest.mark.fixed_client
+def test_cluster_transaction_strategy_reads_blocking_command_with_block_time():
+    strategy = _sync_transaction_strategy()
+    conn = MagicMock()
+    redis_node = MagicMock()
+    redis_node.parse_response.return_value = None
+
+    strategy._send_command_parse_response(conn, redis_node, "BLPOP", "BLPOP", "q", 5)
+    assert redis_node.parse_response.call_args.kwargs.get("_block_time") == 5.0
+
+    strategy._send_command_parse_response(conn, redis_node, "GET", "GET", "k")
+    assert redis_node.parse_response.call_args.kwargs.get("_block_time") is None

@@ -8,7 +8,9 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 import redis.asyncio as redis
-from redis.asyncio.cluster import ClusterNode, PipelineCommand
+from redis.asyncio.cluster import ClusterNode, PipelineCommand, TransactionStrategy
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 
 
 async def _async_retry(do, fail, is_retryable=None, with_failure_count=False):
@@ -36,14 +38,23 @@ def _read_block_times(conn):
     return times
 
 
-@pytest.mark.fixed_client
-async def test_async_pipeline_reads_blocking_command_with_block_time():
-    conn = _mock_async_connection([None, b"v"])
+def _async_pipeline(replies):
+    conn = _mock_async_connection(replies)
     client = redis.Redis(host="localhost", socket_timeout=0.25)
     client.connection_pool.get_connection = AsyncMock(return_value=conn)
     client.connection_pool.release = AsyncMock()
+    return conn, client.pipeline(transaction=False)
 
-    pipe = client.pipeline(transaction=False)
+
+def _async_transaction_strategy():
+    pipe = MagicMock()
+    pipe.cluster_client.retry = Retry(NoBackoff(), 0)
+    return TransactionStrategy(pipe)
+
+
+@pytest.mark.fixed_client
+async def test_async_pipeline_reads_blocking_command_with_block_time():
+    conn, pipe = _async_pipeline([None, b"v"])
     pipe.blpop("q", 5)
     pipe.get("k")
     await pipe.execute()
@@ -53,16 +64,41 @@ async def test_async_pipeline_reads_blocking_command_with_block_time():
 
 @pytest.mark.fixed_client
 async def test_async_pipeline_reads_xread_block_in_seconds():
-    conn = _mock_async_connection([None])
-    client = redis.Redis(host="localhost", socket_timeout=0.25)
-    client.connection_pool.get_connection = AsyncMock(return_value=conn)
-    client.connection_pool.release = AsyncMock()
-
-    pipe = client.pipeline(transaction=False)
+    conn, pipe = _async_pipeline([None])
     pipe.xread({"s": "0-0"}, block=1500)
     await pipe.execute()
 
     assert _read_block_times(conn) == [1.5]
+
+
+@pytest.mark.fixed_client
+async def test_async_pipeline_reads_zero_timeout_as_infinite_block():
+    conn, pipe = _async_pipeline([None])
+    pipe.blpop("q", 0)
+    await pipe.execute()
+
+    assert _read_block_times(conn) == [0.0]
+
+
+@pytest.mark.fixed_client
+async def test_async_pipeline_reads_float_timeouts():
+    conn, pipe = _async_pipeline([None, None])
+    pipe.blpop("q", 0.5)
+    pipe.bzpopmin("z", 0.5)
+    await pipe.execute()
+
+    assert _read_block_times(conn) == [0.5, 0.5]
+
+
+@pytest.mark.fixed_client
+async def test_async_pipeline_reads_multiple_blocking_commands_with_own_block_times():
+    conn, pipe = _async_pipeline([None, None, b"v"])
+    pipe.blpop("q", 3)
+    pipe.blpop("q", 5)
+    pipe.get("k")
+    await pipe.execute()
+
+    assert _read_block_times(conn) == [3.0, 5.0, None]
 
 
 @pytest.mark.fixed_client
@@ -81,3 +117,22 @@ async def test_async_cluster_pipeline_reads_blocking_command_with_block_time():
     await node.execute_pipeline(commands)
 
     assert _read_block_times(conn) == [5.0, None]
+
+
+@pytest.mark.fixed_client
+async def test_async_cluster_transaction_strategy_reads_blocking_command_with_block_time():
+    strategy = _async_transaction_strategy()
+    connection = MagicMock()
+    connection.send_command = AsyncMock()
+    redis_node = MagicMock()
+    redis_node.parse_response = AsyncMock(return_value=None)
+
+    await strategy._send_command_parse_response(
+        connection, redis_node, "BLPOP", "BLPOP", "q", 5
+    )
+    assert redis_node.parse_response.call_args.kwargs.get("_block_time") == 5.0
+
+    await strategy._send_command_parse_response(
+        connection, redis_node, "GET", "GET", "k"
+    )
+    assert redis_node.parse_response.call_args.kwargs.get("_block_time") is None
