@@ -3128,11 +3128,22 @@ class ClusterNode:
             # batched write (it bypasses the per-command lazy prepare path).
             await self._himport_prepare_pipeline(connection, commands)
 
+            # A RESET queued in the batch drops the prepared fieldsets
+            # server-side, so fold a re-PREPARE for every fieldset
+            # referenced after it into the write right after the RESET.
+            reprepares = _himport_exec.reset_reprepares(
+                connection, [cmd.args for cmd in commands], _is_reset_command
+            )
+            wire_commands = []
+            for i, cmd in enumerate(commands):
+                wire_commands.append(cmd.args)
+                wire_commands.extend(
+                    _himport_exec.prepare_wire_commands(reprepares.get(i, []))
+                )
+
             # Execute command
             await connection.send_packed_command(
-                await _pack_pipeline_commands(
-                    connection, [cmd.args for cmd in commands]
-                )
+                await _pack_pipeline_commands(connection, wire_commands)
             )
 
             # Read responses
@@ -3166,6 +3177,17 @@ class ClusterNode:
                     if _is_unblocked_by_failover(e):
                         unblocked = e
                         closed = ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
+                # Drain any re-PREPARE replies folded in after a RESET
+                # before the next queued reply, whatever the RESET
+                # itself returned. A failed PREPARE surfaces through
+                # the HIMPORT SET that follows it.
+                if closed is None and i in reprepares:
+                    reprepare_error = await _himport_exec.drain_pipeline_prepares(
+                        self, connection, reprepares[i]
+                    )
+                    if isinstance(reprepare_error, _AUTH_ERRORS):
+                        auth_error = True
+                        ret = True
             if unblocked is not None:
                 # The server closes the connection after the UNBLOCKED reply
                 await connection.disconnect(nowait=True, error=unblocked)
