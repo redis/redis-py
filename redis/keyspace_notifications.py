@@ -2006,22 +2006,6 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
         start_time = time.monotonic()
         end_time = start_time + timeout
 
-        self._maybe_refresh_subscriptions()
-
-        total_nodes = len(self._node_pubsubs)
-        if total_nodes == 0:
-            # Sleep for the remaining timeout so callers that loop
-            # (run_in_thread, listen) don't spin the CPU when all node
-            # connections have been cleaned up.
-            remaining = end_time - time.monotonic()
-            if remaining > 0:
-                time.sleep(remaining)
-            return None
-
-        # Calculate per-node timeout for each poll
-        # Use a small timeout per node to allow round-robin polling
-        per_node_timeout = min(0.1, timeout / max(total_nodes, 1))
-
         while True:
             # Check if we've exceeded the total timeout
             if time.monotonic() >= end_time:
@@ -2031,7 +2015,21 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
 
             pubsubs = list(self._node_pubsubs.values())
             if not pubsubs:
-                return None
+                # Sleep in topology-check intervals (capped by remaining timeout)
+                # so callers that loop (run_in_thread, listen) don't spin the CPU
+                # while still retrying dropped primaries before the deadline.
+                remaining = end_time - time.monotonic()
+                if remaining <= 0:
+                    return None
+                interval = max(self._topology_check_interval, 0.0)
+                sleep_time = min(remaining, interval) if interval > 0 else remaining
+                time.sleep(sleep_time)
+                continue
+
+            # Calculate per-node timeout for each poll
+            # Use a small timeout per node to allow round-robin polling
+            total_nodes = len(pubsubs)
+            per_node_timeout = min(0.1, timeout / max(total_nodes, 1))
 
             # Round-robin polling
             self._poll_index = self._poll_index % len(pubsubs)

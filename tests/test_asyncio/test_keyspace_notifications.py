@@ -754,6 +754,74 @@ class TestAsyncClusterKeyspaceNotificationsMocked:
 
         await notifications.aclose()
 
+    @pytest.mark.asyncio
+    async def test_get_message_rechecks_empty_subscriptions_before_timeout(
+        self, monkeypatch
+    ):
+        """Ensure async empty _node_pubsubs retries at topology-check intervals before deadline."""
+        node1, pubsub1 = self._create_mock_node("127.0.0.1:7000", "127.0.0.1", 7000)
+        pubsubs_by_node = {node1.name: pubsub1}
+        cluster, _ = self._create_mock_cluster([node1], pubsubs_by_node)
+        notifications = AsyncClusterKeyspaceNotifications(cluster)
+
+        async def mock_ensure(node):
+            notifications._node_pubsubs[node.name] = pubsubs_by_node[node.name]
+            return pubsubs_by_node[node.name]
+
+        notifications._ensure_node_pubsub = mock_ensure
+        await notifications.subscribe(KeyspaceChannel("mykey"))
+
+        await notifications._cleanup_node(node1.name)
+        assert not notifications._node_pubsubs
+
+        now = [10.0]
+        sleeps = []
+
+        def fake_monotonic():
+            return now[0]
+
+        async def fake_sleep(duration):
+            sleeps.append(duration)
+            now[0] += duration
+
+        monkeypatch.setattr(
+            "redis.asyncio.keyspace_notifications.time.monotonic", fake_monotonic
+        )
+        monkeypatch.setattr(
+            "redis.asyncio.keyspace_notifications.asyncio.sleep", fake_sleep
+        )
+
+        attempts = [0]
+
+        async def fake_initialize():
+            attempts[0] += 1
+            cluster.get_primaries.return_value = [] if attempts[0] == 1 else [node1]
+
+        cluster.nodes_manager.initialize = AsyncMock(side_effect=fake_initialize)
+        pubsub1.get_message.return_value = {
+            "type": "message",
+            "channel": b"__keyspace@0__:mykey",
+            "data": b"set",
+            "pattern": None,
+        }
+        notifications._last_topology_check = 0.0
+        notifications._topology_check_interval = 1.0
+
+        assert await notifications.get_message(timeout=0.0) is None
+        assert sleeps == []
+        cluster.nodes_manager.initialize.assert_not_awaited()
+
+        notification = await notifications.get_message(timeout=3.0)
+        assert sleeps == [1.0]
+        assert cluster.nodes_manager.initialize.await_count == 2
+        assert node1.name in notifications._node_pubsubs
+        assert notification is not None
+        assert notification.key == "mykey"
+        assert notification.event_type == EventType.SET
+        assert now[0] == 11.0
+
+        await notifications.aclose()
+
 
 @skip_if_server_version_lt("8.7.2")
 class TestAsyncSubkeyNotifications:
