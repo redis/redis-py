@@ -571,6 +571,23 @@ def test_vsim_epsilon(d_client):
     assert 4 == len(res2)
 
 
+@skip_if_server_version_lt("8.2.0")
+@pytest.mark.parametrize("option", ["count", "epsilon", "ef", "filter_ef"])
+def test_vsim_zero_option_is_sent(d_client, option):
+    d_client.vset().vadd("myset", [2, 1, 1], "a")
+
+    # the server rejects zero, so it must not be dropped on the way there
+    with pytest.raises(redis.ResponseError):
+        d_client.vset().vsim("myset", [2, 1, 1], **{option: 0})
+
+
+@skip_if_server_version_lt("7.9.0")
+@pytest.mark.parametrize("option", ["ef", "numlinks"])
+def test_vadd_zero_option_is_sent(d_client, option):
+    with pytest.raises(redis.ResponseError):
+        d_client.vset().vadd("myset", [2, 1, 1], "a", **{option: 0})
+
+
 @skip_if_server_version_lt("7.9.0")
 def test_vdim(d_client):
     float_array = [1, 4.32, 0.11, 0.5, 0.9, 0.1, 0.2]

@@ -165,7 +165,7 @@ class VectorSetCommands(CommandsProtocol):
         if quantization:
             pieces.append(quantization.value)
 
-        if ef:
+        if ef is not None:
             pieces.extend(["EF", ef])
 
         if attributes is not None:
@@ -176,7 +176,7 @@ class VectorSetCommands(CommandsProtocol):
                 attributes_json = attributes
             pieces.extend(["SETATTR", attributes_json])
 
-        if numlinks:
+        if numlinks is not None:
             pieces.extend(["M", numlinks])
 
         return self.execute_command(VADD_CMD, key, *pieces)
@@ -282,19 +282,19 @@ class VectorSetCommands(CommandsProtocol):
                 pieces.append("WITHATTRIBS")
                 options[CallbacksOptions.WITHATTRIBS.value] = True
 
-        if count:
+        if count is not None:
             pieces.extend(["COUNT", count])
 
-        if epsilon:
+        if epsilon is not None:
             pieces.extend(["EPSILON", epsilon])
 
-        if ef:
+        if ef is not None:
             pieces.extend(["EF", ef])
 
         if filter:
             pieces.extend(["FILTER", filter])
 
-        if filter_ef:
+        if filter_ef is not None:
             pieces.extend(["FILTER-EF", filter_ef])
 
         if truth:
