@@ -2436,8 +2436,20 @@ class Pipeline(Redis):
             self, connection, [args for args, _ in commands]
         )
         preflight = _himport_exec.prepare_wire_commands(fieldsets)
+        # A RESET queued in the batch drops the prepared fieldsets
+        # server-side, so fold a re-PREPARE for every fieldset referenced
+        # after it into the write right after the RESET itself.
+        reprepares = _himport_exec.reset_reprepares(
+            connection, [args for args, _ in commands], _is_reset_command
+        )
+        wire_commands = list(preflight)
+        for i, (args, _) in enumerate(commands):
+            wire_commands.append(args)
+            wire_commands.extend(
+                _himport_exec.prepare_wire_commands(reprepares.get(i, []))
+            )
         # build up all commands into a single request to increase network perf
-        all_cmds = connection.pack_commands(preflight + [args for args, _ in commands])
+        all_cmds = connection.pack_commands(wire_commands)
         connection.send_packed_command(all_cmds)
 
         # Drain the leading PREPARE replies (bookkeeping + capture the first error)
@@ -2451,7 +2463,7 @@ class Pipeline(Redis):
         auth_error = None
         reset_succeeded = False
         try:
-            for args, options in commands:
+            for i, (args, options) in enumerate(commands):
                 try:
                     response = self.parse_response(connection, args[0], **options)
                 except ResponseError as e:
@@ -2463,6 +2475,15 @@ class Pipeline(Redis):
                     responses.append(response)
                     if EMPTY_RESPONSE not in options and _is_reset_command(args):
                         reset_succeeded = True
+                # Drain any re-PREPARE replies folded in after a RESET
+                # before the next queued reply, whatever the RESET
+                # itself returned.
+                if i in reprepares:
+                    reprepare_error = _himport_exec.drain_pipeline_prepares(
+                        self, connection, reprepares[i]
+                    )
+                    if prep_error is None:
+                        prep_error = reprepare_error
         except BaseException:
             # A response callback raised, so the replies of the rest of the batch
             # are still on the socket. Drop the connection rather than hand them to

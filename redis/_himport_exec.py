@@ -261,3 +261,41 @@ def drain_pipeline_prepares(node, conn, fieldsets):
             continue
         conn._himport_prepared[fs.name] = fs.version
     return first_error
+
+
+def reset_reprepares(conn, command_arg_lists, is_reset_command):
+    """Fieldsets to re-PREPARE after each ``RESET`` in a pipeline batch.
+
+    ``RESET`` drops every prepared fieldset server-side, so an
+    ``HIMPORT SET`` queued after it would fail with
+    ``NoSuchFieldsetError`` even when the fieldset was prepared before
+    the batch (or folded in as a leading preflight PREPARE). Returns a
+    mapping of the ``RESET`` command's index to the distinct registered
+    fieldsets referenced after it, up to the next ``RESET``; the caller
+    folds a PREPARE for each into the packed write right after that
+    ``RESET`` and drains its reply at the same point.
+    """
+    registry = getattr(conn, "himport_registry", None)
+    if not isinstance(registry, HImportRegistry):
+        return {}
+    reprepares = {}
+    reset_index = None
+    seen = set()
+    for i, args in enumerate(command_arg_lists):
+        if is_reset_command(args):
+            reset_index = i
+            seen = set()
+            continue
+        if reset_index is None:
+            continue
+        parsed = parse_himport_set_args(args)
+        if parsed is None:
+            continue
+        fieldset_name = parsed[1]
+        if fieldset_name in seen:
+            continue
+        seen.add(fieldset_name)
+        fieldset = registry.get(fieldset_name)
+        if fieldset is not None:
+            reprepares.setdefault(reset_index, []).append(fieldset)
+    return reprepares

@@ -5895,8 +5895,37 @@ class TestResetRehandshake:
         assert sent[-1] == ("SELECT", 2)
         assert pool._available_connections == [conn]
 
+    def test_pipeline_reset_reprepares_himport_fieldset_for_later_set(self):
+        # RESET drops prepared fieldsets server-side, so an HIMPORT SET
+        # queued after it in the same batch needs a re-PREPARE folded in
+        # between the two, even if the fieldset was already prepared.
+        replies = iter(
+            [b"RESET", b"OK", b"OK", {b"proto": 3}, b"OK", b"OK", b"OK", b"OK"]
+        )
+        client, conn, pool, sent = self._client(
+            replies=replies, db=2, protocol=3, client_name="ana"
+        )
+        conn.himport_registry = client.himport_registry
+        fieldset = client.himport_registry.prepare("fs", ["field"])
+        conn._himport_prepared = {"fs": fieldset.version}
+        conn._himport_reconciled_revision = client.himport_registry.revision
+        packed = []
+        conn.send_packed_command = mock.Mock(
+            side_effect=lambda cmds: packed.append(cmds)
+        )
 
+        pipe = client.pipeline(transaction=False)
+        pipe.execute_command("RESET")
+        pipe.himport_set("key", "fs", ["value"])
+        assert pipe.execute() == [b"RESET", True]
 
+        wire = packed[0]
+        if not isinstance(wire, (bytes, bytearray)):
+            wire = b"".join(wire)
+        assert wire.index(b"\r\nRESET\r\n") < wire.index(b"\r\nPREPARE\r\n")
+        assert wire.index(b"\r\nPREPARE\r\n") < wire.index(b"\r\nSET\r\n")
+        # The re-handshake after the batch cleared the prepared tracking
+        assert conn._himport_prepared == {}
 
     def test_pipeline_failed_reset_does_not_rehandshake(self):
         error = ResponseError("ERR unknown command 'RESET'")
