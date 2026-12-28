@@ -232,14 +232,14 @@ def test_add_and_set_non_ascii_attributes_serialization():
             0.0,
             "elem",
             "SETATTR",
-            b'{"name": "Z\xc3\xbcrich"}',
+            '{"name": "Zürich"}',
         )
         with patch.object(
             r, "execute_command", return_value=response
         ) as execute_command:
             assert r.vset().vsetattr("myset", "elem", {"name": "Zürich"}) is response
         execute_command.assert_called_once_with(
-            "VSETATTR", "myset", "elem", b'{"name": "Z\xc3\xbcrich"}'
+            "VSETATTR", "myset", "elem", '{"name": "Zürich"}'
         )
     finally:
         r.close()
@@ -256,15 +256,17 @@ def test_add_elem_with_non_ascii_attributes_filter(d_client):
 
 
 @pytest.mark.fixed_client
-def test_add_and_set_non_ascii_attributes_with_latin1_client():
-    r = redis.Redis(encoding="latin-1")
+def test_add_non_ascii_attributes_with_lone_surrogate():
+    r = redis.Redis()
     response = 1
     try:
         with patch.object(
             r, "execute_command", return_value=response
         ) as execute_command:
             assert (
-                r.vset().vadd("myset", [1.0, 0.0], "elem", attributes={"name": "東京"})
+                r.vset().vadd(
+                    "myset", [1.0, 0.0], "elem", attributes={"name": "bad\ud800"}
+                )
                 is response
             )
         execute_command.assert_called_once_with(
@@ -276,17 +278,27 @@ def test_add_and_set_non_ascii_attributes_with_latin1_client():
             0.0,
             "elem",
             "SETATTR",
-            b'{"name": "\xe6\x9d\xb1\xe4\xba\xac"}',
+            '{"name": "bad\\ud800"}',
         )
-        r.connection_pool.get_encoder().encode(execute_command.call_args.args[-1])
-        with patch.object(
-            r, "execute_command", return_value=response
-        ) as execute_command:
-            assert r.vset().vsetattr("myset", "elem", {"name": "東京"}) is response
-        execute_command.assert_called_once_with(
-            "VSETATTR", "myset", "elem", b'{"name": "\xe6\x9d\xb1\xe4\xba\xac"}'
+    finally:
+        r.close()
+
+
+@skip_if_server_version_lt("7.9.0")
+@pytest.mark.fixed_client
+def test_add_and_set_non_ascii_attributes_with_latin1_client(request):
+    r = _get_client(redis.Redis, request, decode_responses=True, encoding="latin-1")
+    try:
+        vset = r.vset()
+        assert (
+            vset.vadd(
+                "myset_latin1", [1.0, 0.0], "elem", attributes={"name": "Zürich"}
+            )
+            == 1
         )
-        r.connection_pool.get_encoder().encode(execute_command.call_args.args[-1])
+        assert vset.vgetattr("myset_latin1", "elem") == {"name": "Zürich"}
+        assert vset.vsetattr("myset_latin1", "elem", {"name": "Genève"}) == 1
+        assert vset.vgetattr("myset_latin1", "elem") == {"name": "Genève"}
     finally:
         r.close()
 
