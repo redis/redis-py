@@ -3149,7 +3149,6 @@ class ClusterNode:
             # Read responses
             ret = False
             reset_succeeded = False
-            auth_error = False
             unblocked = None
             closed = None
             may_yield = len(commands) >= _PIPELINE_YIELD_MIN_COMMANDS
@@ -3172,8 +3171,6 @@ class ClusterNode:
                 except Exception as e:
                     cmd.result = e
                     ret = True
-                    if isinstance(e, _AUTH_ERRORS):
-                        auth_error = True
                     if _is_unblocked_by_failover(e):
                         unblocked = e
                         closed = ConnectionError(SERVER_CLOSED_CONNECTION_ERROR)
@@ -3186,16 +3183,17 @@ class ClusterNode:
                         self, connection, reprepares[i]
                     )
                     if isinstance(reprepare_error, _AUTH_ERRORS):
-                        auth_error = True
                         ret = True
             if unblocked is not None:
                 # The server closes the connection after the UNBLOCKED reply
                 await connection.disconnect(nowait=True, error=unblocked)
-            elif reset_succeeded and not auth_error:
-                # Re-handshake before releasing the connection; an auth
-                # error already marks it for a new handshake. The batch
-                # already executed, so a handshake failure drops the
-                # connection instead of failing (and retrying) commands.
+            elif reset_succeeded:
+                # Re-handshake before releasing the connection, even
+                # when a later command in the batch hit an auth error:
+                # the socket is still in the reset session until
+                # the handshake runs again. The batch already executed, so
+                # a handshake failure drops the connection instead of
+                # failing (and retrying) commands.
                 try:
                     await connection._after_reset()
                 except Exception:
