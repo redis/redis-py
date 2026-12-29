@@ -1634,7 +1634,12 @@ class AbstractConnection(AsyncMaintNotificationsAbstractConnection):
         self, command: Union[bytes, str, Iterable[bytes]], check_health: bool = True
     ) -> None:
         if not self.is_connected or self._needs_auth:
-            await self.connect_check_health(check_health=False)
+            # The caller's retry loop owns reconnect attempts; retrying the
+            # socket connect here as well would multiply them (one inner
+            # retry budget per outer retry).
+            await self.connect_check_health(
+                check_health=False, retry_socket_connect=False
+            )
         if check_health:
             await self.check_health()
 
