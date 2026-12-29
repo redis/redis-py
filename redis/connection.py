@@ -1849,7 +1849,12 @@ class AbstractConnection(MaintNotificationsAbstractConnection, ConnectionInterfa
     def send_packed_command(self, command, check_health=True):
         """Send an already packed command to the Redis server"""
         if self._sock is None or self._needs_auth:
-            self.connect_check_health(check_health=False)
+            # The caller's retry loop owns reconnect attempts; retrying the
+            # socket connect here as well would multiply them (one inner
+            # retry budget per outer retry).
+            self.connect_check_health(
+                check_health=False, retry_socket_connect=False
+            )
         # guard against health check recursion
         if check_health:
             self.check_health()
