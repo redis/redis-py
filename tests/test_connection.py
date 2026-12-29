@@ -1214,6 +1214,18 @@ class TestConnection:
         assert conn._connect.call_count == 1
         self.clear(conn)
 
+def test_send_packed_command_makes_one_connect_attempt(self):
+        """Reconnecting to send a command must not spend the whole retry
+        budget on socket connects: the caller's retry loop already retries
+        the command, so an inner loop multiplies the attempts."""
+        conn = Connection(retry=Retry(NoBackoff(), 3))
+        conn._connect = mock.Mock(side_effect=socket.timeout)
+
+        with pytest.raises(TimeoutError, match="Timeout connecting to server"):
+            conn.send_packed_command([b"PING\r\n"], check_health=False)
+        assert conn._connect.call_count == 1
+        self.clear(conn)
+
     def test_connect_without_retry_on_unrecoverable_oserror(self):
         """A connect error that can never succeed on retry (e.g. a missing Unix
         socket path, ENOENT) fails fast when the Retry object is configured
