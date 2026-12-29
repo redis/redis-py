@@ -3004,12 +3004,13 @@ class TestPubSubTimeoutPropagation:
         assert wait_for_message(p, timeout=1.0)["data"] == b"hello"
 
     @skip_if_resp_version(2)
-    def test_get_message_timeout_with_push_handler_reaches_retry_layer(self, r):
+    def test_get_message_with_push_handler_resumes_a_partly_received_message(self, r):
         """
-        Test that with a push handler, which can raise TimeoutError itself,
-        a read timeout is still left to the retry layer.
+        Test that a read timeout does not drop the message when a push handler
+        is set.
         """
-        p = r.pubsub(push_handler_func=lambda message: None)
+        received = []
+        p = r.pubsub(push_handler_func=received.append)
         p.subscribe("partly-received")
         assert p.connection.can_read(
             timeout=5.0 if is_redis_enterprise_cluster() else 1.0
@@ -3017,10 +3018,29 @@ class TestPubSubTimeoutPropagation:
 
         with (
             mock.patch.object(p.connection, "read_response", side_effect=TimeoutError),
-            mock.patch.object(p, "_reconnect"),
+            mock.patch.object(p, "_reconnect") as reconnect,
         ):
-            with pytest.raises(TimeoutError):
-                p.get_message(timeout=0)
+            assert p.get_message(timeout=0) is None
+        reconnect.assert_not_called()
+
+        p.get_message(timeout=1.0)
+        assert [message[0] for message in received] == [b"subscribe"]
+
+    @skip_if_resp_version(2)
+    @pytest.mark.parametrize("error", [TimeoutError, socket.timeout])
+    def test_timeout_raised_by_push_handler_reaches_retry_layer(self, r, error):
+        """
+        Test that a timeout raised by the push handler itself is left to the
+        retry layer.
+        """
+        p = r.pubsub(push_handler_func=mock.Mock(side_effect=error))
+        p.subscribe("partly-received")
+        assert p.connection.can_read(
+            timeout=5.0 if is_redis_enterprise_cluster() else 1.0
+        )
+
+        with mock.patch.object(p, "_reconnect"), pytest.raises(TimeoutError):
+            p.get_message(timeout=0)
 
     def test_timeout_with_pattern_subscribe(self, r):
         """

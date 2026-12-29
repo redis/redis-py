@@ -1288,6 +1288,25 @@ class Monitor:
             raise RedisError(f"MONITOR failed: {response}")
 
 
+class _PushHandler:
+    """
+    Wraps a push_handler_func to tell a TimeoutError it raises from one of the
+    socket read. Kept apart from the PubSub, so that the parser of a pooled
+    connection does not keep an abandoned PubSub alive.
+    """
+
+    def __init__(self, func: Callable) -> None:
+        self.func = func
+        self.failed = False
+
+    def __call__(self, response):
+        try:
+            return self.func(response)
+        except Exception:
+            self.failed = True
+            raise
+
+
 class PubSub:
     """
     PubSub provides publish, subscribe and listen support to Redis channels.
@@ -1320,6 +1339,7 @@ class PubSub:
         # to lookup channel and pattern names for callback handlers.
         self.encoder = encoder
         self.push_handler_func = push_handler_func
+        self._push_handler: _PushHandler | None = None
         if event_dispatcher is None:
             self._event_dispatcher = EventDispatcher()
         else:
@@ -1376,7 +1396,7 @@ class PubSub:
                     parser = connection._get_parser()
                     if (
                         getattr(parser, "pubsub_push_handler_func", None)
-                        is self.push_handler_func
+                        is self._push_handler
                     ):
                         parser.set_pubsub_push_handler(
                             parser.handle_pubsub_push_response
@@ -1434,7 +1454,7 @@ class PubSub:
             # were listening to when we were disconnected
             self.connection.register_connect_callback(self.on_connect)
             if self.push_handler_func is not None:
-                self.connection._parser.set_pubsub_push_handler(self.push_handler_func)
+                self._install_push_handler()
             self._event_dispatcher.dispatch(
                 AfterPubSubConnectionInstantiationEvent(
                     self.connection,
@@ -1634,6 +1654,9 @@ class PubSub:
                 # (and restore the original socket_timeout afterwards), so the
                 # configured socket_timeout does not abort the read.
                 read_timeout = None
+            push_handler = self._push_handler
+            if push_handler is not None:
+                push_handler.failed = False
             try:
                 return conn.read_response(
                     disconnect_on_error=False, push_request=True, timeout=read_timeout
@@ -1641,9 +1664,9 @@ class PubSub:
             except TimeoutError:
                 # Only part of a message arrived in time. The parser keeps it,
                 # so the next call resumes it, while the retry layer would
-                # reconnect and drop it. A push handler can raise TimeoutError
-                # itself, so that case still goes to the retry layer.
-                if block or self.push_handler_func is not None:
+                # reconnect and drop it. A TimeoutError raised by the push
+                # handler itself still goes to the retry layer.
+                if block or (push_handler is not None and push_handler.failed):
                     raise
                 return None
 
@@ -1654,6 +1677,10 @@ class PubSub:
             self.health_check_response_counter -= 1
             return None
         return response
+
+    def _install_push_handler(self) -> None:
+        self._push_handler = _PushHandler(self.push_handler_func)
+        self.connection._parser.set_pubsub_push_handler(self._push_handler)
 
     def is_health_check_response(self, response) -> bool:
         """
