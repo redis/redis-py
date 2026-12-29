@@ -293,6 +293,32 @@ class TestLock:
         monkeypatch.undo()
         await r.delete("foo")
 
+    async def test_lock_shared_between_tasks_isolates_tokens(self, r):
+        """
+        A Lock shared by two tasks keeps a token per task: when A's lease
+        expires and B acquires and extends the lock, A's late release()
+        raises LockNotOwnedError and leaves B's lock in Redis.
+        """
+        lock = self.get_lock(r, "job-lock", timeout=0.2)
+        b_acquired = asyncio.Event()
+
+        async def task_a():
+            assert await lock.acquire(blocking=False)
+            await b_acquired.wait()
+            with pytest.raises(LockNotOwnedError):
+                await lock.release()
+
+        async def task_b():
+            await asyncio.sleep(0.25)
+            assert await lock.acquire(blocking=False)
+            b_acquired.set()
+            await asyncio.sleep(0.1)
+            assert await lock.owned()
+            await lock.release()
+
+        await asyncio.gather(task_a(), task_b())
+        assert await r.get("job-lock") is None
+
     async def test_extend_lock(self, r):
         lock = self.get_lock(r, "foo", timeout=10)
         assert await lock.acquire(blocking=False)

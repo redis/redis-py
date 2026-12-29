@@ -1,6 +1,6 @@
 import asyncio
+import contextvars
 import logging
-import threading
 import uuid
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Awaitable, Literal, Optional, Union
@@ -12,6 +12,23 @@ if TYPE_CHECKING:
     from redis.asyncio import Redis, RedisCluster
 
 logger = logging.getLogger(__name__)
+
+
+class _TaskLocal:
+    """Per-instance token storage isolated per asyncio task and thread."""
+
+    def __init__(self) -> None:
+        self._token: contextvars.ContextVar[Optional[Union[str, bytes]]] = (
+            contextvars.ContextVar("redis_lock_token", default=None)
+        )
+
+    @property
+    def token(self) -> Optional[Union[str, bytes]]:
+        return self._token.get()
+
+    @token.setter
+    def token(self, value: Optional[Union[str, bytes]]) -> None:
+        self._token.set(value)
 
 
 class Lock:
@@ -157,7 +174,7 @@ class Lock:
         self.blocking = blocking
         self.blocking_timeout = blocking_timeout
         self.thread_local = bool(thread_local)
-        self.local = threading.local() if self.thread_local else SimpleNamespace()
+        self.local = _TaskLocal() if self.thread_local else SimpleNamespace()
         self.raise_on_release_error = raise_on_release_error
         self.local.token = None
         self.register_scripts()
@@ -295,9 +312,8 @@ class Lock:
             await self.do_release(expected_token)
         except LockNotOwnedError:
             # Lock doesn't exist in Redis, so clear the token, but only if it is still
-            # ours. threading.local() is shared by every task on one event loop, so a
-            # Lock shared between tasks may already hold another acquirer's token;
-            # overwriting it would leave the new owner unable to release.
+            # ours. A Lock shared between tasks can still be released by the task that
+            # acquired it; only clear the token we tried to release with.
             if self.local.token == expected_token:
                 self.local.token = None
             raise
