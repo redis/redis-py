@@ -11970,6 +11970,24 @@ class TestClusterPipeline:
         finally:
             await client.aclose()
 
+    async def test_acl_setuser_is_queued(self, r: RedisCluster) -> None:
+        """acl_setuser() encodes its arguments with the client's encoder."""
+        pipe = r.pipeline()
+        assert pipe.get_encoder() is r.get_encoder()
+        assert pipe.acl_setuser("pipeline-user", enabled=True, passwords="+pw") is pipe
+        assert len(pipe) == 1
+        await pipe.reset()
+
+    @pytest.mark.parametrize("transaction", [None, True])
+    async def test_register_script(self, r: RedisCluster, transaction) -> None:
+        """A script registered on a pipeline is queued on that pipeline."""
+        source = "return ARGV[1]"
+        await r.script_load(source)
+        pipe = r.pipeline(transaction=transaction)
+        script = pipe.register_script(source)
+        assert await script(keys=["key"], args=["value"]) is pipe
+        assert await pipe.execute() == [b"value"]
+
     async def test_blocked_arguments(self, r: RedisCluster) -> None:
         """Test handling for blocked pipeline arguments."""
 
