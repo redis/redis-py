@@ -1229,6 +1229,16 @@ async def test_set_path_key_strips_only_extension(tmp_path, monkeypatch):
     assert set(captured) == {str(key) for key in expected_keys.values()}
 
 
+def _cluster_has_module(modules, module_name):
+    for module in modules:
+        name = module.get("name", module.get(b"name"))
+        if isinstance(name, bytes):
+            name = name.decode()
+        if name == module_name:
+            return True
+    return False
+
+
 @pytest.mark.fixed_client
 async def test_json_pipeline_on_standalone_client():
     # Server-free: a standalone asyncio client still gets the JSON pipeline
@@ -1254,10 +1264,11 @@ async def test_json_pipeline_on_cluster_client():
         pipe = rc.json().pipeline()
         assert isinstance(pipe, AsyncClusterPipeline)
         assert pipe.cluster_client is rc
-        # Cluster module pipelines default to non-transactional, matching sync.
+        # Cluster module pipelines ignore ``transaction`` and stay
+        # non-transactional, matching the sync JSON cluster helper.
         assert not pipe._transaction
-        assert rc.json().pipeline(transaction=False)._transaction is False
-        assert rc.json().pipeline(transaction=True)._transaction is True
+        assert not rc.json().pipeline(transaction=False)._transaction
+        assert not rc.json().pipeline(transaction=True)._transaction
         # The documented workaround still returns a JSON-aware pipeline.
         wrapped = rc.pipeline().json()
         assert wrapped is not None
@@ -1266,13 +1277,16 @@ async def test_json_pipeline_on_cluster_client():
 
 
 @pytest.mark.onlycluster
-@pytest.mark.redismod
 async def test_json_cluster_pipeline_executes(request):
+    # Cluster CI excludes ``redismod``, so this test stays in the cluster
+    # suite and skips at runtime when ReJSON is not loaded.
     rc = RedisCluster.from_url(
         request.config.getoption("--redis-url"), decode_responses=True
     )
     await rc.initialize()
     try:
+        if not _cluster_has_module(await rc.module_list(), "ReJSON"):
+            pytest.skip("RedisJSON module is not loaded on the cluster")
         await rc.flushdb(target_nodes=RedisCluster.PRIMARIES)
         pipe = rc.json().pipeline()
         assert isinstance(pipe, AsyncClusterPipeline)
@@ -1282,8 +1296,9 @@ async def test_json_cluster_pipeline_executes(request):
         assert await pipe.execute() == [True, {"hello": "world"}, 1]
         assert await rc.get("json-cluster-pipe") is None
 
-        # Default cluster batches may span hash slots. An explicit
-        # transaction still rejects a cross-slot batch.
+        # Default cluster batches may span hash slots. ``transaction`` is
+        # ignored on cluster module pipelines, matching sync, so the default
+        # ``transaction=True`` still runs a cross-slot batch.
         pipe = rc.json().pipeline()
         pipe.set("json-slot-a", Path.root_path(), 1)
         pipe.set("json-slot-b", Path.root_path(), 2)
@@ -1291,8 +1306,7 @@ async def test_json_cluster_pipeline_executes(request):
         tx = rc.json().pipeline(transaction=True)
         tx.set("json-slot-a", Path.root_path(), 1)
         tx.set("json-slot-b", Path.root_path(), 2)
-        with pytest.raises(exceptions.CrossSlotTransactionError):
-            await tx.execute()
+        assert await tx.execute() == [True, True]
         await rc.delete("json-slot-a", "json-slot-b")
     finally:
         await rc.aclose()
