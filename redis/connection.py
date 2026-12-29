@@ -5555,7 +5555,10 @@ class BlockingConnectionPool(ConnectionPool):
                 # that will cause the pool to recreate the connection if
                 # its needed.
                 connection.disconnect()
-                self.pool.put_nowait(None)
+                try:
+                    self.pool.put_nowait(None)
+                except Full:
+                    pass
                 # Subclasses can override owns_connection() with a comparison
                 # different from local PID ownership. When such a subclass
                 # rejects a connection checked out by this process, stop

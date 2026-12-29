@@ -955,6 +955,15 @@ class TestBlockingConnectionPool:
         )
         return pool
 
+    def test_release_after_fork_does_not_raise_queue_full(self):
+        pool = self.get_pool(max_connections=2)
+        conn = pool.get_connection()
+        parent_pid = os.getpid() - 1
+        pool.pid = parent_pid
+        conn.pid = parent_pid
+        pool.release(conn)
+        assert pool.pool.full()
+
     def test_connection_creation(self, master_host):
         connection_kwargs = {
             "foo": "bar",
