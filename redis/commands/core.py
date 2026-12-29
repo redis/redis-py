@@ -3516,6 +3516,8 @@ class BasicKeyCommands(CommandsProtocol):
         datetime.timedelta or integers.
 
         ``ex`` sets an expire flag on key ``name`` for ``ex`` seconds.
+        A fractional ``datetime.timedelta`` is sent as ``PX`` so sub-second
+        values are not truncated to ``0``.
 
         ``px`` sets an expire flag on key ``name`` for ``px`` milliseconds.
 
@@ -4621,6 +4623,8 @@ class BasicKeyCommands(CommandsProtocol):
         may change based on feedback.
 
         ``ex`` sets an expire flag on key ``name`` for ``ex`` seconds.
+        A fractional ``datetime.timedelta`` is sent as ``PX`` so sub-second
+        values are not truncated to ``0``.
 
         ``px`` sets an expire flag on key ``name`` for ``px`` milliseconds.
 

@@ -656,6 +656,16 @@ class TestExtractExpireFlags:
     def test_ex_as_timedelta_uses_total_seconds(self):
         assert extract_expire_flags(ex=timedelta(minutes=1)) == ["EX", 60]
 
+    def test_ex_as_fractional_timedelta_uses_milliseconds(self):
+        assert extract_expire_flags(ex=timedelta(milliseconds=500)) == ["PX", 500]
+        assert extract_expire_flags(ex=timedelta(seconds=1, milliseconds=500)) == [
+            "PX",
+            1500,
+        ]
+
+    def test_ex_as_sub_millisecond_timedelta_clamps_to_one_millisecond(self):
+        assert extract_expire_flags(ex=timedelta(microseconds=500)) == ["PX", 1]
+
     def test_ex_as_digit_string(self):
         assert extract_expire_flags(ex="60") == ["EX", 60]
 

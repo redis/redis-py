@@ -2,8 +2,9 @@
 
 ``expire``, ``setex``, ``hexpire`` and ``sexpire`` used ``int(total_seconds())``.
 A 500 ms timedelta became ``0``, and 1.5 seconds became 1. The millisecond
-commands already keep the fraction. These tests call the command methods on a
-fake client, so they do not need a live Redis server.
+commands already keep the fraction. ``SET`` / ``GETEX`` and the other callers of
+``extract_expire_flags`` had the same truncation on ``ex``. These tests call the
+command methods on a fake client, so they do not need a live Redis server.
 """
 
 from datetime import timedelta
@@ -154,3 +155,16 @@ def test_fractional_timedelta_forwards_expire_flags(method, flag):
     _call(client, method, timedelta(seconds=1, milliseconds=500), **{flag: True})
     expected = (*_FLAG_COMMANDS[method], flag.upper(), *_FLAG_TAIL[method])
     assert client.calls == [expected]
+
+
+@pytest.mark.fixed_client
+def test_set_fractional_ex_timedelta_uses_px():
+    client = _Recorder()
+
+    client.set("k", "v", ex=timedelta(seconds=10))
+    client.set("k", "v", ex=timedelta(milliseconds=500))
+    client.set("k", "v", ex=timedelta(microseconds=500))
+
+    assert client.calls[0] == ("SET", "k", "v", "EX", 10)
+    assert client.calls[1] == ("SET", "k", "v", "PX", 500)
+    assert client.calls[2] == ("SET", "k", "v", "PX", 1)

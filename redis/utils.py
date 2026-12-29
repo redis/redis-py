@@ -600,13 +600,13 @@ def extract_expire_flags(
 ) -> List[EncodableT]:
     exp_options: list[EncodableT] = []
     if ex is not None:
-        exp_options.append("EX")
         if isinstance(ex, datetime.timedelta):
-            exp_options.append(int(ex.total_seconds()))
+            unit, amount = _expiry_from_timedelta(ex)
+            exp_options.extend(("EX" if unit == "seconds" else "PX", amount))
         elif isinstance(ex, int):
-            exp_options.append(ex)
+            exp_options.extend(("EX", ex))
         elif isinstance(ex, str) and ex.isdecimal():
-            exp_options.append(int(ex))
+            exp_options.extend(("EX", int(ex)))
         else:
             raise DataError("ex must be datetime.timedelta, int, or a digit string")
     elif px is not None:
