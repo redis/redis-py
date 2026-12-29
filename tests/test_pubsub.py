@@ -3003,20 +3003,43 @@ class TestPubSubTimeoutPropagation:
 
         assert wait_for_message(p, timeout=1.0)["data"] == b"hello"
 
-    @skip_if_resp_version(2)
-    def test_get_message_timeout_with_push_handler_reaches_retry_layer(self, r):
+    def test_get_message_timeout_with_push_handler_resumes(self, r):
         """
-        Test that with a push handler, which can raise TimeoutError itself,
-        a read timeout is still left to the retry layer.
+        A socket read timeout with a push handler keeps the partial message
+        for the next call instead of going to the retry layer.
         """
         p = r.pubsub(push_handler_func=lambda message: None)
         p.subscribe("partly-received")
+        assert wait_for_message(p, timeout=1.0) is not None
+        r.publish("partly-received", "hello")
         assert p.connection.can_read(
             timeout=5.0 if is_redis_enterprise_cluster() else 1.0
         )
 
         with (
             mock.patch.object(p.connection, "read_response", side_effect=TimeoutError),
+            mock.patch.object(p, "_reconnect") as reconnect,
+        ):
+            assert p.get_message(timeout=0) is None
+        reconnect.assert_not_called()
+
+        assert wait_for_message(p, timeout=1.0)["data"] == b"hello"
+
+    def test_push_handler_timeout_still_reaches_retry_layer(self, r):
+        """
+        A TimeoutError raised by the push handler itself is not a partial
+        socket read and still goes to the retry layer.
+        """
+        def handler(_message):
+            raise TimeoutError("handler timed out")
+
+        p = r.pubsub(push_handler_func=handler)
+
+        def read_response(*args, **kwargs):
+            return p._push_handler(["message", "partly-received", b"hello"])
+
+        with (
+            mock.patch.object(p.connection, "read_response", side_effect=read_response),
             mock.patch.object(p, "_reconnect"),
         ):
             with pytest.raises(TimeoutError):

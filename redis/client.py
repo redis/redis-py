@@ -1320,6 +1320,8 @@ class PubSub:
         # to lookup channel and pattern names for callback handlers.
         self.encoder = encoder
         self.push_handler_func = push_handler_func
+        self._push_handler_timed_out = False
+        self._push_handler = self._call_push_handler
         if event_dispatcher is None:
             self._event_dispatcher = EventDispatcher()
         else:
@@ -1356,6 +1358,13 @@ class PubSub:
         except Exception:
             pass
 
+    def _call_push_handler(self, response):
+        try:
+            return self.push_handler_func(response)
+        except TimeoutError:
+            self._push_handler_timed_out = True
+            raise
+
     def reset(self) -> None:
         # Hold the lock across the teardown, as the async _aclose() does, so a
         # re-authentication already running on this connection finishes before
@@ -1376,7 +1385,7 @@ class PubSub:
                     parser = connection._get_parser()
                     if (
                         getattr(parser, "pubsub_push_handler_func", None)
-                        is self.push_handler_func
+                        is self._push_handler
                     ):
                         parser.set_pubsub_push_handler(
                             parser.handle_pubsub_push_response
@@ -1434,7 +1443,7 @@ class PubSub:
             # were listening to when we were disconnected
             self.connection.register_connect_callback(self.on_connect)
             if self.push_handler_func is not None:
-                self.connection._parser.set_pubsub_push_handler(self.push_handler_func)
+                self.connection._parser.set_pubsub_push_handler(self._push_handler)
             self._event_dispatcher.dispatch(
                 AfterPubSubConnectionInstantiationEvent(
                     self.connection,
@@ -1634,6 +1643,7 @@ class PubSub:
                 # (and restore the original socket_timeout afterwards), so the
                 # configured socket_timeout does not abort the read.
                 read_timeout = None
+            self._push_handler_timed_out = False
             try:
                 return conn.read_response(
                     disconnect_on_error=False, push_request=True, timeout=read_timeout
@@ -1642,8 +1652,9 @@ class PubSub:
                 # Only part of a message arrived in time. The parser keeps it,
                 # so the next call resumes it, while the retry layer would
                 # reconnect and drop it. A push handler can raise TimeoutError
-                # itself, so that case still goes to the retry layer.
-                if block or self.push_handler_func is not None:
+                # itself; that one still goes to the retry layer.
+                if block or self._push_handler_timed_out:
+                    self._push_handler_timed_out = False
                     raise
                 return None
 
