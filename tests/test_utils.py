@@ -7,6 +7,7 @@ import pytest
 from redis.exceptions import DataError
 import redis.utils
 from redis.utils import (
+    _expiry_from_timedelta,
     check_protocol_version,
     command_text,
     compare_versions,
@@ -655,6 +656,16 @@ class TestExtractExpireFlags:
     def test_ex_as_timedelta_uses_total_seconds(self):
         assert extract_expire_flags(ex=timedelta(minutes=1)) == ["EX", 60]
 
+    def test_ex_as_fractional_timedelta_uses_milliseconds(self):
+        assert extract_expire_flags(ex=timedelta(milliseconds=500)) == ["PX", 500]
+        assert extract_expire_flags(ex=timedelta(seconds=1, milliseconds=500)) == [
+            "PX",
+            1500,
+        ]
+
+    def test_ex_as_sub_millisecond_timedelta_clamps_to_one_millisecond(self):
+        assert extract_expire_flags(ex=timedelta(microseconds=500)) == ["PX", 1]
+
     def test_ex_as_digit_string(self):
         assert extract_expire_flags(ex="60") == ["EX", 60]
 
@@ -761,6 +772,46 @@ class TestExtractExpireFlags:
     def test_ex_takes_precedence_over_px(self):
         # The flags are checked in order; ex wins when several are given.
         assert extract_expire_flags(ex=5, px=999) == ["EX", 5]
+
+
+@pytest.mark.fixed_client
+class TestExpiryFromTimedelta:
+    def test_whole_seconds_stay_in_seconds(self):
+        assert _expiry_from_timedelta(timedelta(seconds=10)) == ("seconds", 10)
+
+    def test_zero_stays_in_seconds(self):
+        assert _expiry_from_timedelta(timedelta(0)) == ("seconds", 0)
+
+    def test_fractional_seconds_use_milliseconds(self):
+        assert _expiry_from_timedelta(timedelta(seconds=1, milliseconds=500)) == (
+            "milliseconds",
+            1500,
+        )
+        assert _expiry_from_timedelta(timedelta(milliseconds=500)) == (
+            "milliseconds",
+            500,
+        )
+
+    def test_sub_millisecond_positive_clamps_to_one(self):
+        assert _expiry_from_timedelta(timedelta(microseconds=500)) == (
+            "milliseconds",
+            1,
+        )
+
+    def test_negative_whole_seconds_stay_in_seconds(self):
+        assert _expiry_from_timedelta(timedelta(seconds=-10)) == ("seconds", -10)
+
+    def test_negative_fractional_uses_milliseconds(self):
+        assert _expiry_from_timedelta(timedelta(seconds=-1, milliseconds=-500)) == (
+            "milliseconds",
+            -1500,
+        )
+
+    def test_negative_sub_millisecond_truncates_to_zero_ms(self):
+        assert _expiry_from_timedelta(timedelta(microseconds=-500)) == (
+            "milliseconds",
+            0,
+        )
 
 
 @pytest.mark.fixed_client
