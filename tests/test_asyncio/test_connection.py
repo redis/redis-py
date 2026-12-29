@@ -537,6 +537,40 @@ def test_get_resolved_ip_uses_async_writer_peer_before_dns():
 
 
 @pytest.mark.fixed_client
+async def test_send_packed_command_makes_one_connect_attempt():
+    """Reconnecting to send a command must not spend the whole retry budget
+    on socket connects: the caller's retry loop already retries the
+    command, so an inner loop multiplies the attempts."""
+    conn = Connection(retry=Retry(NoBackoff(), 3))
+    conn._connect = mock.AsyncMock(side_effect=TimeoutError)
+
+    with pytest.raises(TimeoutError):
+        await conn.send_packed_command(b"PING", check_health=False)
+    assert conn._connect.await_count == 1
+
+
+@pytest.mark.fixed_client
+async def test_pubsub_health_check_reconnects_through_connect():
+    """The PubSub health PING has no outer command retry, so it must
+    reconnect through connect() (whose retry loop owns the attempts)
+    instead of relying on send_packed_command()'s single attempt."""
+    from redis.asyncio.client import PubSub
+
+    pubsub = PubSub.__new__(PubSub)
+    conn = mock.Mock(health_check_interval=1, next_health_check=0)
+    conn.connect = mock.AsyncMock()
+    conn.send_command = mock.AsyncMock()
+    pubsub.connection = conn
+
+    await pubsub.check_health()
+
+    conn.connect.assert_awaited_once_with()
+    conn.send_command.assert_awaited_once_with(
+        "PING", PubSub.HEALTH_CHECK_MESSAGE, check_health=False
+    )
+
+
+@pytest.mark.fixed_client
 async def test_send_packed_command_rejects_closed_transport():
     conn = Connection(health_check_interval=0)
     writer = mock.Mock()

@@ -1708,6 +1708,10 @@ class PubSub:
             conn.health_check_interval
             and asyncio.get_running_loop().time() > conn.next_health_check
         ):
+            # Reconnect through connect(), whose retry loop owns the
+            # attempts: send_packed_command() now makes a single connect
+            # attempt, and this PING has no outer command retry.
+            await conn.connect()
             await conn.send_command(
                 "PING", self.HEALTH_CHECK_MESSAGE, check_health=False
             )

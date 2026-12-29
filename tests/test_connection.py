@@ -1214,6 +1214,37 @@ class TestConnection:
         assert conn._connect.call_count == 1
         self.clear(conn)
 
+def test_send_packed_command_makes_one_connect_attempt(self):
+        """Reconnecting to send a command must not spend the whole retry
+        budget on socket connects: the caller's retry loop already retries
+        the command, so an inner loop multiplies the attempts."""
+        conn = Connection(retry=Retry(NoBackoff(), 3))
+        conn._connect = mock.Mock(side_effect=socket.timeout)
+
+        with pytest.raises(TimeoutError, match="Timeout connecting to server"):
+            conn.send_packed_command([b"PING\r\n"], check_health=False)
+        assert conn._connect.call_count == 1
+        self.clear(conn)
+
+    def test_pubsub_health_check_reconnects_through_connect(self):
+        """The PubSub health PING has no outer command retry, so it must
+        reconnect through connect() (whose retry loop owns the attempts)
+        instead of relying on send_packed_command()'s single attempt."""
+        from redis.client import PubSub
+
+        pubsub = PubSub.__new__(PubSub)
+        pubsub.connection = mock.Mock(health_check_interval=1, next_health_check=0)
+        pubsub.health_check_response_counter = 0
+
+        pubsub.check_health()
+
+        assert pubsub.connection.mock_calls == [
+            mock.call.connect(),
+            mock.call.send_command(
+                "PING", PubSub.HEALTH_CHECK_MESSAGE, check_health=False
+            ),
+        ]
+
     def test_connect_without_retry_on_unrecoverable_oserror(self):
         """A connect error that can never succeed on retry (e.g. a missing Unix
         socket path, ENOENT) fails fast when the Retry object is configured
