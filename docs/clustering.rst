@@ -113,12 +113,13 @@ rather than just the failed command. Errors before the first ``WATCH`` reply can
 still be retried.
 This applies to both synchronous and asynchronous cluster transactions.
 
-A single command that failed with ``CLUSTERDOWN`` or a slot that is not covered
-also refreshes the cluster topology (``CLUSTER SLOTS``) at once, before the
-retry; if that refresh fails, the command raises the refresh error.
+A single command that failed with ``CLUSTERDOWN`` also refreshes the cluster
+topology (``CLUSTER SLOTS``) at once, before the retry; if that refresh fails,
+the command raises the refresh error.
 
-A connection error or a timeout only asks for a refresh, which is run by the
-first command attempt that starts once it is due, whichever command that is.
+A connection error, a timeout or a slot that is not covered only asks for a
+refresh, which is run by the first command attempt that starts once it is due,
+whichever command that is.
 In a transaction (``MULTI``/``EXEC``, or ``WATCH``), a connection error asks
 for one every ``reinitialize_steps`` errors, as a ``MOVED`` error does.
 Refreshes asked for by errors, including the one every ``reinitialize_steps``

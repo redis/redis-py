@@ -2743,6 +2743,9 @@ class RedisCluster(
                     **kwargs,
                 )
             except Exception as e:
+                if not routed and type(e) is SlotNotCoveredError:
+                    # No node was asked, so no reply can correct the slot map
+                    self.nodes_manager._request_refresh()
                 if retry_attempts > 0 and (
                     type(e) in self.__class__.ERRORS_ALLOW_RETRY
                     or getattr(e, "failover_seen", False)

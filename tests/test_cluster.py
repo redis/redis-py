@@ -6725,6 +6725,39 @@ class TestTopologyRefreshPacing:
         assert nm._refresh_requested is False
 
     @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize("retries", [0, 1])
+    def test_slot_missing_from_the_slot_map_refreshes_the_topology(self, retries):
+        """
+        A command whose slot is missing from the slot map is sent to no node, so
+        no MOVED corrects the map. It asks for a refresh, which its retry runs, or
+        the next command when it has no retries.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), retries)
+        )
+        nm = rc.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        slot = rc.keyslot("foo")
+        slot_nodes = nm.slots_cache.pop(slot)
+
+        def initialize(self, **kwargs):
+            self.slots_cache[slot] = slot_nodes
+
+        with (
+            patch.object(RedisCluster, "_execute_command", return_value=b"bar"),
+            patch.object(
+                NodesManager, "initialize", autospec=True, side_effect=initialize
+            ) as init,
+        ):
+            if retries == 0:
+                with pytest.raises(SlotNotCoveredError):
+                    rc.get("foo")
+            assert rc.get("foo") == b"bar"
+
+        init.assert_called_once()
+
+    @pytest.mark.fixed_client
     def test_command_runs_on_the_current_topology_when_no_node_answers_a_refresh(
         self,
     ):
