@@ -823,7 +823,9 @@ class TestAsyncClusterKeyspaceNotificationsMocked:
         cluster, _ = self._create_mock_cluster([node1, node2], pubsubs_by_node)
         notifications = AsyncClusterKeyspaceNotifications(cluster)
         notifications._node_pubsubs = {node1.name: pubsub1, node2.name: pubsub2}
-        notifications._subscribed_channels.add("__keyspace@0__:mykey")
+        from unittest.mock import patch
+
+        notifications._subscribed_channels["__keyspace@0__:mykey"] = None
 
         pubsub1.get_message.side_effect = ConnectionError("closed during refresh")
         pubsub2.get_message.return_value = None

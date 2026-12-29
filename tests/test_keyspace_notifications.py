@@ -913,6 +913,8 @@ class TestClusterKeyspaceNotificationsMocked:
         pubsub2.get_message.return_value = None
         notifications._refresh_in_progress = True
 
+        from unittest.mock import patch
+
         with patch.object(
             notifications, "_refresh_subscriptions_on_error"
         ) as mock_refresh:
