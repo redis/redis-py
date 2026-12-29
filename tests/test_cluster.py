@@ -7058,6 +7058,47 @@ class TestTopologyRefreshPacing:
         assert [c.args[0] for c in sleep.call_args_list] == [0.001]
 
     @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_pipeline_uses_up_the_retries_on_a_node_that_does_not_answer_once(self):
+        """
+        The commands of a node that did not answer are sent again one at a time.
+        Once the first of them runs out of retries, the others fail with its
+        error instead of retrying the same node all over again.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 2)
+        )
+        down = rc.get_node_from_key("foo")
+        assert rc.get_node_from_key("bar") != down
+        resent = []
+
+        def get_connection(redis_node):
+            port = redis_node.get_connection_kwargs()["port"]
+            return Mock(
+                port=port, send_command=lambda *args, **kwargs: resent.append(args)
+            )
+
+        def parse_response(self, connection, command_name, **options):
+            if connection.port == down.port:
+                raise TimeoutError("no answer")
+            return b"value"
+
+        with (
+            patch("redis.cluster.get_connection", side_effect=get_connection),
+            patch.object(ConnectionPool, "release", autospec=True),
+            patch.object(Redis, "parse_response", parse_response),
+            patch.object(NodesManager, "initialize", autospec=True),
+        ):
+            pipe = rc.pipeline().get("foo").get("bar").get("1{foo}").get("2{foo}")
+            first, other_node, *rest = pipe.execute(raise_on_error=False)
+
+        assert isinstance(first, TimeoutError)
+        assert other_node == b"value"
+        assert rest == [first, first]
+        # The first attempt and the two retries
+        assert resent == [("GET", "foo")] * 3
+
+    @pytest.mark.fixed_client
     @pytest.mark.parametrize("error", [ClusterDownError("down"), SlotNotCoveredError()])
     def test_pipeline_waits_for_the_cluster_before_retrying_a_cluster_down_error(
         self, error

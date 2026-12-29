@@ -7348,6 +7348,10 @@ class PipelineStrategy(AbstractStrategy):
             fanned_out_by_position = {
                 c.position: (copies, splits) for c, copies, splits in fanned_out
             }
+            # The commands of a node that did not answer share one error object.
+            # Once one of them runs out of retries, the rest get its error
+            # instead of waiting for the same node with retries of their own.
+            given_up = {}
             for c in attempt:
                 fan_out = fanned_out_by_position.get(c.position)
                 if fan_out is not None:
@@ -7356,6 +7360,10 @@ class PipelineStrategy(AbstractStrategy):
                         c.result = self._retry_failed_slots(c, copies, splits)
                     else:
                         c.result = self._retry_failed_nodes(c)
+                    continue
+                node_error = c.result
+                if node_error in given_up:
+                    c.result = given_up[node_error]
                     continue
                 try:
                     # send each command individually like we
@@ -7370,6 +7378,10 @@ class PipelineStrategy(AbstractStrategy):
                         )
                 except RedisError as e:
                     c.result = e
+                    if isinstance(
+                        e, (ConnectionError, TimeoutError)
+                    ) and not isinstance(e, ClusterPipeline.NOT_RETRYABLE_ERRORS):
+                        given_up[node_error] = e
 
         # turn the response back into a simple flat array that corresponds
         # to the sequence of commands issued in the stack in pipeline.execute()
