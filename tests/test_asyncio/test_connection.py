@@ -537,6 +537,19 @@ def test_get_resolved_ip_uses_async_writer_peer_before_dns():
 
 
 @pytest.mark.fixed_client
+async def test_send_packed_command_makes_one_connect_attempt():
+    """Reconnecting to send a command must not spend the whole retry budget
+    on socket connects: the caller's retry loop already retries the
+    command, so an inner loop multiplies the attempts."""
+    conn = Connection(retry=Retry(NoBackoff(), 3))
+    conn._connect = mock.AsyncMock(side_effect=TimeoutError)
+
+    with pytest.raises(TimeoutError):
+        await conn.send_packed_command(b"PING", check_health=False)
+    assert conn._connect.await_count == 1
+
+
+@pytest.mark.fixed_client
 async def test_send_packed_command_rejects_closed_transport():
     conn = Connection(health_check_interval=0)
     writer = mock.Mock()
