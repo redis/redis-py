@@ -13316,7 +13316,15 @@ class TestSSL:
         with pytest.raises(RedisClusterException) as e:
             await create_client(mocked=False, ssl=False)
         e = e.value.__cause__
-        assert "Connection closed by server" in str(e)
+        assert isinstance(e, ConnectionError)
+        # A plaintext connection to a TLS port can end with EOF or a reset.
+        assert any(
+            message in str(e)
+            for message in (
+                "Connection closed by server",
+                "Connection reset by peer",
+            )
+        )
 
     async def test_ssl_with_invalid_cert(
         self, create_client: Callable[..., Awaitable[RedisCluster]]

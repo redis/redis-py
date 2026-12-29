@@ -64,12 +64,19 @@ class TestSSL:
         p = urlparse(ssl_url)[1].split(":")
         # the TLS port closes a plaintext connection every time, so skip the
         # default backoff retries
-        r = redis.Redis(host=p[0], port=p[1], ssl=False, retry=Retry(NoBackoff(), 0))
-
-        with pytest.raises(ConnectionError) as e:
-            r.ping()
-        assert "Connection closed by server" in str(e.value)
-        r.close()
+        with redis.Redis(
+            host=p[0], port=p[1], ssl=False, retry=Retry(NoBackoff(), 0)
+        ) as r:
+            with pytest.raises(ConnectionError) as e:
+                r.ping()
+            # A plaintext connection to a TLS port can end with EOF or a reset.
+            assert any(
+                message in str(e.value)
+                for message in (
+                    "Connection closed by server",
+                    "Connection reset by peer",
+                )
+            )
 
     def test_validating_self_signed_certificate(self, request):
         ssl_url = request.config.option.redis_ssl_url
