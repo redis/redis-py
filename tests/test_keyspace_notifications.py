@@ -831,14 +831,69 @@ class TestClusterKeyspaceNotificationsMocked:
         cluster.get_primaries.return_value = [node1, node3]
         notifications._last_topology_check = 0.0
 
-        assert notifications.get_message(timeout=0.0) is None
-        cluster.nodes_manager.initialize.assert_not_called()
-        assert node3.name not in notifications._node_pubsubs
-
         assert notifications.get_message(timeout=0.1) is None
         cluster.nodes_manager.initialize.assert_called_once()
         assert node3.name in notifications._node_pubsubs
         pubsub3.subscribe.assert_called_once()
+
+        notifications.close()
+
+    def test_get_message_timeout_zero_schedules_background_recovery(self):
+        """Ensure timeout=0.0 stays non-blocking while scheduling background resubscription."""
+        import threading
+
+        node1, pubsub1 = self._create_mock_node(
+            "127.0.0.1:7000", "127.0.0.1", 7000, "primary"
+        )
+        node2, pubsub2 = self._create_mock_node(
+            "127.0.0.1:7001", "127.0.0.1", 7001, "primary"
+        )
+        cluster = self._create_mock_cluster([node1, node2])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        notifications._cleanup_node(node2.name)
+        node3, pubsub3 = self._create_mock_node(
+            "127.0.0.1:7002", "127.0.0.1", 7002, "primary"
+        )
+        cluster.get_primaries.return_value = [node1, node3]
+
+        refresh_started = threading.Event()
+        allow_refresh_finish = threading.Event()
+
+        def slow_initialize():
+            refresh_started.set()
+            allow_refresh_finish.wait(timeout=2.0)
+
+        cluster.nodes_manager.initialize.side_effect = slow_initialize
+        notifications._last_topology_check = 0.0
+
+        assert notifications.get_message(timeout=0.0) is None
+        assert refresh_started.wait(timeout=1.0)
+        first_thread = notifications._refresh_thread
+        assert first_thread is not None
+
+        assert notifications.get_message(timeout=0.0) is None
+        assert notifications._refresh_thread is first_thread
+
+        allow_refresh_finish.set()
+        first_thread.join(timeout=2.0)
+        assert not first_thread.is_alive()
+
+        assert cluster.nodes_manager.initialize.call_count == 1
+        assert node3.name in notifications._node_pubsubs
+        pubsub3.subscribe.assert_called_once()
+
+        pubsub3.get_message.return_value = {
+            "type": "message",
+            "channel": b"__keyspace@0__:mykey",
+            "data": b"set",
+            "pattern": None,
+        }
+        notification = notifications.get_message(timeout=0.0)
+        assert notification is not None
+        assert notification.key == "mykey"
+        assert notification.event_type == EventType.SET
 
         notifications.close()
 
@@ -884,10 +939,6 @@ class TestClusterKeyspaceNotificationsMocked:
         }
         notifications._last_topology_check = 0.0
         notifications._topology_check_interval = 1.0
-
-        assert notifications.get_message(timeout=0.0) is None
-        assert sleeps == []
-        cluster.nodes_manager.initialize.assert_not_called()
 
         notification = notifications.get_message(timeout=3.0)
         assert sleeps == [1.0]

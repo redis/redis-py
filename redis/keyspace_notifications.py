@@ -1813,6 +1813,9 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
 
         # Lock for topology refresh operations
         self._refresh_lock = threading.Lock()
+        self._refresh_state_lock = threading.Lock()
+        self._refresh_thread: threading.Thread | None = None
+        self._refresh_in_progress = False
 
         # Current pubsub index for round-robin polling
         self._poll_index = 0
@@ -1995,10 +1998,12 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
         if ignore_subscribe_messages is None:
             ignore_subscribe_messages = self.ignore_subscribe_messages
 
-        # Handle timeout=0 as a single non-blocking poll over all pubsubs
+        # Handle timeout=0 as a single non-blocking poll over all pubsubs.
         # This matches the expected semantics of PubSub.get_message(timeout=0)
-        # without triggering blocking topology rediscovery I/O.
+        # without triggering blocking topology rediscovery I/O; any due
+        # recovery runs on a background daemon thread.
         if timeout == 0.0:
+            self._schedule_refresh_subscriptions()
             if not self._node_pubsubs:
                 return None
             return self._poll_all_nodes_once(ignore_subscribe_messages)
@@ -2118,14 +2123,65 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
             if notification is not None:
                 yield notification
 
+    def _schedule_refresh_subscriptions(self) -> None:
+        """Schedule a non-blocking background topology refresh when due."""
+        if not self.subscribed:
+            return
+        with self._refresh_state_lock:
+            if self._refresh_in_progress or (
+                self._refresh_thread is not None and self._refresh_thread.is_alive()
+            ):
+                return
+            now = time.monotonic()
+            if now - self._last_topology_check < self._topology_check_interval:
+                return
+            self._last_topology_check = now
+            self._refresh_in_progress = True
+            thread = threading.Thread(
+                target=self._run_background_refresh,
+                name="redis-cluster-keyspace-refresh",
+                daemon=True,
+            )
+            self._refresh_thread = thread
+            thread.start()
+
+    def _run_background_refresh(self) -> None:
+        """Execute a topology refresh on the background daemon thread."""
+        try:
+            self._do_refresh_subscriptions()
+        except Exception:
+            logger.warning(
+                "Background cluster topology refresh failed",
+                exc_info=True,
+            )
+        finally:
+            with self._refresh_state_lock:
+                self._refresh_in_progress = False
+                if self._refresh_thread is threading.current_thread():
+                    self._refresh_thread = None
+
     def _maybe_refresh_subscriptions(self) -> None:
         """Periodically retry refresh when subscribed nodes diverge from primaries."""
         if not self.subscribed:
             return
-        now = time.monotonic()
-        if now - self._last_topology_check < self._topology_check_interval:
+        with self._refresh_state_lock:
+            if self._refresh_in_progress:
+                return
+            now = time.monotonic()
+            if now - self._last_topology_check < self._topology_check_interval:
+                return
+            self._last_topology_check = now
+            self._refresh_in_progress = True
+        try:
+            self._do_refresh_subscriptions()
+        finally:
+            with self._refresh_state_lock:
+                self._refresh_in_progress = False
+
+    def _do_refresh_subscriptions(self) -> None:
+        """Refresh cluster topology and resubscribe missing or replaced primaries."""
+        if not self.subscribed:
             return
-        self._last_topology_check = now
         nodes_manager = getattr(self.cluster, "nodes_manager", None)
         if nodes_manager is not None and hasattr(nodes_manager, "initialize"):
             try:
@@ -2135,8 +2191,12 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
                     "Failed to refresh cluster topology",
                     exc_info=True,
                 )
+        if not self.subscribed:
+            return
         current_primaries = {node.name for node in self._get_all_primary_nodes()}
-        if current_primaries != set(self._node_pubsubs.keys()):
+        with self._refresh_lock:
+            current_subscribed = set(self._node_pubsubs.keys())
+        if current_primaries != current_subscribed:
             self._refresh_subscriptions_on_error()
 
     def _refresh_subscriptions_on_error(self):
@@ -2179,6 +2239,9 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
         3. Re-creates broken pubsub connections for existing nodes
         """
         with self._refresh_lock:
+            if self._closed:
+                return
+
             current_primaries = {
                 node.name: node for node in self._get_all_primary_nodes()
             }
@@ -2206,6 +2269,8 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
             new_nodes = set(current_primaries.keys()) - set(self._node_pubsubs.keys())
             failed_nodes: list[str] = []
             for node_name in new_nodes:
+                if self._closed:
+                    return
                 node = current_primaries[node_name]
                 pubsub = self._ensure_node_pubsub(node)
 
@@ -2228,7 +2293,15 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
     def close(self):
         """Close all pubsub connections and clean up resources."""
         self._closed = True
-        for node_name in list(self._node_pubsubs.keys()):
-            self._cleanup_node(node_name)
-        self._subscribed_patterns.clear()
-        self._subscribed_channels.clear()
+        with self._refresh_state_lock:
+            refresh_thread = self._refresh_thread
+        if (
+            refresh_thread is not None
+            and refresh_thread is not threading.current_thread()
+        ):
+            refresh_thread.join(timeout=0.5)
+        with self._refresh_lock:
+            for node_name in list(self._node_pubsubs.keys()):
+                self._cleanup_node(node_name)
+            self._subscribed_patterns.clear()
+            self._subscribed_channels.clear()

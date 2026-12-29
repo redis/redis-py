@@ -38,6 +38,7 @@ Redis Cluster Example:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import time
@@ -648,6 +649,8 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
 
         # Lock for topology refresh operations
         self._refresh_lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task[None] | None = None
+        self._refresh_in_progress = False
 
         # Current pubsub index for round-robin polling
         self._poll_index = 0
@@ -834,8 +837,10 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
             ignore_subscribe_messages = self.ignore_subscribe_messages
 
         # Handle timeout=0 as a single non-blocking poll over all pubsubs
-        # without triggering blocking topology rediscovery I/O.
+        # without triggering blocking topology rediscovery I/O; any due
+        # recovery runs in a deduplicated background task.
         if timeout == 0.0:
+            self._schedule_refresh_subscriptions()
             if not self._node_pubsubs:
                 return None
             return await self._poll_all_nodes_once(ignore_subscribe_messages)
@@ -943,14 +948,56 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
             if notification is not None:
                 yield notification
 
+    def _needs_topology_refresh(self) -> bool:
+        """Return True if a periodic topology refresh is due and not running."""
+        if not self.subscribed or self._refresh_in_progress:
+            return False
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return False
+        return (
+            time.monotonic() - self._last_topology_check
+            >= self._topology_check_interval
+        )
+
+    def _schedule_refresh_subscriptions(self) -> None:
+        """Schedule a non-blocking background topology refresh task when due."""
+        if not self._needs_topology_refresh():
+            return
+        self._last_topology_check = time.monotonic()
+        self._refresh_in_progress = True
+        self._refresh_task = asyncio.create_task(self._run_background_refresh())
+
+    async def _run_background_refresh(self) -> None:
+        """Execute a topology refresh in a deduplicated background task."""
+        try:
+            await self._do_refresh_subscriptions()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Background cluster topology refresh failed",
+                exc_info=True,
+            )
+        finally:
+            self._refresh_in_progress = False
+            if self._refresh_task is asyncio.current_task():
+                self._refresh_task = None
+
     async def _maybe_refresh_subscriptions(self) -> None:
         """Periodically retry refresh when subscribed nodes diverge from primaries."""
+        if not self._needs_topology_refresh():
+            return
+        self._last_topology_check = time.monotonic()
+        self._refresh_in_progress = True
+        try:
+            await self._do_refresh_subscriptions()
+        finally:
+            self._refresh_in_progress = False
+
+    async def _do_refresh_subscriptions(self) -> None:
+        """Refresh cluster topology and resubscribe missing or replaced primaries."""
         if not self.subscribed:
             return
-        now = time.monotonic()
-        if now - self._last_topology_check < self._topology_check_interval:
-            return
-        self._last_topology_check = now
         nodes_manager = getattr(self.cluster, "nodes_manager", None)
         if nodes_manager is not None and hasattr(nodes_manager, "initialize"):
             try:
@@ -971,6 +1018,8 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
                     "Failed to refresh cluster topology",
                     exc_info=True,
                 )
+        if not self.subscribed:
+            return
         current_primaries = {node.name for node in self._get_all_primary_nodes()}
         if current_primaries != set(self._node_pubsubs.keys()):
             await self._refresh_subscriptions_on_error()
@@ -1016,6 +1065,9 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
         3. Re-creates broken pubsub connections for existing nodes
         """
         async with self._refresh_lock:
+            if self._closed:
+                return
+
             current_primaries = {
                 node.name: node for node in self._get_all_primary_nodes()
             }
@@ -1043,6 +1095,8 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
             new_nodes = set(current_primaries.keys()) - set(self._node_pubsubs.keys())
             failed_nodes: list[str] = []
             for node_name in new_nodes:
+                if self._closed:
+                    return
                 node = current_primaries[node_name]
                 pubsub = await self._ensure_node_pubsub(node)
 
@@ -1065,7 +1119,14 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
     async def aclose(self):
         """Close all pubsub connections and clean up resources."""
         self._closed = True
-        for node_name in list(self._node_pubsubs.keys()):
-            await self._cleanup_node(node_name)
-        self._subscribed_patterns.clear()
-        self._subscribed_channels.clear()
+        refresh_task = self._refresh_task
+        self._refresh_task = None
+        if refresh_task is not None and not refresh_task.done():
+            refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await refresh_task
+        async with self._refresh_lock:
+            for node_name in list(self._node_pubsubs.keys()):
+                await self._cleanup_node(node_name)
+            self._subscribed_patterns.clear()
+            self._subscribed_channels.clear()

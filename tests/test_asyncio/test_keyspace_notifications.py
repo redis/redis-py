@@ -741,16 +741,74 @@ class TestAsyncClusterKeyspaceNotificationsMocked:
         cluster.get_primaries.return_value = [node1, node3]
         notifications._last_topology_check = 0.0
 
-        assert await notifications.get_message(timeout=0.0) is None
-        cluster.nodes_manager.initialize.assert_not_awaited()
-        assert cluster.commands_parser.node is node2
-        assert node3.name not in notifications._node_pubsubs
-
         assert await notifications.get_message(timeout=0.1) is None
         cluster.nodes_manager.initialize.assert_awaited_once()
         assert cluster.commands_parser.node is node3
         assert node3.name in notifications._node_pubsubs
         pubsub3.subscribe.assert_called_once()
+
+        await notifications.aclose()
+
+    @pytest.mark.asyncio
+    async def test_get_message_timeout_zero_schedules_background_recovery(self):
+        """Ensure async timeout=0.0 stays non-blocking while scheduling background resubscription."""
+        node1, pubsub1 = self._create_mock_node("127.0.0.1:7000", "127.0.0.1", 7000)
+        node2, pubsub2 = self._create_mock_node("127.0.0.1:7001", "127.0.0.1", 7001)
+        node3, pubsub3 = self._create_mock_node("127.0.0.1:7002", "127.0.0.1", 7002)
+
+        pubsubs_by_node = {node1.name: pubsub1, node2.name: pubsub2, node3.name: pubsub3}
+        cluster, _ = self._create_mock_cluster([node1, node2], pubsubs_by_node)
+        notifications = AsyncClusterKeyspaceNotifications(cluster)
+
+        async def mock_ensure(node):
+            notifications._node_pubsubs[node.name] = pubsubs_by_node[node.name]
+            return pubsubs_by_node[node.name]
+
+        notifications._ensure_node_pubsub = mock_ensure
+        await notifications.subscribe(KeyspaceChannel("mykey"))
+
+        await notifications._cleanup_node(node2.name)
+        refresh_started = asyncio.Event()
+        allow_refresh_finish = asyncio.Event()
+
+        async def slow_initialize():
+            refresh_started.set()
+            await allow_refresh_finish.wait()
+
+        cluster.nodes_manager.initialize = AsyncMock(side_effect=slow_initialize)
+        cluster.nodes_manager.default_node = node3
+        cluster.commands_parser = Mock(commands={"GET": {}}, node=node2)
+        cluster.get_primaries.return_value = [node1, node3]
+        notifications._last_topology_check = 0.0
+
+        assert await notifications.get_message(timeout=0.0) is None
+        first_task = notifications._refresh_task
+        assert first_task is not None
+        assert not first_task.done()
+
+        await asyncio.wait_for(refresh_started.wait(), timeout=1.0)
+
+        assert await notifications.get_message(timeout=0.0) is None
+        assert notifications._refresh_task is first_task
+
+        allow_refresh_finish.set()
+        await asyncio.wait_for(first_task, timeout=2.0)
+
+        assert cluster.nodes_manager.initialize.await_count == 1
+        assert cluster.commands_parser.node is node3
+        assert node3.name in notifications._node_pubsubs
+        pubsub3.subscribe.assert_called_once()
+
+        pubsub3.get_message.return_value = {
+            "type": "message",
+            "channel": b"__keyspace@0__:mykey",
+            "data": b"set",
+            "pattern": None,
+        }
+        notification = await notifications.get_message(timeout=0.0)
+        assert notification is not None
+        assert notification.key == "mykey"
+        assert notification.event_type == EventType.SET
 
         await notifications.aclose()
 
@@ -806,10 +864,6 @@ class TestAsyncClusterKeyspaceNotificationsMocked:
         }
         notifications._last_topology_check = 0.0
         notifications._topology_check_interval = 1.0
-
-        assert await notifications.get_message(timeout=0.0) is None
-        assert sleeps == []
-        cluster.nodes_manager.initialize.assert_not_awaited()
 
         notification = await notifications.get_message(timeout=3.0)
         assert sleeps == [1.0]
