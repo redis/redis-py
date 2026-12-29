@@ -1764,6 +1764,41 @@ class TestTopologyRefreshPacing:
         init.assert_awaited_once()
 
     @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    @pytest.mark.parametrize("retries", [0, 1])
+    async def test_slot_missing_from_the_slot_map_refreshes_the_topology(
+        self, retries
+    ) -> None:
+        """
+        A command whose slot is missing from the slot map is sent to no node, so
+        no MOVED corrects the map. It asks for a refresh, which its retry runs, or
+        the next command when it has no retries.
+        """
+        r = await get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), retries)
+        )
+        nm = r.nodes_manager
+        nm._last_refresh_at = nm._refresh_due_at = None
+        slot = r.keyslot("foo")
+        slot_nodes = nm.slots_cache.pop(slot)
+
+        async def initialize(self, **kwargs):
+            self.slots_cache[slot] = slot_nodes
+
+        with (
+            mock.patch.object(RedisCluster, "_execute_command", return_value=b"bar"),
+            mock.patch.object(
+                NodesManager, "initialize", autospec=True, side_effect=initialize
+            ) as init,
+        ):
+            if retries == 0:
+                with pytest.raises(SlotNotCoveredError):
+                    await r.get("foo")
+            assert await r.get("foo") == b"bar"
+
+        init.assert_awaited_once()
+
+    @pytest.mark.fixed_client
     async def test_failed_refresh_is_not_repeated_by_queued_tasks(self) -> None:
         """
         Tasks that queue behind a refresh that fails do not each run their own:
