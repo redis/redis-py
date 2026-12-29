@@ -38,6 +38,7 @@ from redis.commands.search.query import GeoFilter, NumericFilter, Query, SortbyF
 from redis.commands.search.result import Result
 from redis.commands.search.suggestion import Suggestion
 from redis.utils import safe_str, str_if_bytes
+from tests.test_search import _assert_ft_info_matches_resp2
 from tests.conftest import (
     expects_resp2_shape,
     expects_resp3_shape,
@@ -4961,17 +4962,33 @@ async def _queue_parsed_commands(ft):
 
 @pytest.mark.redismod
 @pytest.mark.fixed_client
-async def test_async_info_default_client_matches_resp2_shape(stack_url):
+@pytest.mark.parametrize("decode_responses", [True, False])
+async def test_async_info_default_client_matches_resp2_shape(
+    stack_url, decode_responses
+):
     # Live check: the default asyncio client (RESP3 wire, legacy responses)
     # must return the same FT.INFO shape as protocol=2. See issue #4806.
     # Pin the client options so CLI --protocol / --legacy-responses cannot
     # change the scenario.
     r2 = redis.Redis.from_url(
-        stack_url, protocol=2, decode_responses=True, legacy_responses=True
+        stack_url,
+        protocol=2,
+        decode_responses=decode_responses,
+        legacy_responses=True,
     )
-    rd = redis.Redis.from_url(stack_url, decode_responses=True, legacy_responses=True)
+    rd = redis.Redis.from_url(
+        stack_url, decode_responses=decode_responses, legacy_responses=True
+    )
     r3 = redis.Redis.from_url(
-        stack_url, protocol=3, decode_responses=True, legacy_responses=True
+        stack_url,
+        protocol=3,
+        decode_responses=decode_responses,
+        legacy_responses=True,
+    )
+    nested = (
+        (lambda value: value.encode())
+        if not decode_responses
+        else (lambda value: value)
     )
     try:
         await rd.flushdb()
@@ -4979,20 +4996,29 @@ async def test_async_info_default_client_matches_resp2_shape(stack_url):
             [TextField("title", weight=2.0), TagField("tag")],
             definition=IndexDefinition(prefix=["doc:"]),
         )
+        await rd.hset("doc:1", mapping={"title": "hello world", "tag": "a"})
+        await rd.hset("doc:2", mapping={"title": "another document", "tag": "b"})
         info2 = await r2.ft("idx").info()
         infod = await rd.ft("idx").info()
         info3 = await r3.ft("idx").info()
-        for volatile in ("number_of_uses",):
+        for volatile in ("number_of_uses", "number_of_admin_ops"):
             info2.pop(volatile, None)
             infod.pop(volatile, None)
-        assert infod == info2
-        assert infod["index_definition"][3] == ["doc:"]
+        _assert_ft_info_matches_resp2(infod, info2)
+        assert infod["index_definition"][3] == [nested("doc:")]
         assert infod["Index Errors"][1] == 0
         assert infod["percent_indexed"] == "1"
-        assert infod["attributes"][0][7] == "2"
-        # Explicit protocol=3 keeps the native RESP3 map.
-        assert isinstance(info3["index_definition"], dict)
-        assert info3["percent_indexed"] == 1.0
+        assert infod["attributes"][0][7] == nested("2")
+        assert int(infod["num_docs"]) == 2
+        assert float(infod["records_per_doc_avg"]) > 0
+        # Explicit protocol=3 keeps the native RESP3 map. With
+        # decode_responses=False those map keys stay bytes.
+        native_definition = info3.get(
+            "index_definition", info3.get(b"index_definition")
+        )
+        native_percent = info3.get("percent_indexed", info3.get(b"percent_indexed"))
+        assert isinstance(native_definition, dict)
+        assert native_percent == 1.0
     finally:
         await r2.aclose()
         await rd.aclose()

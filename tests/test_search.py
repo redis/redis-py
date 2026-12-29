@@ -69,6 +69,33 @@ TITLES_CSV = os.path.abspath(
 )
 
 
+def _assert_ft_info_matches_resp2(actual, expected):
+    """Compare FT.INFO replies from the default client and protocol=2.
+
+    Types and structure must match exactly. Redis formats RESP2 doubles
+    with fpconv, while the client rebuilds those strings from the RESP3
+    IEEE value, so two shortest round-trip spellings of the same double
+    are treated as equal.
+    """
+    assert type(actual) is type(expected)
+    if isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            _assert_ft_info_matches_resp2(actual[key], expected[key])
+        return
+    if isinstance(expected, list):
+        assert len(actual) == len(expected)
+        for left, right in zip(actual, expected):
+            _assert_ft_info_matches_resp2(left, right)
+        return
+    if actual == expected:
+        return
+    try:
+        assert float(actual) == float(expected)
+    except (TypeError, ValueError):
+        assert actual == expected
+
+
 def _assert_search_result(client, result, expected_doc_ids):
     """
     Make sure the result of a geo search is as expected, taking into account the RESP
@@ -3852,127 +3879,138 @@ class TestDifferentFieldTypesSearch(SearchTestsBase):
             "flags": ["CASESENSITIVE", "SORTABLE", "UNF"],
         }  # fmt: skip
 
-    @pytest.mark.fixed_client
-    def test_parse_info_resp3_to_legacy_matches_resp2_shape(self):
-        # Hand-built RESP3 FT.INFO reply. The default client uses this
-        # parser so the Python shape matches protocol=2 (issue #4806).
-        resp3 = {
-            b"index_name": b"idx",
-            b"index_options": [],
-            b"index_definition": {
-                b"key_type": b"HASH",
-                b"prefixes": [b"doc:"],
-                b"default_score": 1.0,
-                b"indexes_all": b"false",
+    def _resp3_info_fixture(self, as_bytes):
+        def text(value):
+            return value.encode() if as_bytes else value
+
+        return {
+            text("index_name"): text("idx"),
+            text("index_options"): [],
+            text("index_definition"): {
+                text("key_type"): text("HASH"),
+                text("prefixes"): [text("doc:")],
+                text("default_score"): 1.0,
+                text("indexes_all"): text("false"),
             },
-            b"attributes": [
+            text("attributes"): [
                 {
-                    b"identifier": b"title",
-                    b"attribute": b"title",
-                    b"type": b"TEXT",
-                    b"WEIGHT": 2.0,
-                    b"flags": [],
+                    text("identifier"): text("title"),
+                    text("attribute"): text("title"),
+                    text("type"): text("TEXT"),
+                    text("WEIGHT"): 2.0,
+                    text("flags"): [],
                 }
             ],
-            b"inverted_sz_mb": 0.0,
-            b"percent_indexed": 1.0,
-            b"records_per_doc_avg": float("nan"),
-            b"gc_stats": {
-                b"bytes_collected": 0.0,
-                b"average_cycle_time_ms": float("nan"),
+            text("inverted_sz_mb"): 0.0,
+            text("percent_indexed"): 1.0,
+            text("records_per_doc_avg"): float("nan"),
+            text("gc_stats"): {
+                text("bytes_collected"): 0.0,
+                text("average_cycle_time_ms"): float("nan"),
             },
-            b"cursor_stats": {
-                b"global_idle": 0,
-                b"index_capacity": 128,
+            text("cursor_stats"): {
+                text("global_idle"): 0,
+                text("index_capacity"): 128,
             },
-            b"dialect_stats": {
-                b"dialect_1": 0,
-                b"dialect_2": 0,
+            text("dialect_stats"): {
+                text("dialect_1"): 0,
+                text("dialect_2"): 0,
             },
-            b"Index Errors": {
-                b"indexing failures": 0,
-                b"last indexing error": b"N/A",
-                b"last indexing error key": b"N/A",
-                b"background indexing status": b"OK",
+            text("Index Errors"): {
+                text("indexing failures"): 0,
+                text("last indexing error"): text("N/A"),
+                text("last indexing error key"): text("N/A"),
+                text("background indexing status"): text("OK"),
             },
-            b"field statistics": [
+            text("field statistics"): [
                 {
-                    b"identifier": b"title",
-                    b"attribute": b"title",
-                    b"Index Errors": {
-                        b"indexing failures": 0,
-                        b"last indexing error": b"N/A",
-                        b"last indexing error key": b"N/A",
+                    text("identifier"): text("title"),
+                    text("attribute"): text("title"),
+                    text("Index Errors"): {
+                        text("indexing failures"): 0,
+                        text("last indexing error"): text("N/A"),
+                        text("last indexing error key"): text("N/A"),
                     },
                 }
             ],
         }
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize("as_bytes", [False, True])
+    def test_parse_info_resp3_to_legacy_matches_resp2_shape(self, as_bytes):
+        # Hand-built RESP3 FT.INFO reply. The default client uses this
+        # parser so the Python shape matches protocol=2 (issue #4806).
+        # Nested bulk strings stay bytes when the payload is undecoded.
+        resp3 = self._resp3_info_fixture(as_bytes)
+        text = (lambda value: value.encode()) if as_bytes else (lambda value: value)
         info = SearchCommands()._parse_info_resp3_to_legacy(resp3)
+        assert info["index_name"] == "idx"
         assert info["index_definition"] == [
-            "key_type",
-            "HASH",
-            "prefixes",
-            ["doc:"],
-            "default_score",
-            "1",
-            "indexes_all",
-            "false",
+            text("key_type"),
+            text("HASH"),
+            text("prefixes"),
+            [text("doc:")],
+            text("default_score"),
+            text("1"),
+            text("indexes_all"),
+            text("false"),
         ]
         assert info["Index Errors"] == [
-            "indexing failures",
+            text("indexing failures"),
             0,
-            "last indexing error",
-            "N/A",
-            "last indexing error key",
-            "N/A",
-            "background indexing status",
-            "OK",
+            text("last indexing error"),
+            text("N/A"),
+            text("last indexing error key"),
+            text("N/A"),
+            text("background indexing status"),
+            text("OK"),
         ]
         assert info["dialect_stats"] == [
-            "dialect_1",
+            text("dialect_1"),
             0,
-            "dialect_2",
+            text("dialect_2"),
             0,
         ]
         assert info["cursor_stats"] == [
-            "global_idle",
+            text("global_idle"),
             0,
-            "index_capacity",
+            text("index_capacity"),
             128,
         ]
         assert info["gc_stats"] == [
-            "bytes_collected",
-            "0",
-            "average_cycle_time_ms",
-            "nan",
+            text("bytes_collected"),
+            text("0"),
+            text("average_cycle_time_ms"),
+            text("nan"),
         ]
+        # Top-level doubles are decoded even when nested values stay bytes.
         assert info["percent_indexed"] == "1"
         assert info["inverted_sz_mb"] == "0"
         assert info["records_per_doc_avg"] == "nan"
         assert info["attributes"][0] == [
-            "identifier",
-            "title",
-            "attribute",
-            "title",
-            "type",
-            "TEXT",
-            "WEIGHT",
-            "2",
+            text("identifier"),
+            text("title"),
+            text("attribute"),
+            text("title"),
+            text("type"),
+            text("TEXT"),
+            text("WEIGHT"),
+            text("2"),
         ]
         assert info["field statistics"] == [
             [
-                "identifier",
-                "title",
-                "attribute",
-                "title",
-                "Index Errors",
+                text("identifier"),
+                text("title"),
+                text("attribute"),
+                text("title"),
+                text("Index Errors"),
                 [
-                    "indexing failures",
+                    text("indexing failures"),
                     0,
-                    "last indexing error",
-                    "N/A",
-                    "last indexing error key",
-                    "N/A",
+                    text("last indexing error"),
+                    text("N/A"),
+                    text("last indexing error key"),
+                    text("N/A"),
                 ],
             ]
         ]
@@ -3983,18 +4021,30 @@ class TestDifferentFieldTypesSearch(SearchTestsBase):
 
     @pytest.mark.redismod
     @pytest.mark.fixed_client
-    def test_info_default_client_matches_resp2_shape(self, stack_url):
+    @pytest.mark.parametrize("decode_responses", [True, False])
+    def test_info_default_client_matches_resp2_shape(self, stack_url, decode_responses):
         # Live check: Redis() (RESP3 wire, legacy responses) must return
         # the same FT.INFO shape as protocol=2. Pin the client options so
         # CLI --protocol / --legacy-responses cannot change the scenario.
         r2 = redis.Redis.from_url(
-            stack_url, protocol=2, decode_responses=True, legacy_responses=True
+            stack_url,
+            protocol=2,
+            decode_responses=decode_responses,
+            legacy_responses=True,
         )
         rd = redis.Redis.from_url(
-            stack_url, decode_responses=True, legacy_responses=True
+            stack_url, decode_responses=decode_responses, legacy_responses=True
         )
         r3 = redis.Redis.from_url(
-            stack_url, protocol=3, decode_responses=True, legacy_responses=True
+            stack_url,
+            protocol=3,
+            decode_responses=decode_responses,
+            legacy_responses=True,
+        )
+        nested = (
+            (lambda value: value.encode())
+            if not decode_responses
+            else (lambda value: value)
         )
         try:
             rd.flushdb()
@@ -4002,20 +4052,29 @@ class TestDifferentFieldTypesSearch(SearchTestsBase):
                 [TextField("title", weight=2.0), TagField("tag")],
                 definition=IndexDefinition(prefix=["doc:"]),
             )
+            rd.hset("doc:1", mapping={"title": "hello world", "tag": "a"})
+            rd.hset("doc:2", mapping={"title": "another document", "tag": "b"})
             info2 = r2.ft("idx").info()
             infod = rd.ft("idx").info()
             info3 = r3.ft("idx").info()
-            for volatile in ("number_of_uses",):
+            for volatile in ("number_of_uses", "number_of_admin_ops"):
                 info2.pop(volatile, None)
                 infod.pop(volatile, None)
-            assert infod == info2
-            assert infod["index_definition"][3] == ["doc:"]
+            _assert_ft_info_matches_resp2(infod, info2)
+            assert infod["index_definition"][3] == [nested("doc:")]
             assert infod["Index Errors"][1] == 0
             assert infod["percent_indexed"] == "1"
-            assert infod["attributes"][0][7] == "2"
-            # Explicit protocol=3 keeps the native RESP3 map.
-            assert isinstance(info3["index_definition"], dict)
-            assert info3["percent_indexed"] == 1.0
+            assert infod["attributes"][0][7] == nested("2")
+            assert int(infod["num_docs"]) == 2
+            assert float(infod["records_per_doc_avg"]) > 0
+            # Explicit protocol=3 keeps the native RESP3 map. With
+            # decode_responses=False those map keys stay bytes.
+            native_definition = info3.get(
+                "index_definition", info3.get(b"index_definition")
+            )
+            native_percent = info3.get("percent_indexed", info3.get(b"percent_indexed"))
+            assert isinstance(native_definition, dict)
+            assert native_percent == 1.0
         finally:
             r2.close()
             rd.close()

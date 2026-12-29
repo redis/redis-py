@@ -973,16 +973,44 @@ class SearchCommands:
         return self._to_string_recursive(res)
 
     @staticmethod
-    def _resp3_info_scalar_to_legacy(value):
-        """RESP2 has no double type, so FT.INFO doubles arrive as bulk
-        strings (``\"1\"``, ``\"nan\"``). Convert RESP3 floats back to that
-        text.
+    def _info_payload_uses_bytes(value):
+        """Return True when nested FT.INFO bulk strings arrived as bytes.
+
+        ``decode_responses=False`` leaves those nested values as bytes on
+        both RESP2 and RESP3. Top-level FT.INFO keys and scalars are still
+        decoded by ``_parse_info``, so this check looks through the whole
+        payload rather than only the top-level map.
+        """
+        if isinstance(value, bytes):
+            return True
+        if isinstance(value, dict):
+            return any(
+                isinstance(key, bytes) or SearchCommands._info_payload_uses_bytes(item)
+                for key, item in value.items()
+            )
+        if isinstance(value, list):
+            return any(SearchCommands._info_payload_uses_bytes(item) for item in value)
+        return False
+
+    @staticmethod
+    def _resp3_info_text(value, as_bytes):
+        """Render a RESP3 FT.INFO string or double as RESP2 bulk-string text.
+
+        Nested values stay ``bytes`` when ``as_bytes`` is true, matching
+        protocol=2 with ``decode_responses=False``.
         """
         if isinstance(value, float):
-            return _redis_double_to_string(value)
+            text = _redis_double_to_string(value)
+            return text.encode() if as_bytes else text
+        if as_bytes:
+            if isinstance(value, str):
+                return value.encode()
+            return value
+        if isinstance(value, bytes):
+            return str_if_bytes(value)
         return value
 
-    def _resp3_info_value_to_legacy(self, value):
+    def _resp3_info_value_to_legacy(self, value, nested_bytes):
         """Convert a nested RESP3 FT.INFO value into the RESP2 shape.
 
         Maps become flat ``[key, value, ...]`` lists. Lists keep their
@@ -993,52 +1021,72 @@ class SearchCommands:
         if isinstance(value, dict):
             flat = []
             for key, item in value.items():
-                flat.append(key)
-                flat.append(self._resp3_info_value_to_legacy(item))
+                flat.append(self._resp3_info_text(key, nested_bytes))
+                flat.append(self._resp3_info_value_to_legacy(item, nested_bytes))
             return flat
         if isinstance(value, list):
-            return [self._resp3_info_value_to_legacy(item) for item in value]
-        return self._resp3_info_scalar_to_legacy(value)
+            return [
+                self._resp3_info_value_to_legacy(item, nested_bytes) for item in value
+            ]
+        return self._resp3_info_text(value, nested_bytes)
 
     @staticmethod
-    def _flatten_info_attribute(attr_dict):
+    def _flatten_info_attribute(attr_dict, nested_bytes):
         """Convert a RESP3-style attribute dict back into the RESP2 flat
         list (key-value pairs followed by bare flag tokens).
         """
         flat = []
-        flags = attr_dict.get("flags") or []
+        flags = attr_dict.get("flags")
+        if flags is None:
+            flags = attr_dict.get(b"flags") or []
         for k, v in attr_dict.items():
-            if k == "flags":
+            if str_if_bytes(k) == "flags":
                 continue
-            flat.append(k)
+            flat.append(SearchCommands._resp3_info_text(k, nested_bytes))
             if isinstance(v, list):
                 flat.append(
-                    [SearchCommands._resp3_info_scalar_to_legacy(item) for item in v]
+                    [SearchCommands._resp3_info_text(item, nested_bytes) for item in v]
                 )
             else:
-                flat.append(SearchCommands._resp3_info_scalar_to_legacy(v))
-        flat.extend(flags)
+                flat.append(SearchCommands._resp3_info_text(v, nested_bytes))
+        flat.extend(
+            SearchCommands._resp3_info_text(flag, nested_bytes) for flag in flags
+        )
         return flat
 
     def _parse_info_resp3_to_legacy(self, res, **kwargs):
         """Parse RESP3 FT.INFO into the legacy RESP2 flat shape so
         ``legacy_responses=True`` on a RESP3 wire matches RESP2 output.
+
+        Top-level keys and scalar bulk strings are decoded, matching
+        ``_parse_info``. Nested values keep ``bytes`` when the payload
+        arrived undecoded.
         """
-        info = self._to_string_recursive(res)
-        attrs = info.get("attributes")
-        if isinstance(attrs, list):
-            info["attributes"] = [
-                self._flatten_info_attribute(attr) if isinstance(attr, dict) else attr
-                for attr in attrs
-            ]
-        return {
-            key: (
-                value
-                if key == "attributes"
-                else self._resp3_info_value_to_legacy(value)
-            )
-            for key, value in info.items()
-        }
+        nested_bytes = self._info_payload_uses_bytes(res)
+        info = {}
+        for key, value in res.items():
+            key = str_if_bytes(key)
+            if key == "attributes":
+                if isinstance(value, list):
+                    info[key] = [
+                        self._flatten_info_attribute(attr, nested_bytes)
+                        if isinstance(attr, dict)
+                        else attr
+                        for attr in value
+                    ]
+                else:
+                    info[key] = value
+            elif isinstance(value, (dict, list)):
+                info[key] = self._resp3_info_value_to_legacy(value, nested_bytes)
+            elif isinstance(value, float):
+                # ``_parse_info`` decodes every top-level bulk string, so a
+                # RESP2 double is ``str`` even when decode_responses=False.
+                info[key] = _redis_double_to_string(value)
+            elif isinstance(value, bytes):
+                info[key] = str_if_bytes(value)
+            else:
+                info[key] = value
+        return info
 
     def _parse_config_get_resp3(self, res, **kwargs):
         """Parse RESP3 FT.CONFIG GET response, normalising bytes to strings."""
