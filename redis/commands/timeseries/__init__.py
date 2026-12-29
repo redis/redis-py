@@ -4,6 +4,12 @@ import redis
 from redis._parsers.helpers import bool_ok
 
 from ...asyncio.client import Pipeline as AsyncioPipeline
+from ...asyncio.cluster import (
+    ClusterPipeline as AsyncioClusterPipeline,
+)
+from ...asyncio.cluster import (
+    RedisCluster as AsyncRedisCluster,
+)
 from ..helpers import (
     apply_module_callbacks,
     get_legacy_responses,
@@ -179,6 +185,10 @@ class AsyncPipeline(TimeSeriesCommands, AsyncioPipeline):
     """Asyncio pipeline for the module."""
 
 
+class AsyncClusterPipeline(TimeSeriesCommands, AsyncioClusterPipeline):
+    """Asyncio cluster pipeline for the module."""
+
+
 class TimeSeries(_TimeSeriesBase):
     _is_async_client: Literal[False] = False
 
@@ -189,11 +199,21 @@ class AsyncTimeSeries(_TimeSeriesBase):
     def pipeline(self, transaction=True, shard_hint=None):
         """Creates an asyncio pipeline for the TimeSeries module, that can be
         used for executing TimeSeries commands and core commands.
+
+        Standalone clients default to a transactional pipeline. Cluster
+        clients ignore ``transaction`` and return a non-transactional
+        cluster pipeline, matching the sync TimeSeries cluster helper.
         """
-        p = AsyncPipeline(
-            connection_pool=self.client.connection_pool,
-            response_callbacks=self._MODULE_CALLBACKS,
-            transaction=transaction,
-            shard_hint=shard_hint,
-        )
+        if isinstance(self.client, AsyncRedisCluster):
+            # Sync TimeSeries cluster pipelines omit ``transaction``, so
+            # ClusterPipeline stays non-transactional even when the caller
+            # passes ``transaction=True``. Ignore it here the same way.
+            p = AsyncClusterPipeline(self.client)
+        else:
+            p = AsyncPipeline(
+                connection_pool=self.client.connection_pool,
+                response_callbacks=self._MODULE_CALLBACKS,
+                transaction=transaction,
+                shard_hint=shard_hint,
+            )
         return p
