@@ -922,13 +922,23 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
                     # Refresh before returning if any node had an error,
                     # so the next poll cycle has fresh state.
                     if had_error:
-                        await self._refresh_subscriptions_on_error()
+                        await self._refresh_on_poll_error()
                     return notification
 
         # Refresh after polling all nodes if any had errors
         if had_error:
-            await self._refresh_subscriptions_on_error()
+            await self._refresh_on_poll_error()
         return None
+
+    async def _refresh_on_poll_error(self) -> None:
+        """Refresh after a non-blocking poll error unless a refresh is already active."""
+        if (
+            self._refresh_in_progress
+            or (self._refresh_task is not None and not self._refresh_task.done())
+            or self._refresh_lock.locked()
+        ):
+            return
+        await self._refresh_subscriptions_on_error()
 
     async def listen(self) -> AsyncIterator[KeyNotification]:
         """

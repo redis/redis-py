@@ -2096,13 +2096,24 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
                     # Refresh before returning if any node had an error,
                     # so the next poll cycle has fresh state.
                     if had_error:
-                        self._refresh_subscriptions_on_error()
+                        self._refresh_on_poll_error()
                     return notification
 
         # Refresh after polling all nodes if any had errors
         if had_error:
-            self._refresh_subscriptions_on_error()
+            self._refresh_on_poll_error()
         return None
+
+    def _refresh_on_poll_error(self) -> None:
+        """Refresh after a non-blocking poll error unless a refresh is already active."""
+        with self._refresh_state_lock:
+            if self._refresh_in_progress or (
+                self._refresh_thread is not None and self._refresh_thread.is_alive()
+            ):
+                return
+        if self._refresh_lock.locked():
+            return
+        self._refresh_subscriptions_on_error()
 
     def listen(self):
         """

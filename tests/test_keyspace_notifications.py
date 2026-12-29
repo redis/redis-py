@@ -897,6 +897,31 @@ class TestClusterKeyspaceNotificationsMocked:
 
         notifications.close()
 
+    def test_get_message_timeout_zero_skips_error_refresh_while_refresh_active(self):
+        """Ensure timeout=0.0 poll errors do not block on an in-progress refresh."""
+        node1, pubsub1 = self._create_mock_node(
+            "127.0.0.1:7000", "127.0.0.1", 7000, "primary"
+        )
+        node2, pubsub2 = self._create_mock_node(
+            "127.0.0.1:7001", "127.0.0.1", 7001, "primary"
+        )
+        cluster = self._create_mock_cluster([node1, node2])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        pubsub1.get_message.side_effect = ConnectionError("closed during refresh")
+        pubsub2.get_message.return_value = None
+        notifications._refresh_in_progress = True
+
+        with patch.object(
+            notifications, "_refresh_subscriptions_on_error"
+        ) as mock_refresh:
+            assert notifications.get_message(timeout=0.0) is None
+            mock_refresh.assert_not_called()
+
+        notifications._refresh_in_progress = False
+        notifications.close()
+
     def test_get_message_rechecks_empty_subscriptions_before_timeout(self, monkeypatch):
         """Ensure empty _node_pubsubs retries at topology-check intervals before deadline."""
         node1, pubsub1 = self._create_mock_node(
