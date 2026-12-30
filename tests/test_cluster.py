@@ -25,6 +25,7 @@ from redis.backoff import (
     ExponentialWithJitterBackoff,
     NoBackoff,
 )
+from redis.client import EMPTY_RESPONSE
 from redis.cluster import (
     _REPLICAS_ONLY_STRATEGIES,
     _RESPONSE_POLICY_CALLBACKS,
@@ -37,6 +38,7 @@ from redis.cluster import (
     ExecutionStrategy,
     LoadBalancingStrategy,
     NodesManager,
+    PipelineCommand,
     RedisCluster,
     _can_be_resent_after_failover,
     _should_request_refresh,
@@ -11405,3 +11407,88 @@ class TestClusterOnConnectAuthError:
 
         assert conn._sock is None
         user_on_connect.assert_not_called()
+
+
+@pytest.mark.fixed_client
+class TestClusterTransactionEmptyResponseAndErrors:
+    """
+    Cluster transactions must keep EMPTY_RESPONSE placeholders separate from
+    parse/redirect errors, matching standalone MULTI/EXEC pipelines (#4751).
+    """
+
+    @staticmethod
+    def _run_transaction(stack, side_effects, raise_on_error=True):
+        rc = get_mocked_redis_client(host=default_host, port=default_port)
+        pipe = rc.pipeline(transaction=True)
+        strategy = pipe._execution_strategy
+        strategy._pipeline_slots = {0}
+        strategy._command_queue = stack
+        connection = Mock(spec=Connection)
+        connection.host, connection.port, connection.db = default_host, default_port, 0
+        connection._resp2_fallback = False
+        connection.pack_commands.return_value = [b"packed"]
+        strategy._transaction_connection = connection
+        node = Mock()
+        node.parse_response.side_effect = side_effects
+        with patch.object(
+            type(strategy),
+            "_get_client_and_connection_for_transaction",
+            return_value=(node, connection),
+        ):
+            return strategy._execute_transaction(stack, raise_on_error=raise_on_error)
+
+    def test_parse_error_raised_after_empty_response(self):
+        stack = [
+            PipelineCommand(("MGET",), {EMPTY_RESPONSE: []}, position=0),
+            PipelineCommand(("ZREM", "b"), {}, position=1),
+            PipelineCommand(("SET", "b", "2"), {}, position=2),
+        ]
+        side_effects = [
+            b"OK",
+            ResponseError("wrong number of arguments"),
+            b"QUEUED",
+            ExecAbortError("Transaction discarded"),
+        ]
+        with pytest.raises(ResponseError) as ex:
+            self._run_transaction(stack, side_effects)
+
+        assert str(ex.value).startswith(
+            "Command # 2 (ZREM b) of pipeline caused error: "
+        )
+
+    def test_queue_error_inserted_when_exec_returns_list(self):
+        stack = [
+            PipelineCommand(("MGET",), {EMPTY_RESPONSE: []}, position=0),
+            PipelineCommand(("ZREM", "b"), {}, position=1),
+            PipelineCommand(("SET", "b", "2"), {}, position=2),
+        ]
+        side_effects = [
+            b"OK",
+            ResponseError("wrong number of arguments"),
+            b"QUEUED",
+            [b"OK"],
+        ]
+        with pytest.raises(ResponseError, match="wrong number of arguments"):
+            self._run_transaction(stack, side_effects)
+
+    def test_empty_response_with_raise_on_error_false_returns_exec_errors(self):
+        exec_err = ResponseError("WRONGTYPE")
+        stack = [
+            PipelineCommand(("MGET",), {EMPTY_RESPONSE: []}, position=0),
+            PipelineCommand(("INCR", "strkey"), {}, position=1),
+        ]
+        side_effects = [b"OK", b"QUEUED", [exec_err]]
+        result = self._run_transaction(stack, side_effects, raise_on_error=False)
+        assert result == [[], exec_err]
+
+    def test_multi_error_not_masked_by_exec_error(self):
+        stack = [
+            PipelineCommand(("INCR", "strkey"), {}, position=0),
+        ]
+        side_effects = [
+            ResponseError("MULTI failed"),
+            b"QUEUED",
+            [ResponseError("WRONGTYPE")],
+        ]
+        with pytest.raises(ResponseError, match="MULTI failed"):
+            self._run_transaction(stack, side_effects, raise_on_error=False)

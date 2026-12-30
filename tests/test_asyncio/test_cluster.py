@@ -55,6 +55,7 @@ from redis.backoff import (
     ExponentialWithJitterBackoff,
     NoBackoff,
 )
+from redis.client import EMPTY_RESPONSE
 from redis.cluster import (
     _REPLICAS_ONLY_STRATEGIES,
     PIPELINE_BLOCKED_COMMANDS,
@@ -14573,3 +14574,102 @@ class TestClusterOnConnectAuthError:
         conn.on_connect_check_health.assert_awaited_once()
         assert conn._writer is writer
         assert conn._needs_auth
+
+
+@pytest.mark.fixed_client
+class TestAsyncClusterTransactionEmptyResponseAndErrors:
+    """
+    Async cluster transactions must keep EMPTY_RESPONSE placeholders separate
+    from parse/redirect errors, matching standalone MULTI/EXEC pipelines (#4751).
+    """
+
+    @staticmethod
+    async def _run_transaction(stack, side_effects, raise_on_error=True):
+        r = await get_mocked_redis_client(host=default_host, port=default_port)
+        try:
+            pipe = r.pipeline(transaction=True)
+            strategy = pipe._execution_strategy
+            strategy._pipeline_slots = {0}
+            strategy._command_queue = stack
+            connection = mock.MagicMock(spec=Connection)
+            connection.should_reconnect.return_value = False
+            connection.host, connection.port, connection.db = (
+                default_host,
+                default_port,
+                0,
+            )
+            connection._resp2_fallback = False
+            connection.pack_commands.return_value = [b"packed"]
+            connection.send_packed_command = mock.AsyncMock()
+            strategy._transaction_connection = connection
+            node = r.get_node(host=default_host, port=7000)
+            parse_response = mock.AsyncMock(side_effect=side_effects)
+            with (
+                mock.patch.object(
+                    type(strategy),
+                    "_get_client_and_connection_for_transaction",
+                    return_value=(node, connection),
+                ),
+                mock.patch.object(ClusterNode, "parse_response", new=parse_response),
+            ):
+                return await strategy._execute_transaction(
+                    stack, raise_on_error=raise_on_error
+                )
+        finally:
+            await r.aclose()
+
+    async def test_parse_error_raised_after_empty_response(self):
+        stack = [
+            PipelineCommand(0, "MGET", **{EMPTY_RESPONSE: []}),
+            PipelineCommand(1, "ZREM", "b"),
+            PipelineCommand(2, "SET", "b", "2"),
+        ]
+        side_effects = [
+            b"OK",
+            ResponseError("wrong number of arguments"),
+            b"QUEUED",
+            ExecAbortError("Transaction discarded"),
+        ]
+        with pytest.raises(ResponseError) as ex:
+            await self._run_transaction(stack, side_effects)
+
+        assert str(ex.value).startswith(
+            "Command # 2 (ZREM b) of pipeline caused error: "
+        )
+
+    async def test_queue_error_inserted_when_exec_returns_list(self):
+        stack = [
+            PipelineCommand(0, "MGET", **{EMPTY_RESPONSE: []}),
+            PipelineCommand(1, "ZREM", "b"),
+            PipelineCommand(2, "SET", "b", "2"),
+        ]
+        side_effects = [
+            b"OK",
+            ResponseError("wrong number of arguments"),
+            b"QUEUED",
+            [b"OK"],
+        ]
+        with pytest.raises(ResponseError, match="wrong number of arguments"):
+            await self._run_transaction(stack, side_effects)
+
+    async def test_empty_response_with_raise_on_error_false_returns_exec_errors(self):
+        exec_err = ResponseError("WRONGTYPE")
+        stack = [
+            PipelineCommand(0, "MGET", **{EMPTY_RESPONSE: []}),
+            PipelineCommand(1, "INCR", "strkey"),
+        ]
+        side_effects = [b"OK", b"QUEUED", [exec_err]]
+        result = await self._run_transaction(stack, side_effects, raise_on_error=False)
+        assert result == [[], exec_err]
+
+    async def test_multi_error_not_masked_by_exec_error(self):
+        stack = [
+            PipelineCommand(0, "INCR", "strkey"),
+        ]
+        side_effects = [
+            ResponseError("MULTI failed"),
+            b"QUEUED",
+            [ResponseError("WRONGTYPE")],
+        ]
+        with pytest.raises(ResponseError, match="MULTI failed"):
+            await self._run_transaction(stack, side_effects, raise_on_error=False)
