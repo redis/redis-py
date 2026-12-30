@@ -10,7 +10,7 @@ Getting Started
 ****************
 
 `redis-py <https://pypi.org/project/redis>`_ requires a running Redis server, and Python 3.7+. See the `Redis
-quickstart <https://redis.io/topics/quickstart>`_ for Redis installation instructions.
+quickstart <https://redis.io/docs/latest/operate/oss_and_stack/install/install-redis/>`_ for Redis installation instructions.
 
 redis-py can be installed using pip via ``pip install redis``.
 
