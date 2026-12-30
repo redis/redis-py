@@ -124,8 +124,9 @@ Retry behaviour in Redis Cluster is a little bit different from Standalone:
         on the same connection is intentionally unchanged. The server does not
         run them, and reading their replies fails with a connection error. The
         sync pipeline then sends all commands of that node again, one at a time,
-        the blocking command included. The asyncio pipeline gives them a
-        :class:`~.ConnectionError` result.
+        the blocking command included. Once one of them runs out of retries, the
+        ones that would go to the same node fail with its error. The asyncio
+        pipeline gives them a :class:`~.ConnectionError` result.
 
     * This argument is deprecated - it is used to initialize the number of retries for the retry object,
       only in the case when the ``retry`` object is not provided.

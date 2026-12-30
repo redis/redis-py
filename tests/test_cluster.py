@@ -7058,6 +7058,133 @@ class TestTopologyRefreshPacing:
         assert [c.args[0] for c in sleep.call_args_list] == [0.001]
 
     @pytest.mark.fixed_client
+    @pytest.mark.usefixtures("no_cluster_retry_delay")
+    def test_pipeline_uses_up_the_retries_on_a_node_that_does_not_answer_once(self):
+        """
+        The commands of a node that did not answer are sent again one at a time.
+        Once the first of them runs out of retries, the others fail with its
+        error instead of retrying the same node all over again.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 2)
+        )
+        down = rc.get_node_from_key("foo")
+        assert rc.get_node_from_key("bar") != down
+        resent = []
+
+        def get_connection(redis_node):
+            port = redis_node.get_connection_kwargs()["port"]
+            return Mock(
+                port=port, send_command=lambda *args, **kwargs: resent.append(args)
+            )
+
+        def parse_response(self, connection, command_name, **options):
+            if connection.port == down.port:
+                raise TimeoutError("no answer")
+            return b"value"
+
+        with (
+            patch("redis.cluster.get_connection", side_effect=get_connection),
+            patch.object(ConnectionPool, "release", autospec=True),
+            patch.object(Redis, "parse_response", parse_response),
+            patch.object(NodesManager, "initialize", autospec=True),
+        ):
+            pipe = rc.pipeline().get("foo").get("bar").get("1{foo}").get("2{foo}")
+            first, other_node, *rest = pipe.execute(raise_on_error=False)
+
+        assert isinstance(first, TimeoutError)
+        assert other_node == b"value"
+        assert rest == [first, first]
+        # The first attempt and the two retries
+        assert resent == [("GET", "foo")] * 3
+
+    @pytest.mark.fixed_client
+    def test_pipeline_resends_reads_that_rotate_through_the_nodes(self):
+        """
+        A read that is resent to the next node of the shard is not given up on
+        because another one ran out of retries on the node that does not answer.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host,
+            port=default_port,
+            retry=Retry(NoBackoff(), 0),
+            load_balancing_strategy=LoadBalancingStrategy.ROUND_ROBIN,
+        )
+        down = rc.get_node_from_key("foo", replica=True)
+
+        with self._node_not_answering(down):
+            pipe = rc.pipeline()
+            for _ in range(6):
+                pipe.get("foo")
+            result = pipe.execute(raise_on_error=False)
+
+        # The reads at 1, 3 and 5 went to the replica. Resent, they go to the
+        # primary, the replica and the primary.
+        assert isinstance(result.pop(3), TimeoutError)
+        assert result == [b"value"] * 5
+
+    @pytest.mark.fixed_client
+    @pytest.mark.parametrize(
+        "args, kwargs",
+        [
+            (("EVAL", "return 1", 0), {}),
+            (("ECHO", "hello"), {"target_nodes": RedisCluster.RANDOM}),
+        ],
+        ids=["script_without_keys", "random_node"],
+    )
+    def test_pipeline_resends_a_command_without_keys_to_another_node(
+        self, args, kwargs
+    ):
+        """
+        A command without keys is resent to a random primary, so it is not given
+        up on because a command with a key ran out of retries on its node.
+        """
+        rc = get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 0)
+        )
+        down = rc.get_node_from_key("foo")
+        up = rc.get_node_from_key("bar")
+        assert up != down
+
+        with (
+            self._node_not_answering(down),
+            patch.object(
+                RedisCluster, "get_keyless_target_node", side_effect=[down, up]
+            ),
+            # The slots of a script without keys
+            patch(
+                "redis.cluster.random.randrange",
+                side_effect=[rc.keyslot("foo"), rc.keyslot("bar")],
+            ),
+        ):
+            pipe = rc.pipeline().get("foo").execute_command(*args, **kwargs)
+            keyed_result, keyless_result = pipe.execute(raise_on_error=False)
+
+        assert isinstance(keyed_result, TimeoutError)
+        assert keyless_result == b"value"
+
+    @staticmethod
+    @contextmanager
+    def _node_not_answering(down):
+        """Every node but :down: answers each command with ``b"value"``."""
+
+        def get_connection(redis_node):
+            return Mock(port=redis_node.get_connection_kwargs()["port"])
+
+        def parse_response(self, connection, command_name, **options):
+            if connection.port == down.port:
+                raise TimeoutError("no answer")
+            return b"value"
+
+        with (
+            patch("redis.cluster.get_connection", side_effect=get_connection),
+            patch.object(ConnectionPool, "release", autospec=True),
+            patch.object(Redis, "parse_response", parse_response),
+            patch.object(NodesManager, "initialize", autospec=True),
+        ):
+            yield
+
+    @pytest.mark.fixed_client
     @pytest.mark.parametrize("error", [ClusterDownError("down"), SlotNotCoveredError()])
     def test_pipeline_waits_for_the_cluster_before_retrying_a_cluster_down_error(
         self, error
@@ -7485,6 +7612,28 @@ class TestPipelineNonNodeFailureErrors:
         assert checkout.call_count == 3
         initialize.assert_not_called()
         assert r.nodes_manager._refresh_requested is False
+
+    @pytest.mark.fixed_client
+    def test_pipeline_resends_every_command_after_an_external_auth_provider_error(
+        self,
+    ):
+        """
+        The provider can recover while the commands of a node are resent, so the
+        others are still sent after the first one failed with its error again.
+        """
+        r = get_mocked_redis_client(host=default_host, port=default_port)
+        error = ExternalAuthProviderError("problem with ENTRAID service")
+        # The three replies of the pipeline and the first command resent
+        replies = [error] * 4 + [b"value"] * 2
+        with (
+            patch("redis.cluster.get_connection"),
+            patch.object(ConnectionPool, "release", autospec=True),
+            patch.object(Redis, "parse_response", side_effect=replies),
+        ):
+            pipe = r.pipeline().get("foo").get("1{foo}").get("2{foo}")
+            result = pipe.execute(raise_on_error=False)
+
+        assert result == [error, b"value", b"value"]
 
     @pytest.mark.fixed_client
     @pytest.mark.parametrize("error", ERRORS, ids=IDS)
