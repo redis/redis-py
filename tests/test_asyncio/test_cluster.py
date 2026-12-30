@@ -31,6 +31,7 @@ from redis._parsers import AsyncCommandsParser, _AsyncHiredisParser, _AsyncRESP3
 from redis.asyncio.client import (
     _PIPELINE_PACK_OFFLOAD_MIN_COMMANDS,
     _PIPELINE_YIELD_MIN_COMMANDS,
+    Redis,
 )
 from redis.asyncio.cluster import (
     ClusterNode,
@@ -5041,6 +5042,17 @@ class TestRedisClusterObj:
 @pytest.mark.fixed_client
 class TestRedisClusterObjMocked:
     """RedisCluster behaviour checked against mocked nodes; no server needed."""
+
+    async def test_get_redis_connection(self) -> None:
+        cluster = await get_mocked_redis_client(host=default_host, port=default_port)
+        node = cluster.get_default_node()
+
+        client = cluster.get_redis_connection(node)
+
+        assert isinstance(client, Redis)
+        assert client.connection_pool._node is node
+        await client.aclose()
+        await cluster.aclose()
 
     async def test_aclosing(self) -> None:
         cluster = await get_mocked_redis_client(host=default_host, port=default_port)
