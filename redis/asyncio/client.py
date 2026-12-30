@@ -92,6 +92,7 @@ from redis.exceptions import (
     PubSubError,
     RedisError,
     ResponseError,
+    TimeoutError,
     WatchError,
 )
 from redis.himport import HImportRegistry, parse_himport_set_args
@@ -1359,6 +1360,7 @@ class PubSub:
         self.pending_unsubscribe_patterns = set()
         self.shard_channels = {}
         self.pending_unsubscribe_shard_channels = set()
+        self._health_check_sent_at: float | None = None
         self._lock = asyncio.Lock()
 
     #: The per-client OpenTelemetry configuration of the connection pool. Read once
@@ -1437,6 +1439,7 @@ class PubSub:
             self.pending_unsubscribe_patterns = set()
             self.shard_channels = {}
             self.pending_unsubscribe_shard_channels = set()
+            self._health_check_sent_at = None
 
     @deprecated_function(version="5.0.1", reason="Use aclose() instead", name="close")
     async def close(self) -> None:
@@ -1460,6 +1463,8 @@ class PubSub:
 
     async def on_connect(self, connection: Connection):
         """Re-subscribe to any channels and patterns previously subscribed to"""
+        # Replies to earlier health checks were lost with the old connection
+        self._health_check_sent_at = None
         self.pending_unsubscribe_channels.clear()
         self.pending_unsubscribe_patterns.clear()
         self.pending_unsubscribe_shard_channels.clear()
@@ -1683,13 +1688,16 @@ class PubSub:
         # Connection.read_response signature so it must wait for a
         # major release.
         read_timeout = math.inf if block else timeout
-        response = await self._execute(
-            conn,
-            conn.read_response,
-            timeout=read_timeout,
-            disconnect_on_error=False,
-            push_request=True,
-        )
+
+        async def try_read():
+            response = await conn.read_response(
+                timeout=read_timeout, disconnect_on_error=False, push_request=True
+            )
+            if response is None:
+                await self._disconnect_if_health_check_failed(conn)
+            return response
+
+        response = await self._execute(conn, try_read)
 
         if conn.health_check_interval and response in self.health_check_response:
             # ignore the health check message as user might not expect it
@@ -1708,9 +1716,55 @@ class PubSub:
             conn.health_check_interval
             and asyncio.get_running_loop().time() > conn.next_health_check
         ):
+            # send_command() would open a closed connection at its old address,
+            # while connect() asks Sentinel for the current master
+            await conn.connect()
             await conn.send_command(
                 "PING", self.HEALTH_CHECK_MESSAGE, check_health=False
             )
+            if self._unanswered_health_check_age(conn) is None:
+                self._health_check_sent_at = asyncio.get_running_loop().time()
+
+    def _unanswered_health_check_age(self, conn) -> float | None:
+        """
+        Return the seconds since a health check was sent, or None if something
+        was read after it.
+        """
+        sent_at = self._health_check_sent_at
+        # Everything that is read moves next_health_check ahead
+        if sent_at is None or sent_at < conn.next_health_check:
+            return None
+        return asyncio.get_running_loop().time() - sent_at
+
+    def _health_check_overdue(self, conn) -> bool:
+        age = self._unanswered_health_check_age(conn)
+        return age is not None and age >= (
+            conn.socket_timeout or conn.health_check_interval
+        )
+
+    async def _disconnect_if_health_check_failed(self, conn) -> None:
+        """
+        Close the connection if the reply to a health check is overdue.
+
+        A connection can be dead without an error on its socket, for example
+        when the server hangs or its machine is gone. The next read opens a new
+        connection, and on_connect() restores the subscriptions.
+        """
+        if not self._health_check_overdue(conn):
+            return
+        writer = conn._writer
+        # The event loop may have been busy, so give the reply a moment to come in.
+        # uvloop may even have sent the health check only now.
+        await asyncio.sleep(0.01)
+        # Another task may have closed or replaced the connection meanwhile, or
+        # read the reply
+        if conn._writer is not writer or not self._health_check_overdue(conn):
+            return
+        if await conn.can_read():
+            return
+        error = TimeoutError("Timeout waiting for the reply to a health check")
+        # nowait: closing a TLS connection waits for the server otherwise
+        await conn.disconnect(nowait=True, error=error, health_check_failed=True)
 
     def _normalize_keys(self, data: _NormalizeKeysT) -> _NormalizeKeysT:
         """
@@ -1858,6 +1912,11 @@ class PubSub:
         If timeout is specified, the system will wait for `timeout` seconds
         before returning. Timeout should be specified as a floating point
         number or None to wait indefinitely.
+
+        With a ``health_check_interval``, the connection is closed if the reply
+        to a health check is overdue, unless timeout is None. The next call
+        connects again, which can take longer than timeout. Messages published
+        in the meantime are lost.
         """
         response = await self.parse_response(block=(timeout is None), timeout=timeout)
         if response:
