@@ -49,6 +49,14 @@ class CustomAsyncRetry(AbstractRetry):
         return await do()
 
 
+class AwaitableRetrySubclass(Retry):
+    def __init__(self):
+        super().__init__(NoBackoff(), 1)
+
+    def call_with_retry(self, do, fail, **kwargs):
+        return super().call_with_retry(do, fail, **kwargs)
+
+
 class DuckTypedAsyncRetry:
     async def call_with_retry(self, do, fail, **kwargs):
         return await do()
@@ -194,7 +202,12 @@ class TestConnectionConstructorWithRetry:
 
     @pytest.mark.parametrize(
         "retry",
-        [CustomAsyncRetry(), DuckTypedAsyncRetry(), DuckTypedAwaitableRetry()],
+        [
+            CustomAsyncRetry(),
+            AwaitableRetrySubclass(),
+            DuckTypedAsyncRetry(),
+            DuckTypedAwaitableRetry(),
+        ],
     )
     def test_async_shaped_retry_is_preserved(self, retry):
         with warnings.catch_warnings():
