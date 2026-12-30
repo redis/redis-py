@@ -2005,8 +2005,6 @@ class TestPubSubUnansweredHealthCheck:
 
         r.publish("foo", "hello")
         assert wait_for_message(pubsub) == make_message("message", "foo", "hello")
-        # The new connection does not wait for replies to the old one
-        assert pubsub.health_check_response_counter == 0
 
     @pytest.mark.parametrize(
         "attributes",

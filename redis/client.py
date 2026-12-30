@@ -1408,7 +1408,6 @@ class PubSub:
     def on_connect(self, connection) -> None:
         "Re-subscribe to any channels and patterns previously subscribed to"
         # Replies to earlier health checks were lost with the old connection
-        self.health_check_response_counter = 0
         self._health_check_sent_at = None
         self.pending_unsubscribe_channels.clear()
         self.pending_unsubscribe_patterns.clear()

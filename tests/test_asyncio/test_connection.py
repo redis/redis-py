@@ -2871,3 +2871,57 @@ class TestMemoryviewPacking:
                 sender.sendall(chunk)
             sender.shutdown(socket.SHUT_WR)
             assert stream.read() == b"*2\r\n$4\r\nECHO\r\n$3\r\nace\r\n"
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.parametrize("protocol", [2, 3])
+@pytest.mark.parametrize("connect_func", [None, Connection.on_connect])
+async def test_failed_handshake_does_not_connect_inside_itself(
+    request, protocol, connect_func
+):
+    """
+    The health check of a new connection is always due. If it runs in the
+    handshake and fails, its retry opens the next connection in there.
+    """
+    conn = Connection(
+        **parse_url(request.config.getoption("--redis-url")),
+        protocol=protocol,
+        health_check_interval=60,
+        socket_timeout=0.3,
+        redis_connect_func=connect_func,
+        retry=Retry(NoBackoff(), 1),
+    )
+    silent, peer = socket.socketpair()
+    sockets = [silent]
+    connect, handshake = conn._connect, conn._handshake
+    running = []
+    nested = []
+
+    async def first_attempt_gets_no_reply():
+        if sockets:
+            conn._reader, conn._writer = await asyncio.open_connection(
+                sock=sockets.pop()
+            )
+        else:
+            await connect()
+
+    async def record_handshake(*args):
+        nested.append(bool(running))
+        running.append(True)
+        try:
+            await handshake(*args)
+        finally:
+            running.pop()
+
+    with (
+        peer,
+        patch.object(conn, "_connect", first_attempt_gets_no_reply),
+        patch.object(conn, "_handshake", record_handshake),
+    ):
+        await conn.connect()
+    try:
+        assert nested == [False, False]
+        await conn.send_command("ECHO", "hello", check_health=False)
+        assert await conn.read_response() == b"hello"
+    finally:
+        await conn.disconnect()

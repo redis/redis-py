@@ -5759,3 +5759,51 @@ class TestAuthErrorKeepsTheSocket:
 
         conn.send_command.assert_not_called()
         assert conn._re_auth_token is token
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.parametrize("protocol", [2, 3])
+@pytest.mark.parametrize("connect_func", [None, redis.Connection.on_connect])
+def test_failed_handshake_does_not_connect_inside_itself(
+    request, protocol, connect_func
+):
+    """
+    The health check of a new connection is always due. If it runs in the
+    handshake and fails, its retry opens the next connection in there.
+    """
+    url_args = redis.connection.parse_url(request.config.getoption("--redis-url"))
+    conn = Connection(
+        **url_args,
+        protocol=protocol,
+        health_check_interval=60,
+        socket_timeout=0.3,
+        redis_connect_func=connect_func,
+        retry=Retry(NoBackoff(), 1),
+    )
+    silent, peer = socket.socketpair()
+    silent.settimeout(0.3)
+    sockets = iter([silent])
+    connect, handshake = conn._connect, conn._handshake
+    running = []
+    nested = []
+
+    def record_handshake(*args):
+        nested.append(bool(running))
+        running.append(True)
+        try:
+            handshake(*args)
+        finally:
+            running.pop()
+
+    with (
+        peer,
+        patch.object(conn, "_connect", lambda: next(sockets, None) or connect()),
+        patch.object(conn, "_handshake", record_handshake),
+    ):
+        conn.connect()
+    try:
+        assert nested == [False, False]
+        conn.send_command("ECHO", "hello", check_health=False)
+        assert conn.read_response() == b"hello"
+    finally:
+        conn.disconnect()
