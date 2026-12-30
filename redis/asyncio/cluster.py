@@ -60,6 +60,7 @@ from redis.asyncio import _himport_exec
 from redis.asyncio.client import (
     _PIPELINE_YIELD_MIN_COMMANDS,
     PubSub,
+    Redis,
     ResponseCallbackT,
     _pack_pipeline_commands,
     _yield_in_read_loop,
@@ -1188,6 +1189,16 @@ class RedisCluster(
     def get_nodes(self) -> List["ClusterNode"]:
         """Get all nodes of the cluster."""
         return list(self.nodes_manager.nodes_cache.values())
+
+    def get_redis_connection(self, node: "ClusterNode") -> "Redis":
+        """
+        Return a Redis client backed by the connection pool of ``node``.
+
+        The client borrows the node's pool, so closing it does not close the
+        cluster's connections. This mirrors
+        ``redis.cluster.RedisCluster.get_redis_connection``.
+        """
+        return Redis(connection_pool=_ClusterNodePoolAdapter(node))
 
     def get_primaries(self) -> List["ClusterNode"]:
         """Get the primary nodes of the cluster."""
