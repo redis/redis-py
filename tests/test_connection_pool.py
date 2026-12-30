@@ -2049,6 +2049,38 @@ class TestBlockingConnectionPool:
         t.join()
         assert acquired == [True]
 
+    def test_waiting_checkout_does_not_block_release_in_maintenance(self):
+        pool = self.get_pool(max_connections=1, timeout=2)
+        connection = pool.get_connection()
+        pool.set_in_maintenance(True)
+
+        waiting = Event()
+        queue_get = pool.pool.get
+
+        def get(block=True, timeout=None):
+            if block:
+                waiting.set()
+            return queue_get(block, timeout)
+
+        results = []
+
+        def checkout():
+            try:
+                results.append(pool.get_connection())
+            except redis.ConnectionError as e:
+                results.append(e)
+
+        with mock.patch.object(pool.pool, "get", get):
+            t = Thread(target=checkout)
+            t.start()
+            assert waiting.wait(timeout=1)
+            # The checkout used to wait with the pool lock held, so this
+            # release blocked until the checkout timed out.
+            pool.release(connection)
+            t.join()
+
+        assert results == [connection]
+
     def test_connection_pool_blocks_until_timeout(self, master_host):
         "When out of connections, block for timeout seconds, then raise"
         connection_kwargs = {"host": master_host[0], "port": master_host[1]}

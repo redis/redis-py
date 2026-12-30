@@ -5405,7 +5405,18 @@ class BlockingConnectionPool(ConnectionPool):
                         0.0, timeout - (time.monotonic() - start_time_acquired)
                     )
             try:
-                connection = self.pool.get(block=True, timeout=timeout)
+                if locked:
+                    # Never wait for a connection while holding the lock:
+                    # release() takes it too during maintenance, so it could
+                    # not hand back the connection this checkout waits for.
+                    try:
+                        connection = self.pool.get_nowait()
+                    except Empty:
+                        self._lock.release()
+                        locked = False
+                        connection = self.pool.get(block=True, timeout=timeout)
+                else:
+                    connection = self.pool.get(block=True, timeout=timeout)
             except Empty:
                 record_connection_timeout(
                     pool_name=get_pool_name(self),
