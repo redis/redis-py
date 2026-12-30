@@ -256,6 +256,31 @@ def test_add_elem_with_non_ascii_attributes_filter(d_client):
 
 
 @pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "encoding, serialized",
+    [("utf-8", '{"name": "Zürich"}'), ("latin-1", '{"name": "Z\\u00fcrich"}')],
+)
+def test_dict_attributes_on_cluster_pipeline(encoding, serialized):
+    with (
+        patch.object(NodesManager, "initialize", autospec=True),
+        patch.object(CommandsParser, "initialize", autospec=True),
+    ):
+        client = redis.RedisCluster(host="localhost", encoding=encoding)
+    try:
+        pipe = client.pipeline()
+        with patch.object(
+            pipe, "execute_command", return_value=pipe
+        ) as execute_command:
+            pipe.vset().vadd("myset", [1.0, 0.0], "elem", attributes={"name": "Zürich"})
+            pipe.vset().vsetattr("myset", "elem", {"name": "Zürich"})
+        vadd_call, vsetattr_call = execute_command.call_args_list
+        assert vadd_call.args[-2:] == ("SETATTR", serialized)
+        assert vsetattr_call.args == ("VSETATTR", "myset", "elem", serialized)
+    finally:
+        client.close()
+
+
+@pytest.mark.fixed_client
 def test_add_non_ascii_attributes_with_lone_surrogate():
     r = redis.Redis()
     response = 1
