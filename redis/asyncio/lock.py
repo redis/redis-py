@@ -14,6 +14,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class _ThreadLocalToken(threading.local):
+    """Thread-local storage whose token starts as None in every thread."""
+
+    token: Optional[bytes] = None
+
+
 class Lock:
     """
     A shared, distributed Lock. Using Redis for locking allows the Lock
@@ -157,9 +163,10 @@ class Lock:
         self.blocking = blocking
         self.blocking_timeout = blocking_timeout
         self.thread_local = bool(thread_local)
-        self.local = threading.local() if self.thread_local else SimpleNamespace()
+        self.local = (
+            _ThreadLocalToken() if self.thread_local else SimpleNamespace(token=None)
+        )
         self.raise_on_release_error = raise_on_release_error
-        self.local.token = None
         self.register_scripts()
 
     def register_scripts(self):

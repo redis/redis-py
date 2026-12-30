@@ -1,5 +1,7 @@
 import asyncio
+import threading
 import uuid
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
@@ -482,3 +484,33 @@ class TestLockClassSelection:
 
         lock = r.lock("foo", lock_class=MyLock)
         assert isinstance(lock, MyLock)
+
+
+class TestLockThreadLocalToken:
+    def test_other_thread_sees_an_unlocked_lock(self):
+        fake_redis = MagicMock()
+        fake_redis.get = AsyncMock(return_value=b"other-token")
+        lock = Lock(fake_redis, "shared-lock", timeout=10, thread_local=True)
+
+        results = {}
+
+        async def call_lock_methods():
+            for name, args in (
+                ("owned", ()),
+                ("release", ()),
+                ("extend", (5,)),
+                ("reacquire", ()),
+            ):
+                try:
+                    results[name] = await getattr(lock, name)(*args)
+                except Exception as exc:  # noqa: BLE001
+                    results[name] = exc
+
+        thread = threading.Thread(target=lambda: asyncio.run(call_lock_methods()))
+        thread.start()
+        thread.join()
+
+        assert results["owned"] is False
+        assert isinstance(results["release"], LockError)
+        assert isinstance(results["extend"], LockError)
+        assert isinstance(results["reacquire"], LockError)
