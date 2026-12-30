@@ -71,6 +71,25 @@ class CallbacksOptions(Enum):
 class VectorSetCommands(CommandsProtocol):
     """Redis VectorSet commands"""
 
+    def _serialize_attributes(self, attributes: dict) -> str:
+        """Serialize ``attributes`` as JSON without needless escaping.
+
+        Non-ASCII characters are kept as-is only when the client's encoding is
+        UTF-8; other encodings get the ASCII-escaped form, which round-trips
+        through any encoding. A value that cannot be encoded (for example a
+        lone surrogate) also falls back to the escaped form.
+        """
+        encoder = self.client.get_encoder()
+        encoding = encoder.encoding.lower().replace("_", "-")
+        if encoding in ("utf-8", "utf8"):
+            serialized = json.dumps(attributes, ensure_ascii=False)
+            try:
+                serialized.encode(encoder.encoding)
+            except UnicodeEncodeError:
+                return json.dumps(attributes)
+            return serialized
+        return json.dumps(attributes)
+
     @overload
     def vadd(
         self: SyncClientProtocol,
@@ -170,11 +189,8 @@ class VectorSetCommands(CommandsProtocol):
 
         if attributes is not None:
             if isinstance(attributes, dict):
-                # transform attributes to json string
-                attributes_json = json.dumps(attributes)
-            else:
-                attributes_json = attributes
-            pieces.extend(["SETATTR", attributes_json])
+                attributes = self._serialize_attributes(attributes)
+            pieces.extend(["SETATTR", attributes])
 
         if numlinks:
             pieces.extend(["M", numlinks])
@@ -498,8 +514,7 @@ class VectorSetCommands(CommandsProtocol):
         if attributes is None:
             attributes_json = "{}"
         elif isinstance(attributes, dict):
-            # transform attributes to json string
-            attributes_json = json.dumps(attributes)
+            attributes_json = self._serialize_attributes(attributes)
         else:
             attributes_json = attributes
 

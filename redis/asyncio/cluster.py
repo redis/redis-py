@@ -4214,6 +4214,10 @@ class ClusterPipeline(AbstractRedis, AbstractRedisCluster, AsyncRedisClusterComm
     #: The per-client OpenTelemetry configuration of the cluster client.
     otel_config: OTelConfig | None = None
 
+    def get_encoder(self) -> Encoder:
+        """Get the encoder object from the cluster client."""
+        return self.cluster_client.get_encoder()
+
     def get_connection_kwargs(self) -> Dict[str, Optional[Any]]:
         """Get the connection kwargs from the cluster client."""
         return self.cluster_client.get_connection_kwargs()

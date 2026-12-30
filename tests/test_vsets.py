@@ -209,6 +209,123 @@ def test_add_elem_with_attr(d_client):
     assert attr_saved == attrs_dict
 
 
+@pytest.mark.fixed_client
+def test_add_and_set_non_ascii_attributes_serialization():
+    r = redis.Redis()
+    response = 1
+    try:
+        with patch.object(
+            r, "execute_command", return_value=response
+        ) as execute_command:
+            assert (
+                r.vset().vadd(
+                    "myset", [1.0, 0.0], "elem", attributes={"name": "Zürich"}
+                )
+                is response
+            )
+        execute_command.assert_called_once_with(
+            "VADD",
+            "myset",
+            "VALUES",
+            2,
+            1.0,
+            0.0,
+            "elem",
+            "SETATTR",
+            '{"name": "Zürich"}',
+        )
+        with patch.object(
+            r, "execute_command", return_value=response
+        ) as execute_command:
+            assert r.vset().vsetattr("myset", "elem", {"name": "Zürich"}) is response
+        execute_command.assert_called_once_with(
+            "VSETATTR", "myset", "elem", '{"name": "Zürich"}'
+        )
+    finally:
+        r.close()
+
+
+@skip_if_server_version_lt("7.9.0")
+def test_add_elem_with_non_ascii_attributes_filter(d_client):
+    vset = d_client.vset()
+    assert vset.vadd("myset", [1.0, 0.0], "elem", attributes={"name": "Zürich"}) == 1
+    assert vset.vsim("myset", input=[1.0, 0.0], filter='.name == "Zürich"') == ["elem"]
+    assert vset.vadd("myset", [0.0, 1.0], "elem2") == 1
+    assert vset.vsetattr("myset", "elem2", {"name": "Genève"}) == 1
+    assert vset.vsim("myset", input=[0.0, 1.0], filter='.name == "Genève"') == ["elem2"]
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "encoding, serialized",
+    [("utf-8", '{"name": "Zürich"}'), ("latin-1", '{"name": "Z\\u00fcrich"}')],
+)
+def test_dict_attributes_on_cluster_pipeline(encoding, serialized):
+    with (
+        patch.object(NodesManager, "initialize", autospec=True),
+        patch.object(CommandsParser, "initialize", autospec=True),
+    ):
+        client = redis.RedisCluster(host="localhost", encoding=encoding)
+    try:
+        pipe = client.pipeline()
+        with patch.object(
+            pipe, "execute_command", return_value=pipe
+        ) as execute_command:
+            pipe.vset().vadd("myset", [1.0, 0.0], "elem", attributes={"name": "Zürich"})
+            pipe.vset().vsetattr("myset", "elem", {"name": "Zürich"})
+        vadd_call, vsetattr_call = execute_command.call_args_list
+        assert vadd_call.args[-2:] == ("SETATTR", serialized)
+        assert vsetattr_call.args == ("VSETATTR", "myset", "elem", serialized)
+    finally:
+        client.close()
+
+
+@pytest.mark.fixed_client
+def test_add_non_ascii_attributes_with_lone_surrogate():
+    r = redis.Redis()
+    response = 1
+    try:
+        with patch.object(
+            r, "execute_command", return_value=response
+        ) as execute_command:
+            assert (
+                r.vset().vadd(
+                    "myset", [1.0, 0.0], "elem", attributes={"name": "bad\ud800"}
+                )
+                is response
+            )
+        execute_command.assert_called_once_with(
+            "VADD",
+            "myset",
+            "VALUES",
+            2,
+            1.0,
+            0.0,
+            "elem",
+            "SETATTR",
+            '{"name": "bad\\ud800"}',
+        )
+    finally:
+        r.close()
+
+
+@skip_if_server_version_lt("7.9.0")
+@pytest.mark.fixed_client
+def test_add_and_set_non_ascii_attributes_with_latin1_client(request):
+    r = _get_client(redis.Redis, request, decode_responses=True, encoding="latin-1")
+    try:
+        vset = r.vset()
+        assert (
+            vset.vadd("myset_latin1", [1.0, 0.0], "elem", attributes={"name": "Zürich"})
+            == 1
+        )
+        assert vset.vgetattr("myset_latin1", "elem") == {"name": "Zürich"}
+        assert vset.vsetattr("myset_latin1", "elem", {"name": "Genève"}) == 1
+        assert vset.vgetattr("myset_latin1", "elem") == {"name": "Genève"}
+    finally:
+        r.close()
+
+
 @skip_if_server_version_lt("7.9.0")
 @pytest.mark.parametrize(
     "attributes, expected",

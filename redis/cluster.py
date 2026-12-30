@@ -2135,6 +2135,10 @@ class RedisCluster(
             policy_resolver=self._policy_resolver,
             metadata_resolver=self._metadata_resolver,
             event_dispatcher=self._event_dispatcher,
+            # The pipeline sends its commands through the client's connections, so it has to
+            # encode the same way they do.
+            encoding=self.encoder.encoding,
+            encoding_errors=self.encoder.encoding_errors,
         )
 
     def lock(
