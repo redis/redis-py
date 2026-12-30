@@ -261,6 +261,28 @@ async def test_add_elem_with_non_ascii_attributes_filter(d_client):
 
 
 @pytest.mark.fixed_client
+async def test_dict_attributes_on_cluster_pipeline():
+    client = async_redis.RedisCluster(host="localhost", port=7000)
+    try:
+        pipe = client.pipeline()
+        with patch.object(
+            pipe, "execute_command", return_value=pipe
+        ) as execute_command:
+            pipe.vset().vadd("myset", [1.0, 0.0], "elem", attributes={"name": "Zürich"})
+            pipe.vset().vsetattr("myset", "elem", {"name": "Genève"})
+        vadd_call, vsetattr_call = execute_command.call_args_list
+        assert vadd_call.args[-2:] == ("SETATTR", '{"name": "Zürich"}')
+        assert vsetattr_call.args == (
+            "VSETATTR",
+            "myset",
+            "elem",
+            '{"name": "Genève"}',
+        )
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.fixed_client
 async def test_add_non_ascii_attributes_with_lone_surrogate():
     r = async_redis.Redis()
     response = 1
