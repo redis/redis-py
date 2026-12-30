@@ -128,7 +128,7 @@ class AsyncSearchTestsBase:
     @staticmethod
     def getClient(decoded_r: redis.Redis):
         """
-        Gets a client client attached to an index name which is ready to be
+        Gets a client attached to an index name which is ready to be
         created
         """
         return decoded_r

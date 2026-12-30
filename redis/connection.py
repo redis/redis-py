@@ -2557,7 +2557,7 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
 
         if self._skip_next_caching:
             # An ASK-redirected attempt.
-            # ``ASKING`` like ``CLIENT CACHING`` needs to be immediatelly before the next command
+            # ``ASKING`` like ``CLIENT CACHING`` needs to be immediately before the next command
             # so we can't have both additions to the command we are sending,
             # and pairing here would strip the ASK allowance and the read would
             # be redirected again.
