@@ -8042,7 +8042,8 @@ class TransactionStrategy(AbstractStrategy):
         start_time = time.monotonic()
 
         connection.send_packed_command(packed_commands)
-        errors = []
+        response_inserts = []
+        first_error = None
         # An auth error keeps the socket, so every reply up to and including
         # the EXEC is read before it is raised
         auth_error = None
@@ -8055,7 +8056,7 @@ class TransactionStrategy(AbstractStrategy):
             redis_node.parse_response(connection, "MULTI")
         except ResponseError as e:
             self.annotate_exception(e, 0, "MULTI")
-            errors.append(e)
+            first_error = e
         except _AUTH_ERRORS as e:
             self.annotate_exception(e, 0, "MULTI")
             auth_error = e
@@ -8066,13 +8067,15 @@ class TransactionStrategy(AbstractStrategy):
         # and all the other commands
         for i, command in enumerate(self._command_queue):
             if EMPTY_RESPONSE in command.options:
-                errors.append((i, command.options[EMPTY_RESPONSE]))
+                response_inserts.append((i, command.options[EMPTY_RESPONSE]))
             else:
                 try:
                     _ = redis_node.parse_response(connection, "_")
                 except self.SLOT_REDIRECT_ERRORS as slot_error:
                     self.annotate_exception(slot_error, i + 1, command.args)
-                    errors.append(slot_error)
+                    response_inserts.append((i, slot_error))
+                    if first_error is None:
+                        first_error = slot_error
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         self.annotate_exception(e, i + 1, command.args)
@@ -8082,7 +8085,9 @@ class TransactionStrategy(AbstractStrategy):
                     raise
                 except ResponseError as e:
                     self.annotate_exception(e, i + 1, command.args)
-                    errors.append(e)
+                    response_inserts.append((i, e))
+                    if first_error is None:
+                        first_error = e
 
         response = None
         # parse the EXEC.
@@ -8091,8 +8096,8 @@ class TransactionStrategy(AbstractStrategy):
         except ExecAbortError:
             if auth_error is not None:
                 raise auth_error
-            if errors:
-                raise errors[0]
+            if first_error is not None:
+                raise first_error
             raise
         except _AUTH_ERRORS as e:
             raise auth_error or e
@@ -8117,9 +8122,8 @@ class TransactionStrategy(AbstractStrategy):
         if response is None:
             raise WatchError("Watched variable changed.")
 
-        # put any parse errors into the response
-        for i, e in errors:
-            response.insert(i, e)
+        for i, value in response_inserts:
+            response.insert(i, value)
 
         if len(response) != len(self._command_queue):
             raise InvalidPipelineStack(
@@ -8130,7 +8134,9 @@ class TransactionStrategy(AbstractStrategy):
             )
 
         # find any errors in the response and raise if necessary
-        if raise_on_error or len(errors) > 0:
+        if first_error is not None:
+            raise first_error
+        if raise_on_error:
             self._raise_first_error(
                 response,
                 self._command_queue,

@@ -5756,7 +5756,8 @@ class TransactionStrategy(AbstractStrategy):
         start_time = time.monotonic()
 
         await connection.send_packed_command(packed_commands)
-        errors = []
+        response_inserts = []
+        first_error = None
         may_yield = len(self._command_queue) >= _PIPELINE_YIELD_MIN_COMMANDS
         # An auth error keeps the socket, so every reply up to and including
         # the EXEC is read before it is raised
@@ -5770,7 +5771,7 @@ class TransactionStrategy(AbstractStrategy):
             await redis_node.parse_response(connection, "MULTI")
         except ResponseError as e:
             self._annotate_exception(e, 0, "MULTI")
-            errors.append(e)
+            first_error = e
         except _AUTH_ERRORS as e:
             self._annotate_exception(e, 0, "MULTI")
             e.connection = connection
@@ -5785,13 +5786,15 @@ class TransactionStrategy(AbstractStrategy):
             if may_yield and i and not i % _PIPELINE_YIELD_MIN_COMMANDS:
                 await _yield_in_read_loop(connection)
             if EMPTY_RESPONSE in command.kwargs:
-                errors.append((i, command.kwargs[EMPTY_RESPONSE]))
+                response_inserts.append((i, command.kwargs[EMPTY_RESPONSE]))
             else:
                 try:
                     _ = await redis_node.parse_response(connection, "_")
                 except self.SLOT_REDIRECT_ERRORS as slot_error:
                     self._annotate_exception(slot_error, i + 1, command.args)
-                    errors.append(slot_error)
+                    response_inserts.append((i, slot_error))
+                    if first_error is None:
+                        first_error = slot_error
                 except _AUTH_ERRORS as e:
                     if auth_error is None:
                         self._annotate_exception(e, i + 1, command.args)
@@ -5803,7 +5806,9 @@ class TransactionStrategy(AbstractStrategy):
                     raise
                 except ResponseError as e:
                     self._annotate_exception(e, i + 1, command.args)
-                    errors.append(e)
+                    response_inserts.append((i, e))
+                    if first_error is None:
+                        first_error = e
 
         response = None
         # parse the EXEC.
@@ -5812,8 +5817,8 @@ class TransactionStrategy(AbstractStrategy):
         except ExecAbortError:
             if auth_error is not None:
                 raise auth_error
-            if errors:
-                raise errors[0]
+            if first_error is not None:
+                raise first_error
             raise
         except _AUTH_ERRORS as e:
             raise auth_error or e
@@ -5829,9 +5834,8 @@ class TransactionStrategy(AbstractStrategy):
         if response is None:
             raise WatchError("Watched variable changed.")
 
-        # put any parse errors into the response
-        for i, e in errors:
-            response.insert(i, e)
+        for i, value in response_inserts:
+            response.insert(i, value)
 
         if len(response) != len(self._command_queue):
             raise InvalidPipelineStack(
@@ -5842,7 +5846,9 @@ class TransactionStrategy(AbstractStrategy):
             )
 
         # find any errors in the response and raise if necessary
-        if raise_on_error or len(errors) > 0:
+        if first_error is not None:
+            raise first_error
+        if raise_on_error:
             await self._raise_first_error(
                 response,
                 self._command_queue,
