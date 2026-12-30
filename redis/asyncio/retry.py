@@ -99,7 +99,11 @@ class Retry(AbstractRetry[Exception]):
 
 def _to_async_retry(retry: Any) -> Any:
     """Convert a synchronous retry policy while preserving async-shaped ones."""
-    if iscoroutinefunction(getattr(type(retry), "call_with_retry", None)):
+    # An asyncio Retry subclass may override call_with_retry with a plain function
+    # that returns an awaitable, which iscoroutinefunction does not detect.
+    if isinstance(retry, Retry) or iscoroutinefunction(
+        getattr(type(retry), "call_with_retry", None)
+    ):
         return retry
     if not isinstance(retry, AbstractRetry):
         return retry
