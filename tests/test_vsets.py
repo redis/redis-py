@@ -291,9 +291,7 @@ def test_add_and_set_non_ascii_attributes_with_latin1_client(request):
     try:
         vset = r.vset()
         assert (
-            vset.vadd(
-                "myset_latin1", [1.0, 0.0], "elem", attributes={"name": "Zürich"}
-            )
+            vset.vadd("myset_latin1", [1.0, 0.0], "elem", attributes={"name": "Zürich"})
             == 1
         )
         assert vset.vgetattr("myset_latin1", "elem") == {"name": "Zürich"}

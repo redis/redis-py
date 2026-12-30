@@ -294,9 +294,7 @@ async def test_add_non_ascii_attributes_with_lone_surrogate():
 async def test_add_and_set_non_ascii_attributes_with_latin1_client(
     create_redis, redis_url
 ):
-    r = await create_redis(
-        url=redis_url, decode_responses=True, encoding="latin-1"
-    )
+    r = await create_redis(url=redis_url, decode_responses=True, encoding="latin-1")
     try:
         vset = r.vset()
         assert (
