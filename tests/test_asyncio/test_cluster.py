@@ -5042,6 +5042,18 @@ class TestRedisClusterObj:
 class TestRedisClusterObjMocked:
     """RedisCluster behaviour checked against mocked nodes; no server needed."""
 
+    async def test_load_external_module(self) -> None:
+        cluster = await get_mocked_redis_client(host=default_host, port=default_port)
+        await cluster.aclose()
+
+        def hello() -> str:
+            return "hello"
+
+        cluster.load_external_module("hello", hello)
+
+        assert cluster.hello is hello
+        assert cluster.hello() == "hello"
+
     async def test_aclosing(self) -> None:
         cluster = await get_mocked_redis_client(host=default_host, port=default_port)
         called = 0

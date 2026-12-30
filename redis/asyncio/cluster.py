@@ -1189,6 +1189,15 @@ class RedisCluster(
         """Get all nodes of the cluster."""
         return list(self.nodes_manager.nodes_cache.values())
 
+    def load_external_module(self, funcname: str, func: Callable) -> None:
+        """
+        Register an externally defined redis module on the cluster client.
+
+        This mirrors :meth:`redis.Redis.load_external_module` so the same
+        module helpers can be attached to either client type.
+        """
+        setattr(self, funcname, func)
+
     def get_primaries(self) -> List["ClusterNode"]:
         """Get the primary nodes of the cluster."""
         return self.nodes_manager.get_nodes_by_server_type(PRIMARY)
