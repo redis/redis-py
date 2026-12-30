@@ -28,8 +28,15 @@ from redis._parsers import Encoder
 from redis.asyncio.client import PubSub
 from redis.asyncio.cluster import _DISPATCHED, ClusterPubSub
 from redis.asyncio.retry import Retry
+from redis.auth.token import SimpleToken
 from redis.backoff import NoBackoff
 from redis.crc import key_slot
+from redis.credentials import StreamingCredentialProvider
+from redis.event import (
+    AfterPubSubConnectionInstantiationEvent,
+    ClientType,
+    RegisterReAuthForPubSub,
+)
 
 from redis.exceptions import (
     ConnectionError,
@@ -1868,6 +1875,122 @@ class TestPubSubWithSeveralTasks:
             await asyncio.sleep(0)
             assert await p.get_message(timeout=3) == make_message("subscribe", "foo", 1)
             await subscriber
+
+    @staticmethod
+    def _re_auth(p):
+        """Return what a streaming credential provider calls for a new token."""
+        provider = MagicMock(spec=StreamingCredentialProvider)
+        with patch.object(p.connection, "credential_provider", provider):
+            RegisterReAuthForPubSub().listen(
+                AfterPubSubConnectionInstantiationEvent(
+                    p.connection,
+                    p.connection_pool,
+                    ClientType.ASYNC,
+                    p._lock,
+                    pubsub=p,
+                )
+            )
+        return provider.on_next.call_args.args[0]
+
+    @pytest_asyncio.fixture
+    async def re_auth(self, create_redis, r):
+        """A subscribed PubSub on RESP3, its re-authentication and the pool's."""
+        await r.acl_setuser(
+            "pubsub-re-auth",
+            enabled=True,
+            passwords=["+secret"],
+            categories=["+@all"],
+            channels=["*"],
+        )
+        client = await create_redis(
+            protocol=3,
+            username="pubsub-re-auth",
+            password="secret",
+            retry=Retry(NoBackoff(), 2),
+        )
+        token = SimpleToken("secret", -1, 0, {"oid": "pubsub-re-auth"})
+        async with client.pubsub() as p:
+            await p.subscribe("foo")
+            assert await wait_for_message(p) == make_message("subscribe", "foo", 1)
+            pool = p.connection_pool
+            with patch.object(pool, "re_auth_callback", AsyncMock()) as pool_re_auth:
+                callback = self._re_auth(p)
+                yield p, lambda: callback(token), pool_re_auth
+        await r.acl_deluser("pubsub-re-auth")
+
+    @with_timeout(5)
+    async def test_re_auth_waits_for_a_reconnect(self, r, re_auth):
+        p, send_auth, pool_re_auth = re_auth
+        conn = p.connection
+        await conn.disconnect()
+        in_handshake = True
+        handshake = conn._handshake
+        send_command = conn.send_command
+        auths = []
+
+        async def record_end(*args):
+            nonlocal in_handshake
+            await handshake(*args)
+            in_handshake = False
+
+        async def record_auth(*args, **kwargs):
+            if args[0] == "AUTH":
+                auths.append(in_handshake)
+            await send_command(*args, **kwargs)
+
+        with (
+            self._slow_handshake(conn) as started,
+            patch.object(conn, "_handshake", record_end),
+            patch.object(conn, "send_command", record_auth),
+        ):
+            subscriber = create_task(p.subscribe("bar"))
+            await started.wait()
+            auth = create_task(send_auth())
+            await subscriber
+            await auth
+        assert auths == [False]
+        pool_re_auth.assert_awaited_once()
+        # Skip the confirmations that the re-authentication has not read
+        while await p.get_message(timeout=0.05):
+            pass
+        for channel in ("foo", "bar"):
+            assert await r.publish(channel, "baz") == 1
+            assert await wait_for_message(p) == make_message("message", channel, "baz")
+
+    @with_timeout(5)
+    @pytest.mark.parametrize("reconnecting", [False, True])
+    async def test_re_auth_while_a_task_reads(self, r, re_auth, reconnecting):
+        p, send_auth, pool_re_auth = re_auth
+        with self._slow_handshake(p.connection) as started:
+            reader = create_task(p.get_message(timeout=3))
+            if reconnecting:
+                await r.client_kill_filter(_type="pubsub")
+                await started.wait()
+            else:
+                while not p._readers:
+                    await asyncio.sleep(0)
+            await send_auth()
+            assert await reader == make_message("subscribe", "foo", 1)
+        pool_re_auth.assert_awaited_once()
+        while await p.get_message(timeout=0.05):
+            pass
+        assert await r.publish("foo", "bar") == 1
+        assert await wait_for_message(p) == make_message("message", "foo", "bar")
+
+    @with_timeout(5)
+    async def test_aclose_does_not_wait_for_a_re_auth_that_waits(self, re_auth):
+        p, send_auth, pool_re_auth = re_auth
+        conn = p.connection
+        await conn.disconnect()
+        with self._slow_handshake(conn, delay=60) as started:
+            subscriber = create_task(p.subscribe("bar"))
+            await started.wait()
+            auth = create_task(send_auth())
+            await asyncio.sleep(0)
+            await p.aclose()
+            await auth
+        subscriber.cancel()
+        pool_re_auth.assert_awaited_once()
 
 
 @pytest.mark.fixed_client

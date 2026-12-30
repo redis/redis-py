@@ -1558,14 +1558,18 @@ class PubSub:
         )
 
     @asynccontextmanager
-    async def _exclusive_use(self):
+    async def _exclusive_use(self, share_errors: bool = True):
         """
         Let the other tasks wait while this one opens or checks the connection.
 
         One task may read messages while others subscribe. But a handshake and a
         health check read the replies to their own commands. If they fail, the
         waiting tasks get the same error: their own retries, one task after the
-        other, would take much longer.
+        other, would take much longer. A re-authentication does not share its
+        error, as the waiting tasks can still connect with current credentials.
+
+        This is not self._lock: aclose() takes that one, and it must not wait for
+        a reconnect. A task that needs both enters this first.
         """
         while (use := self._current_use) is not None:
             if _inside_use.get() is use:
@@ -1583,7 +1587,7 @@ class PubSub:
         try:
             yield
         except (ConnectionError, TimeoutError) as error:
-            if not use.done():
+            if share_errors and not use.done():
                 use.set_exception(error)
                 # Mark it as retrieved, there may be no waiting task
                 use.exception()
