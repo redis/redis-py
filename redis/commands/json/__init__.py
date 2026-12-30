@@ -245,13 +245,16 @@ class _JSONBase(JSONCommands):
         """Creates a pipeline for the JSON module, that can be used for executing
         JSON commands, as well as classic core commands.
 
-        Usage example:
+        Usage example::
 
-        r = redis.Redis()
-        pipe = r.json().pipeline()
-        pipe.jsonset('foo', '.', {'hello!': 'world'})
-        pipe.jsonget('foo')
-        pipe.jsonget('notakey')
+            import redis
+
+            with redis.Redis() as r:
+                with r.json().pipeline() as pipe:
+                    pipe.set("foo", ".", {"hello!": "world"})
+                    pipe.get("foo")
+                    pipe.get("notakey")
+                    result = pipe.execute()
         """
         if isinstance(self.client, redis.RedisCluster):
             p = ClusterPipeline(
@@ -301,6 +304,17 @@ class AsyncJSON(_JSONBase):
     def pipeline(self, transaction=True, shard_hint=None):
         """Creates an asyncio pipeline for the JSON module, that can be used for
         executing JSON commands, as well as classic core commands.
+
+        Run this example inside an async function::
+
+            import redis.asyncio as redis
+
+            async with redis.Redis() as r:
+                async with r.json().pipeline() as pipe:
+                    pipe.set("foo", ".", {"hello!": "world"})
+                    pipe.get("foo")
+                    pipe.get("notakey")
+                    result = await pipe.execute()
         """
         p = AsyncPipeline(
             connection_pool=self.client.connection_pool,
