@@ -4,6 +4,7 @@ import threading
 import time
 import weakref
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from enum import Enum
 from typing import TYPE_CHECKING, Dict, List, Optional, Type, Union
 
@@ -732,21 +733,37 @@ class RegisterReAuthForPubSub(EventListenerInterface):
         # last reference inside it runs PubSub.__del__ on this task, and the
         # connection would be released before AUTH goes out.
         pubsub = self._pubsub() if self._pubsub is not None else None
-        async with self._connection_lock:
-            if self._owns_connection(pubsub):
-                try:
-                    # The send can raise an auth error too: an overdue health
-                    # check sends a PING first
-                    await self._connection.send_command("AUTH", *_re_auth_args(token))
-                    await self._connection.read_response()
-                except _AUTH_ERRORS:
-                    # Closed, not kept as other connections are after an auth
-                    # error: running the handshake again on this subscribed
-                    # socket would swallow pubsub messages and subscribe the
-                    # channels a second time. The pubsub reconnects on its next
-                    # read and subscribes again with current credentials.
-                    await self._connection.disconnect()
-                    raise
+        # A task that reconnects reads the replies to its handshake, so wait for
+        # it. Before the lock, not inside it: aclose() takes the lock and must
+        # not wait for a reconnect.
+        async with (
+            pubsub._exclusive_use(share_errors=False)
+            if pubsub is not None
+            else nullcontext()
+        ):
+            async with self._connection_lock:
+                if pubsub is not None and pubsub._readers:
+                    # A task waits for a message, so the reply to AUTH cannot be
+                    # read here. That task opens a new connection instead, which
+                    # authenticates with current credentials.
+                    if self._owns_connection(pubsub):
+                        await self._connection.disconnect(nowait=True)
+                elif self._owns_connection(pubsub):
+                    try:
+                        # The send can raise an auth error too: an overdue health
+                        # check sends a PING first
+                        await self._connection.send_command(
+                            "AUTH", *_re_auth_args(token)
+                        )
+                        await self._connection.read_response()
+                    except _AUTH_ERRORS:
+                        # Closed, not kept as other connections are after an auth
+                        # error: running the handshake again on this subscribed
+                        # socket would swallow pubsub messages and subscribe the
+                        # channels a second time. The pubsub reconnects on its next
+                        # read and subscribes again with current credentials.
+                        await self._connection.disconnect()
+                        raise
         del pubsub
 
         await self._connection_pool.re_auth_callback(token)
