@@ -7349,8 +7349,8 @@ class PipelineStrategy(AbstractStrategy):
                 c.position: (copies, splits) for c, copies, splits in fanned_out
             }
             # The commands of a node that did not answer share one error object.
-            # Once one of them runs out of retries, the rest get its error
-            # instead of waiting for the same node with retries of their own.
+            # Once one of them runs out of retries, the ones that would go to the
+            # same node get its error instead of retries of their own.
             given_up = {}
             for c in attempt:
                 fan_out = fanned_out_by_position.get(c.position)
@@ -7362,7 +7362,8 @@ class PipelineStrategy(AbstractStrategy):
                         c.result = self._retry_failed_nodes(c)
                     continue
                 node_error = c.result
-                if node_error in given_up:
+                same_node = self._resend_goes_to_same_node(c)
+                if same_node and node_error in given_up:
                     c.result = given_up[node_error]
                     continue
                 try:
@@ -7378,9 +7379,11 @@ class PipelineStrategy(AbstractStrategy):
                         )
                 except RedisError as e:
                     c.result = e
-                    if isinstance(
-                        e, (ConnectionError, TimeoutError)
-                    ) and not isinstance(e, ClusterPipeline.NOT_RETRYABLE_ERRORS):
+                    if (
+                        same_node
+                        and isinstance(e, (ConnectionError, TimeoutError))
+                        and not isinstance(e, RedisCluster.NOT_NODE_FAILURE_ERRORS)
+                    ):
                         given_up[node_error] = e
 
         # turn the response back into a simple flat array that corresponds
@@ -7468,6 +7471,22 @@ class PipelineStrategy(AbstractStrategy):
         ):
             return f"{name} {command.args[1]}".upper()
         return name.upper()
+
+    def _resend_goes_to_same_node(self, command: PipelineCommand) -> bool:
+        """
+        Whether a command sent again on its own goes to the node it failed on, as
+        long as the slot map stays: its keys route it, and only to the primary.
+        """
+        if command.command_policies.request_policy not in _SLOT_ROUTED_POLICIES:
+            return False
+        if is_zero_key_eval_command(*command.args):
+            # Sent to a random slot
+            return False
+        reads_from_replicas = (
+            self._pipe.read_from_replicas
+            or self._pipe.load_balancing_strategy is not None
+        ) and self._pipe._is_replica_safe(command.args[0])
+        return not reads_from_replicas
 
     def _retry_failed_nodes(self, command: PipelineCommand) -> Any:
         """
