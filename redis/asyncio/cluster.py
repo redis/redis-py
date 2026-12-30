@@ -1189,6 +1189,22 @@ class RedisCluster(
         """Get all nodes of the cluster."""
         return list(self.nodes_manager.nodes_cache.values())
 
+    async def disconnect_connection_pools(self) -> None:
+        """
+        Disconnect all connections held by the cluster's node pools.
+
+        Connection pools of nodes that are already disconnected are left as
+        they are, mirroring ``redis.cluster.RedisCluster``.
+        """
+
+        async def disconnect(node: "ClusterNode") -> None:
+            try:
+                await node.disconnect()
+            except OSError:
+                pass
+
+        await asyncio.gather(*(disconnect(node) for node in self.get_nodes()))
+
     def get_primaries(self) -> List["ClusterNode"]:
         """Get the primary nodes of the cluster."""
         return self.nodes_manager.get_nodes_by_server_type(PRIMARY)
