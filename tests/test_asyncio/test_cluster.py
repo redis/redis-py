@@ -5042,6 +5042,24 @@ class TestRedisClusterObj:
 class TestRedisClusterObjMocked:
     """RedisCluster behaviour checked against mocked nodes; no server needed."""
 
+    async def test_disconnect_connection_pools(self) -> None:
+        cluster = await get_mocked_redis_client(host=default_host, port=default_port)
+        nodes = cluster.get_nodes()
+        disconnected = []
+
+        async def disconnect(node: ClusterNode) -> None:
+            disconnected.append(node.name)
+            if node is nodes[0]:
+                raise OSError("already disconnected")
+
+        with mock.patch.object(
+            ClusterNode, "disconnect", autospec=True, side_effect=disconnect
+        ):
+            await cluster.disconnect_connection_pools()
+
+        assert disconnected == [node.name for node in nodes]
+        await cluster.aclose()
+
     async def test_aclosing(self) -> None:
         cluster = await get_mocked_redis_client(host=default_host, port=default_port)
         called = 0
