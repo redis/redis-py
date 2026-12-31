@@ -46,25 +46,28 @@ def parse_info(response, **options):
     info = {}
     response = str_if_bytes(response)
 
+    def parse_scalar(value):
+        try:
+            if "." in value:
+                return float(value)
+            else:
+                return int(value)
+        except ValueError:
+            return value
+
     def get_value(value):
         if "," not in value and "=" not in value:
-            try:
-                if "." in value:
-                    return float(value)
-                else:
-                    return int(value)
-            except ValueError:
-                return value
+            return parse_scalar(value)
         elif "=" not in value:
-            return [get_value(v) for v in value.split(",") if v]
+            return [parse_scalar(v) for v in value.split(",") if v]
         else:
             sub_dict = {}
             for item in value.split(","):
                 if not item:
                     continue
                 if "=" in item:
-                    k, v = item.rsplit("=", 1)
-                    sub_dict[k] = get_value(v)
+                    k, v = item.split("=", 1)
+                    sub_dict[k] = parse_scalar(v)
                 else:
                     sub_dict[item] = True
             return sub_dict
