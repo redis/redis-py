@@ -91,6 +91,14 @@ list_two:a b=foo,,c,d=bar,e,
 
 
 @pytest.mark.fixed_client
+def test_parse_info_value_with_equals():
+    info_output = "custom:key=a=b,token=abc=="
+    info = parse_info(info_output)
+
+    assert info["custom"] == {"key": "a=b", "token": "abc=="}
+
+
+@pytest.mark.fixed_client
 def test_parse_client_list():
     response = "id=7 addr=/tmp/redis sock/redis.sock:0 fd=9 name=test=_complex_[name] age=-1 idle=0 cmd=client|list user=default lib-name=go-redis(,go1.24.4) lib-ver="
     expected = [
