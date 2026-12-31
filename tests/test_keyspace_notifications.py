@@ -1058,6 +1058,45 @@ class TestClusterKeyspaceNotificationsMocked:
                 refresh_thread.join(timeout=2.0)
             notifications.close()
 
+    def test_periodic_refresh_preserves_load_balancer_cursor_when_topology_unchanged(
+        self,
+    ):
+        """Ensure unchanged periodic topology checks keep ROUND_ROBIN_REPLICAS cursor."""
+        from redis.cluster import LoadBalancer, LoadBalancingStrategy
+
+        node1, _ = self._create_mock_node("127.0.0.1:7000", "127.0.0.1", 7000, "primary")
+        replica1, _ = self._create_mock_node(
+            "127.0.0.1:7001", "127.0.0.1", 7001, "replica"
+        )
+        replica2, _ = self._create_mock_node(
+            "127.0.0.1:7002", "127.0.0.1", 7002, "replica"
+        )
+        cluster = self._create_mock_cluster([node1])
+        lb = LoadBalancer()
+        cluster.nodes_manager.read_load_balancer = lb
+        cluster.nodes_manager.nodes_cache = {
+            node1.name: node1,
+            replica1.name: replica1,
+            replica2.name: replica2,
+        }
+        cluster.nodes_manager.initialize.side_effect = lb.reset
+
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        first_idx = lb.get_server_index(
+            node1.name, 3, LoadBalancingStrategy.ROUND_ROBIN_REPLICAS
+        )
+        assert first_idx == 1
+
+        notifications._do_refresh_subscriptions()
+        second_idx = lb.get_server_index(
+            node1.name, 3, LoadBalancingStrategy.ROUND_ROBIN_REPLICAS
+        )
+        assert second_idx == 2
+
+        notifications.close()
+
 
 @pytest.mark.onlycluster
 class TestClusterKeyspaceNotifications:

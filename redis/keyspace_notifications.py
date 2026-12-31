@@ -2205,12 +2205,53 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
         ):
             refresh_thread.join(timeout=timeout)
 
+    def _snapshot_topology_signature(self, nodes_manager):
+        nodes_cache = getattr(nodes_manager, "nodes_cache", None)
+        if isinstance(nodes_cache, dict) and nodes_cache:
+            return {
+                name: getattr(node, "server_type", None)
+                for name, node in nodes_cache.items()
+            }
+        return {node.name for node in self._get_all_primary_nodes()}
+
+    @staticmethod
+    def _snapshot_load_balancer_state(nodes_manager):
+        load_balancer = getattr(nodes_manager, "read_load_balancer", None)
+        primary_to_idx = getattr(load_balancer, "primary_to_idx", None)
+        if not isinstance(primary_to_idx, dict):
+            return None, None
+        lb_lock = getattr(load_balancer, "_lock", None)
+        if lb_lock is not None:
+            with lb_lock:
+                return load_balancer, dict(primary_to_idx)
+        return load_balancer, dict(primary_to_idx)
+
+    @staticmethod
+    def _restore_load_balancer_state(load_balancer, saved_state):
+        if load_balancer is None or not saved_state:
+            return
+        primary_to_idx = getattr(load_balancer, "primary_to_idx", None)
+        if not isinstance(primary_to_idx, dict):
+            return
+        lb_lock = getattr(load_balancer, "_lock", None)
+        if lb_lock is not None:
+            with lb_lock:
+                for primary, idx in saved_state.items():
+                    primary_to_idx.setdefault(primary, idx)
+        else:
+            for primary, idx in saved_state.items():
+                primary_to_idx.setdefault(primary, idx)
+
     def _do_refresh_subscriptions(self) -> None:
         """Refresh cluster topology and resubscribe missing or replaced primaries."""
         if not self.subscribed:
             return
         nodes_manager = getattr(self.cluster, "nodes_manager", None)
         if nodes_manager is not None and hasattr(nodes_manager, "initialize"):
+            before_topology = self._snapshot_topology_signature(nodes_manager)
+            load_balancer, saved_lb_state = self._snapshot_load_balancer_state(
+                nodes_manager
+            )
             try:
                 nodes_manager.initialize()
             except Exception:
@@ -2218,6 +2259,13 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
                     "Failed to refresh cluster topology",
                     exc_info=True,
                 )
+            finally:
+                if (
+                    saved_lb_state
+                    and self._snapshot_topology_signature(nodes_manager)
+                    == before_topology
+                ):
+                    self._restore_load_balancer_state(load_balancer, saved_lb_state)
         if not self.subscribed:
             return
         current_primaries = {node.name for node in self._get_all_primary_nodes()}
