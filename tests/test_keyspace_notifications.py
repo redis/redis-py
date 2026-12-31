@@ -1023,6 +1023,41 @@ class TestClusterKeyspaceNotificationsMocked:
 
         notifications.close()
 
+    def test_get_message_positive_timeout_bounds_slow_refresh(self):
+        """Ensure get_message(timeout > 0) returns near the deadline on slow refresh."""
+        import threading
+        import time
+
+        node1, pubsub1 = self._create_mock_node(
+            "127.0.0.1:7000", "127.0.0.1", 7000, "primary"
+        )
+        cluster = self._create_mock_cluster([node1])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        refresh_started = threading.Event()
+        release_refresh = threading.Event()
+
+        def slow_initialize():
+            refresh_started.set()
+            release_refresh.wait(timeout=5.0)
+
+        cluster.nodes_manager.initialize.side_effect = slow_initialize
+        notifications._last_topology_check = 0.0
+
+        start = time.monotonic()
+        try:
+            assert notifications.get_message(timeout=0.05) is None
+            elapsed = time.monotonic() - start
+            assert refresh_started.is_set()
+            assert elapsed < 0.5
+        finally:
+            release_refresh.set()
+            refresh_thread = notifications._refresh_thread
+            if refresh_thread is not None:
+                refresh_thread.join(timeout=2.0)
+            notifications.close()
+
 
 @pytest.mark.onlycluster
 class TestClusterKeyspaceNotifications:

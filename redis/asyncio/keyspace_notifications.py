@@ -849,10 +849,13 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
         end_time = start_time + timeout
 
         while True:
-            if time.monotonic() >= end_time:
+            remaining = end_time - time.monotonic()
+            if remaining <= 0:
                 return None
 
-            await self._maybe_refresh_subscriptions()
+            await self._maybe_refresh_subscriptions(timeout=remaining)
+            if self._closed or time.monotonic() >= end_time:
+                return None
 
             pubsubs = list(self._node_pubsubs.values())
             if not pubsubs:
@@ -993,16 +996,30 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
             if self._refresh_task is asyncio.current_task():
                 self._refresh_task = None
 
-    async def _maybe_refresh_subscriptions(self) -> None:
+    async def _maybe_refresh_subscriptions(self, timeout: float | None = None) -> None:
         """Periodically retry refresh when subscribed nodes diverge from primaries."""
         if not self._needs_topology_refresh():
             return
-        self._last_topology_check = time.monotonic()
-        self._refresh_in_progress = True
-        try:
-            await self._do_refresh_subscriptions()
-        finally:
-            self._refresh_in_progress = False
+        if timeout is None:
+            self._last_topology_check = time.monotonic()
+            self._refresh_in_progress = True
+            try:
+                await self._do_refresh_subscriptions()
+            finally:
+                self._refresh_in_progress = False
+            return
+        if timeout <= 0:
+            return
+        self._schedule_refresh_subscriptions()
+        refresh_task = self._refresh_task
+        if refresh_task is not None and not refresh_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(refresh_task), timeout=timeout)
+            except asyncio.TimeoutError:
+                return
+            except asyncio.CancelledError:
+                if not self._closed:
+                    raise
 
     async def _do_refresh_subscriptions(self) -> None:
         """Refresh cluster topology and resubscribe missing or replaced primaries."""
@@ -1107,21 +1124,33 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
             for node_name in new_nodes:
                 if self._closed:
                     return
+                patterns = dict(self._subscribed_patterns)
+                channels = dict(self._subscribed_channels)
                 node = current_primaries[node_name]
                 pubsub = await self._ensure_node_pubsub(node)
+                if self._closed:
+                    await self._cleanup_node(node_name)
+                    return
 
                 try:
-                    if self._subscribed_patterns:
-                        await pubsub.psubscribe(**self._subscribed_patterns)
-                    if self._subscribed_channels:
-                        await pubsub.subscribe(**self._subscribed_channels)
+                    if patterns:
+                        await pubsub.psubscribe(**patterns)
+                    if channels:
+                        await pubsub.subscribe(**channels)
                 except Exception:
                     # Subscription failed - remove from dict so retry is possible
                     await self._cleanup_node(node_name)
+                    if self._closed:
+                        return
                     failed_nodes.append(node_name)
+                    continue
+
+                if self._closed:
+                    await self._cleanup_node(node_name)
+                    return
 
             # Raise after attempting all nodes so we don't skip any
-            if failed_nodes:
+            if failed_nodes and not self._closed:
                 raise ConnectionError(
                     f"Failed to subscribe to cluster nodes: {', '.join(failed_nodes)}"
                 )
@@ -1135,8 +1164,15 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
             refresh_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await refresh_task
-        async with self._refresh_lock:
+        acquired = False
+        if not self._refresh_lock.locked():
+            await self._refresh_lock.acquire()
+            acquired = True
+        try:
             for node_name in list(self._node_pubsubs.keys()):
                 await self._cleanup_node(node_name)
             self._subscribed_patterns.clear()
             self._subscribed_channels.clear()
+        finally:
+            if acquired:
+                self._refresh_lock.release()

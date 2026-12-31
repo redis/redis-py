@@ -2013,10 +2013,13 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
 
         while True:
             # Check if we've exceeded the total timeout
-            if time.monotonic() >= end_time:
+            remaining = end_time - time.monotonic()
+            if remaining <= 0:
                 return None
 
-            self._maybe_refresh_subscriptions()
+            self._maybe_refresh_subscriptions(timeout=remaining)
+            if self._closed or time.monotonic() >= end_time:
+                return None
 
             pubsubs = list(self._node_pubsubs.values())
             if not pubsubs:
@@ -2134,18 +2137,18 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
             if notification is not None:
                 yield notification
 
-    def _schedule_refresh_subscriptions(self) -> None:
+    def _schedule_refresh_subscriptions(self) -> threading.Thread | None:
         """Schedule a non-blocking background topology refresh when due."""
         if not self.subscribed:
-            return
+            return None
         with self._refresh_state_lock:
             if self._refresh_in_progress or (
                 self._refresh_thread is not None and self._refresh_thread.is_alive()
             ):
-                return
+                return None
             now = time.monotonic()
             if now - self._last_topology_check < self._topology_check_interval:
-                return
+                return None
             self._last_topology_check = now
             self._refresh_in_progress = True
             thread = threading.Thread(
@@ -2155,6 +2158,7 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
             )
             self._refresh_thread = thread
             thread.start()
+            return thread
 
     def _run_background_refresh(self) -> None:
         """Execute a topology refresh on the background daemon thread."""
@@ -2171,23 +2175,35 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
                 if self._refresh_thread is threading.current_thread():
                     self._refresh_thread = None
 
-    def _maybe_refresh_subscriptions(self) -> None:
+    def _maybe_refresh_subscriptions(self, timeout: float | None = None) -> None:
         """Periodically retry refresh when subscribed nodes diverge from primaries."""
         if not self.subscribed:
             return
-        with self._refresh_state_lock:
-            if self._refresh_in_progress:
-                return
-            now = time.monotonic()
-            if now - self._last_topology_check < self._topology_check_interval:
-                return
-            self._last_topology_check = now
-            self._refresh_in_progress = True
-        try:
-            self._do_refresh_subscriptions()
-        finally:
+        if timeout is None:
             with self._refresh_state_lock:
-                self._refresh_in_progress = False
+                if self._refresh_in_progress or (
+                    self._refresh_thread is not None and self._refresh_thread.is_alive()
+                ):
+                    return
+                now = time.monotonic()
+                if now - self._last_topology_check < self._topology_check_interval:
+                    return
+                self._last_topology_check = now
+                self._refresh_in_progress = True
+            try:
+                self._do_refresh_subscriptions()
+            finally:
+                with self._refresh_state_lock:
+                    self._refresh_in_progress = False
+            return
+        if timeout <= 0:
+            return
+        refresh_thread = self._schedule_refresh_subscriptions()
+        if (
+            refresh_thread is not None
+            and refresh_thread is not threading.current_thread()
+        ):
+            refresh_thread.join(timeout=timeout)
 
     def _do_refresh_subscriptions(self) -> None:
         """Refresh cluster topology and resubscribe missing or replaced primaries."""
