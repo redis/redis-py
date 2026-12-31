@@ -2282,21 +2282,30 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
             for node_name in new_nodes:
                 if self._closed:
                     return
+                patterns = dict(self._subscribed_patterns)
+                channels = dict(self._subscribed_channels)
                 node = current_primaries[node_name]
                 pubsub = self._ensure_node_pubsub(node)
 
                 try:
-                    if self._subscribed_patterns:
-                        pubsub.psubscribe(**self._subscribed_patterns)
-                    if self._subscribed_channels:
-                        pubsub.subscribe(**self._subscribed_channels)
+                    if patterns:
+                        pubsub.psubscribe(**patterns)
+                    if channels:
+                        pubsub.subscribe(**channels)
                 except Exception:
                     # Subscription failed - remove from dict so retry is possible
                     self._cleanup_node(node_name)
+                    if self._closed:
+                        return
                     failed_nodes.append(node_name)
+                    continue
+
+                if self._closed:
+                    self._cleanup_node(node_name)
+                    return
 
             # Raise after attempting all nodes so we don't skip any
-            if failed_nodes:
+            if failed_nodes and not self._closed:
                 raise ConnectionError(
                     f"Failed to subscribe to cluster nodes: {', '.join(failed_nodes)}"
                 )
@@ -2311,8 +2320,12 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
             and refresh_thread is not threading.current_thread()
         ):
             refresh_thread.join(timeout=0.5)
-        with self._refresh_lock:
+        acquired = self._refresh_lock.acquire(blocking=False)
+        try:
             for node_name in list(self._node_pubsubs.keys()):
                 self._cleanup_node(node_name)
             self._subscribed_patterns.clear()
             self._subscribed_channels.clear()
+        finally:
+            if acquired:
+                self._refresh_lock.release()

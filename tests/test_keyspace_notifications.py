@@ -924,6 +924,51 @@ class TestClusterKeyspaceNotificationsMocked:
         notifications._refresh_in_progress = False
         notifications.close()
 
+    def test_close_does_not_block_on_stuck_refresh_lock(self):
+        """Ensure close() returns promptly when refresh_subscriptions holds _refresh_lock."""
+        import threading
+        import time
+
+        node1, pubsub1 = self._create_mock_node(
+            "127.0.0.1:7000", "127.0.0.1", 7000, "primary"
+        )
+        node2, pubsub2 = self._create_mock_node(
+            "127.0.0.1:7001", "127.0.0.1", 7001, "primary"
+        )
+        cluster = self._create_mock_cluster([node1])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        subscribe_entered = threading.Event()
+        release_subscribe = threading.Event()
+
+        def blocking_subscribe(**kwargs):
+            subscribe_entered.set()
+            release_subscribe.wait(timeout=5.0)
+
+        pubsub2.subscribe.side_effect = blocking_subscribe
+        cluster.get_primaries.return_value = [node1, node2]
+
+        refresh_thread = threading.Thread(target=notifications.refresh_subscriptions)
+        refresh_thread.start()
+        assert subscribe_entered.wait(timeout=2.0)
+
+        with notifications._refresh_state_lock:
+            notifications._refresh_thread = refresh_thread
+
+        start = time.monotonic()
+        try:
+            notifications.close()
+            elapsed = time.monotonic() - start
+            assert elapsed < 2.0
+            assert not notifications.subscribed
+            assert not notifications._subscribed_patterns
+            assert not notifications._subscribed_channels
+            assert not notifications._node_pubsubs
+        finally:
+            release_subscribe.set()
+            refresh_thread.join(timeout=2.0)
+
     def test_get_message_rechecks_empty_subscriptions_before_timeout(self, monkeypatch):
         """Ensure empty _node_pubsubs retries at topology-check intervals before deadline."""
         node1, pubsub1 = self._create_mock_node(
