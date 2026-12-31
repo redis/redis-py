@@ -38,6 +38,7 @@ Redis Cluster Example:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import logging
 import time
@@ -648,9 +649,15 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
 
         # Lock for topology refresh operations
         self._refresh_lock = asyncio.Lock()
+        self._refresh_task: asyncio.Task[None] | None = None
+        self._refresh_in_progress = False
 
         # Current pubsub index for round-robin polling
         self._poll_index = 0
+
+        # Throttle periodic topology checks so dropped nodes are retried
+        self._last_topology_check: float = 0.0
+        self._topology_check_interval: float = 1.0
 
     @property
     def subscribed(self) -> bool:
@@ -826,35 +833,46 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
         if self._closed:
             return None
 
-        total_nodes = len(self._node_pubsubs)
-        if total_nodes == 0:
-            # Sleep for the requested timeout so callers that loop
-            # (run(), listen) don't spin the CPU when all node
-            # connections have been cleaned up.
-            if timeout > 0:
-                await asyncio.sleep(timeout)
-            return None
-
         if ignore_subscribe_messages is None:
             ignore_subscribe_messages = self.ignore_subscribe_messages
 
         # Handle timeout=0 as a single non-blocking poll over all pubsubs
+        # without triggering blocking topology rediscovery I/O; any due
+        # recovery runs in a deduplicated background task.
         if timeout == 0.0:
+            self._schedule_refresh_subscriptions()
+            if not self._node_pubsubs:
+                return None
             return await self._poll_all_nodes_once(ignore_subscribe_messages)
-
-        # Calculate per-node timeout for each poll
-        per_node_timeout = min(0.1, timeout / max(total_nodes, 1))
 
         start_time = time.monotonic()
         end_time = start_time + timeout
 
         while True:
-            if time.monotonic() >= end_time:
+            remaining = end_time - time.monotonic()
+            if remaining <= 0:
+                return None
+
+            await self._maybe_refresh_subscriptions(timeout=remaining)
+            if self._closed or time.monotonic() >= end_time:
                 return None
 
             pubsubs = list(self._node_pubsubs.values())
             if not pubsubs:
-                return None
+                # Sleep in topology-check intervals (capped by remaining timeout)
+                # so callers that loop (run(), listen) don't spin the CPU
+                # while still retrying dropped primaries before the deadline.
+                remaining = end_time - time.monotonic()
+                if remaining <= 0:
+                    return None
+                interval = max(self._topology_check_interval, 0.0)
+                sleep_time = min(remaining, interval) if interval > 0 else remaining
+                await asyncio.sleep(sleep_time)
+                continue
+
+            # Calculate per-node timeout for each poll
+            total_nodes = len(pubsubs)
+            per_node_timeout = min(0.1, timeout / max(total_nodes, 1))
 
             # Round-robin polling
             self._poll_index = self._poll_index % len(pubsubs)
@@ -907,13 +925,23 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
                     # Refresh before returning if any node had an error,
                     # so the next poll cycle has fresh state.
                     if had_error:
-                        await self._refresh_subscriptions_on_error()
+                        await self._refresh_on_poll_error()
                     return notification
 
         # Refresh after polling all nodes if any had errors
         if had_error:
-            await self._refresh_subscriptions_on_error()
+            await self._refresh_on_poll_error()
         return None
+
+    async def _refresh_on_poll_error(self) -> None:
+        """Refresh after a non-blocking poll error unless a refresh is already active."""
+        if (
+            self._refresh_in_progress
+            or (self._refresh_task is not None and not self._refresh_task.done())
+            or self._refresh_lock.locked()
+        ):
+            return
+        await self._refresh_subscriptions_on_error()
 
     async def listen(self) -> AsyncIterator[KeyNotification]:
         """
@@ -932,6 +960,144 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
             notification = await self.get_message(timeout=1.0)
             if notification is not None:
                 yield notification
+
+    def _needs_topology_refresh(self) -> bool:
+        """Return True if a periodic topology refresh is due and not running."""
+        if not self.subscribed or self._refresh_in_progress:
+            return False
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return False
+        return (
+            time.monotonic() - self._last_topology_check
+            >= self._topology_check_interval
+        )
+
+    def _schedule_refresh_subscriptions(self) -> None:
+        """Schedule a non-blocking background topology refresh task when due."""
+        if not self._needs_topology_refresh():
+            return
+        self._last_topology_check = time.monotonic()
+        self._refresh_in_progress = True
+        self._refresh_task = asyncio.create_task(self._run_background_refresh())
+
+    async def _run_background_refresh(self) -> None:
+        """Execute a topology refresh in a deduplicated background task."""
+        try:
+            await self._do_refresh_subscriptions()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Background cluster topology refresh failed",
+                exc_info=True,
+            )
+        finally:
+            self._refresh_in_progress = False
+            if self._refresh_task is asyncio.current_task():
+                self._refresh_task = None
+
+    async def _maybe_refresh_subscriptions(self, timeout: float | None = None) -> None:
+        """Periodically retry refresh when subscribed nodes diverge from primaries."""
+        if not self._needs_topology_refresh():
+            return
+        if timeout is None:
+            self._last_topology_check = time.monotonic()
+            self._refresh_in_progress = True
+            try:
+                await self._do_refresh_subscriptions()
+            finally:
+                self._refresh_in_progress = False
+            return
+        if timeout <= 0:
+            return
+        self._schedule_refresh_subscriptions()
+        refresh_task = self._refresh_task
+        if refresh_task is not None and not refresh_task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(refresh_task), timeout=timeout)
+            except asyncio.TimeoutError:
+                return
+            except asyncio.CancelledError:
+                if not self._closed:
+                    raise
+
+    def _snapshot_topology_signature(self, nodes_manager):
+        nodes_cache = getattr(nodes_manager, "nodes_cache", None)
+        if isinstance(nodes_cache, dict) and nodes_cache:
+            return {
+                name: getattr(node, "server_type", None)
+                for name, node in nodes_cache.items()
+            }
+        return {node.name for node in self._get_all_primary_nodes()}
+
+    @staticmethod
+    def _snapshot_load_balancer_state(nodes_manager):
+        load_balancer = getattr(nodes_manager, "read_load_balancer", None)
+        primary_to_idx = getattr(load_balancer, "primary_to_idx", None)
+        if not isinstance(primary_to_idx, dict):
+            return None, None
+        lb_lock = getattr(load_balancer, "_lock", None)
+        if lb_lock is not None:
+            with lb_lock:
+                return load_balancer, dict(primary_to_idx)
+        return load_balancer, dict(primary_to_idx)
+
+    @staticmethod
+    def _restore_load_balancer_state(load_balancer, saved_state):
+        if load_balancer is None or not saved_state:
+            return
+        primary_to_idx = getattr(load_balancer, "primary_to_idx", None)
+        if not isinstance(primary_to_idx, dict):
+            return
+        lb_lock = getattr(load_balancer, "_lock", None)
+        if lb_lock is not None:
+            with lb_lock:
+                for primary, idx in saved_state.items():
+                    primary_to_idx.setdefault(primary, idx)
+        else:
+            for primary, idx in saved_state.items():
+                primary_to_idx.setdefault(primary, idx)
+
+    async def _do_refresh_subscriptions(self) -> None:
+        """Refresh cluster topology and resubscribe missing or replaced primaries."""
+        if not self.subscribed:
+            return
+        nodes_manager = getattr(self.cluster, "nodes_manager", None)
+        if nodes_manager is not None and hasattr(nodes_manager, "initialize"):
+            before_topology = self._snapshot_topology_signature(nodes_manager)
+            load_balancer, saved_lb_state = self._snapshot_load_balancer_state(
+                nodes_manager
+            )
+            try:
+                res = nodes_manager.initialize()
+                if inspect.isawaitable(res):
+                    await res
+                commands_parser = getattr(self.cluster, "commands_parser", None)
+                default_node = getattr(nodes_manager, "default_node", None)
+                if commands_parser is not None and default_node is not None:
+                    if getattr(commands_parser, "commands", None):
+                        commands_parser.node = default_node
+                    elif hasattr(commands_parser, "initialize"):
+                        init_res = commands_parser.initialize(default_node)
+                        if inspect.isawaitable(init_res):
+                            await init_res
+            except Exception:
+                logger.warning(
+                    "Failed to refresh cluster topology",
+                    exc_info=True,
+                )
+            finally:
+                if (
+                    saved_lb_state
+                    and self._snapshot_topology_signature(nodes_manager)
+                    == before_topology
+                ):
+                    self._restore_load_balancer_state(load_balancer, saved_lb_state)
+        if not self.subscribed:
+            return
+        current_primaries = {node.name for node in self._get_all_primary_nodes()}
+        if current_primaries != set(self._node_pubsubs.keys()):
+            await self._refresh_subscriptions_on_error()
 
     async def _refresh_subscriptions_on_error(self):
         """
@@ -974,6 +1140,9 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
         3. Re-creates broken pubsub connections for existing nodes
         """
         async with self._refresh_lock:
+            if self._closed:
+                return
+
             current_primaries = {
                 node.name: node for node in self._get_all_primary_nodes()
             }
@@ -1001,21 +1170,35 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
             new_nodes = set(current_primaries.keys()) - set(self._node_pubsubs.keys())
             failed_nodes: list[str] = []
             for node_name in new_nodes:
+                if self._closed:
+                    return
+                patterns = dict(self._subscribed_patterns)
+                channels = dict(self._subscribed_channels)
                 node = current_primaries[node_name]
                 pubsub = await self._ensure_node_pubsub(node)
+                if self._closed:
+                    await self._cleanup_node(node_name)
+                    return
 
                 try:
-                    if self._subscribed_patterns:
-                        await pubsub.psubscribe(**self._subscribed_patterns)
-                    if self._subscribed_channels:
-                        await pubsub.subscribe(**self._subscribed_channels)
+                    if patterns:
+                        await pubsub.psubscribe(**patterns)
+                    if channels:
+                        await pubsub.subscribe(**channels)
                 except Exception:
                     # Subscription failed - remove from dict so retry is possible
                     await self._cleanup_node(node_name)
+                    if self._closed:
+                        return
                     failed_nodes.append(node_name)
+                    continue
+
+                if self._closed:
+                    await self._cleanup_node(node_name)
+                    return
 
             # Raise after attempting all nodes so we don't skip any
-            if failed_nodes:
+            if failed_nodes and not self._closed:
                 raise ConnectionError(
                     f"Failed to subscribe to cluster nodes: {', '.join(failed_nodes)}"
                 )
@@ -1023,7 +1206,21 @@ class AsyncClusterKeyspaceNotifications(AbstractAsyncKeyspaceNotifications):
     async def aclose(self):
         """Close all pubsub connections and clean up resources."""
         self._closed = True
-        for node_name in list(self._node_pubsubs.keys()):
-            await self._cleanup_node(node_name)
-        self._subscribed_patterns.clear()
-        self._subscribed_channels.clear()
+        refresh_task = self._refresh_task
+        self._refresh_task = None
+        if refresh_task is not None and not refresh_task.done():
+            refresh_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await refresh_task
+        acquired = False
+        if not self._refresh_lock.locked():
+            await self._refresh_lock.acquire()
+            acquired = True
+        try:
+            for node_name in list(self._node_pubsubs.keys()):
+                await self._cleanup_node(node_name)
+            self._subscribed_patterns.clear()
+            self._subscribed_channels.clear()
+        finally:
+            if acquired:
+                self._refresh_lock.release()

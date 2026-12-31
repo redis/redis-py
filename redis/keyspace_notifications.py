@@ -1813,9 +1813,16 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
 
         # Lock for topology refresh operations
         self._refresh_lock = threading.Lock()
+        self._refresh_state_lock = threading.Lock()
+        self._refresh_thread: threading.Thread | None = None
+        self._refresh_in_progress = False
 
         # Current pubsub index for round-robin polling
         self._poll_index = 0
+
+        # Throttle periodic topology checks so dropped nodes are retried
+        self._last_topology_check: float = 0.0
+        self._topology_check_interval: float = 1.0
 
     @property
     def subscribed(self) -> bool:
@@ -1987,39 +1994,50 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
         if self._closed:
             return None
 
-        total_nodes = len(self._node_pubsubs)
-        if total_nodes == 0:
-            # Sleep for the requested timeout so callers that loop
-            # (run_in_thread, listen) don't spin the CPU when all node
-            # connections have been cleaned up.
-            if timeout > 0:
-                time.sleep(timeout)
-            return None
-
         # Use instance default if not specified
         if ignore_subscribe_messages is None:
             ignore_subscribe_messages = self.ignore_subscribe_messages
 
-        # Handle timeout=0 as a single non-blocking poll over all pubsubs
+        # Handle timeout=0 as a single non-blocking poll over all pubsubs.
         # This matches the expected semantics of PubSub.get_message(timeout=0)
+        # without triggering blocking topology rediscovery I/O; any due
+        # recovery runs on a background daemon thread.
         if timeout == 0.0:
+            self._schedule_refresh_subscriptions()
+            if not self._node_pubsubs:
+                return None
             return self._poll_all_nodes_once(ignore_subscribe_messages)
-
-        # Calculate per-node timeout for each poll
-        # Use a small timeout per node to allow round-robin polling
-        per_node_timeout = min(0.1, timeout / max(total_nodes, 1))
 
         start_time = time.monotonic()
         end_time = start_time + timeout
 
         while True:
             # Check if we've exceeded the total timeout
-            if time.monotonic() >= end_time:
+            remaining = end_time - time.monotonic()
+            if remaining <= 0:
+                return None
+
+            self._maybe_refresh_subscriptions(timeout=remaining)
+            if self._closed or time.monotonic() >= end_time:
                 return None
 
             pubsubs = list(self._node_pubsubs.values())
             if not pubsubs:
-                return None
+                # Sleep in topology-check intervals (capped by remaining timeout)
+                # so callers that loop (run_in_thread, listen) don't spin the CPU
+                # while still retrying dropped primaries before the deadline.
+                remaining = end_time - time.monotonic()
+                if remaining <= 0:
+                    return None
+                interval = max(self._topology_check_interval, 0.0)
+                sleep_time = min(remaining, interval) if interval > 0 else remaining
+                time.sleep(sleep_time)
+                continue
+
+            # Calculate per-node timeout for each poll
+            # Use a small timeout per node to allow round-robin polling
+            total_nodes = len(pubsubs)
+            per_node_timeout = min(0.1, timeout / max(total_nodes, 1))
 
             # Round-robin polling
             self._poll_index = self._poll_index % len(pubsubs)
@@ -2081,13 +2099,24 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
                     # Refresh before returning if any node had an error,
                     # so the next poll cycle has fresh state.
                     if had_error:
-                        self._refresh_subscriptions_on_error()
+                        self._refresh_on_poll_error()
                     return notification
 
         # Refresh after polling all nodes if any had errors
         if had_error:
-            self._refresh_subscriptions_on_error()
+            self._refresh_on_poll_error()
         return None
+
+    def _refresh_on_poll_error(self) -> None:
+        """Refresh after a non-blocking poll error unless a refresh is already active."""
+        with self._refresh_state_lock:
+            if self._refresh_in_progress or (
+                self._refresh_thread is not None and self._refresh_thread.is_alive()
+            ):
+                return
+        if self._refresh_lock.locked():
+            return
+        self._refresh_subscriptions_on_error()
 
     def listen(self):
         """
@@ -2107,6 +2136,143 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
             notification = self.get_message(timeout=1.0)
             if notification is not None:
                 yield notification
+
+    def _schedule_refresh_subscriptions(self) -> threading.Thread | None:
+        """Schedule a non-blocking background topology refresh when due."""
+        if not self.subscribed:
+            return None
+        with self._refresh_state_lock:
+            if self._refresh_in_progress or (
+                self._refresh_thread is not None and self._refresh_thread.is_alive()
+            ):
+                return None
+            now = time.monotonic()
+            if now - self._last_topology_check < self._topology_check_interval:
+                return None
+            self._last_topology_check = now
+            self._refresh_in_progress = True
+            thread = threading.Thread(
+                target=self._run_background_refresh,
+                name="redis-cluster-keyspace-refresh",
+                daemon=True,
+            )
+            self._refresh_thread = thread
+            thread.start()
+            return thread
+
+    def _run_background_refresh(self) -> None:
+        """Execute a topology refresh on the background daemon thread."""
+        try:
+            self._do_refresh_subscriptions()
+        except Exception:
+            logger.warning(
+                "Background cluster topology refresh failed",
+                exc_info=True,
+            )
+        finally:
+            with self._refresh_state_lock:
+                self._refresh_in_progress = False
+                if self._refresh_thread is threading.current_thread():
+                    self._refresh_thread = None
+
+    def _maybe_refresh_subscriptions(self, timeout: float | None = None) -> None:
+        """Periodically retry refresh when subscribed nodes diverge from primaries."""
+        if not self.subscribed:
+            return
+        if timeout is None:
+            with self._refresh_state_lock:
+                if self._refresh_in_progress or (
+                    self._refresh_thread is not None and self._refresh_thread.is_alive()
+                ):
+                    return
+                now = time.monotonic()
+                if now - self._last_topology_check < self._topology_check_interval:
+                    return
+                self._last_topology_check = now
+                self._refresh_in_progress = True
+            try:
+                self._do_refresh_subscriptions()
+            finally:
+                with self._refresh_state_lock:
+                    self._refresh_in_progress = False
+            return
+        if timeout <= 0:
+            return
+        refresh_thread = self._schedule_refresh_subscriptions()
+        if (
+            refresh_thread is not None
+            and refresh_thread is not threading.current_thread()
+        ):
+            refresh_thread.join(timeout=timeout)
+
+    def _snapshot_topology_signature(self, nodes_manager):
+        nodes_cache = getattr(nodes_manager, "nodes_cache", None)
+        if isinstance(nodes_cache, dict) and nodes_cache:
+            return {
+                name: getattr(node, "server_type", None)
+                for name, node in nodes_cache.items()
+            }
+        return {node.name for node in self._get_all_primary_nodes()}
+
+    @staticmethod
+    def _snapshot_load_balancer_state(nodes_manager):
+        load_balancer = getattr(nodes_manager, "read_load_balancer", None)
+        primary_to_idx = getattr(load_balancer, "primary_to_idx", None)
+        if not isinstance(primary_to_idx, dict):
+            return None, None
+        lb_lock = getattr(load_balancer, "_lock", None)
+        if lb_lock is not None:
+            with lb_lock:
+                return load_balancer, dict(primary_to_idx)
+        return load_balancer, dict(primary_to_idx)
+
+    @staticmethod
+    def _restore_load_balancer_state(load_balancer, saved_state):
+        if load_balancer is None or not saved_state:
+            return
+        primary_to_idx = getattr(load_balancer, "primary_to_idx", None)
+        if not isinstance(primary_to_idx, dict):
+            return
+        lb_lock = getattr(load_balancer, "_lock", None)
+        if lb_lock is not None:
+            with lb_lock:
+                for primary, idx in saved_state.items():
+                    primary_to_idx.setdefault(primary, idx)
+        else:
+            for primary, idx in saved_state.items():
+                primary_to_idx.setdefault(primary, idx)
+
+    def _do_refresh_subscriptions(self) -> None:
+        """Refresh cluster topology and resubscribe missing or replaced primaries."""
+        if not self.subscribed:
+            return
+        nodes_manager = getattr(self.cluster, "nodes_manager", None)
+        if nodes_manager is not None and hasattr(nodes_manager, "initialize"):
+            before_topology = self._snapshot_topology_signature(nodes_manager)
+            load_balancer, saved_lb_state = self._snapshot_load_balancer_state(
+                nodes_manager
+            )
+            try:
+                nodes_manager.initialize()
+            except Exception:
+                logger.warning(
+                    "Failed to refresh cluster topology",
+                    exc_info=True,
+                )
+            finally:
+                if (
+                    saved_lb_state
+                    and self._snapshot_topology_signature(nodes_manager)
+                    == before_topology
+                ):
+                    self._restore_load_balancer_state(load_balancer, saved_lb_state)
+        if not self.subscribed:
+            return
+        current_primaries = {node.name for node in self._get_all_primary_nodes()}
+        with self._refresh_lock:
+            current_subscribed = set(self._node_pubsubs.keys())
+        if current_primaries != current_subscribed:
+            self._refresh_subscriptions_on_error()
 
     def _refresh_subscriptions_on_error(self):
         """
@@ -2148,6 +2314,9 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
         3. Re-creates broken pubsub connections for existing nodes
         """
         with self._refresh_lock:
+            if self._closed:
+                return
+
             current_primaries = {
                 node.name: node for node in self._get_all_primary_nodes()
             }
@@ -2175,21 +2344,32 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
             new_nodes = set(current_primaries.keys()) - set(self._node_pubsubs.keys())
             failed_nodes: list[str] = []
             for node_name in new_nodes:
+                if self._closed:
+                    return
+                patterns = dict(self._subscribed_patterns)
+                channels = dict(self._subscribed_channels)
                 node = current_primaries[node_name]
                 pubsub = self._ensure_node_pubsub(node)
 
                 try:
-                    if self._subscribed_patterns:
-                        pubsub.psubscribe(**self._subscribed_patterns)
-                    if self._subscribed_channels:
-                        pubsub.subscribe(**self._subscribed_channels)
+                    if patterns:
+                        pubsub.psubscribe(**patterns)
+                    if channels:
+                        pubsub.subscribe(**channels)
                 except Exception:
                     # Subscription failed - remove from dict so retry is possible
                     self._cleanup_node(node_name)
+                    if self._closed:
+                        return
                     failed_nodes.append(node_name)
+                    continue
+
+                if self._closed:
+                    self._cleanup_node(node_name)
+                    return
 
             # Raise after attempting all nodes so we don't skip any
-            if failed_nodes:
+            if failed_nodes and not self._closed:
                 raise ConnectionError(
                     f"Failed to subscribe to cluster nodes: {', '.join(failed_nodes)}"
                 )
@@ -2197,7 +2377,19 @@ class ClusterKeyspaceNotifications(AbstractKeyspaceNotifications):
     def close(self):
         """Close all pubsub connections and clean up resources."""
         self._closed = True
-        for node_name in list(self._node_pubsubs.keys()):
-            self._cleanup_node(node_name)
-        self._subscribed_patterns.clear()
-        self._subscribed_channels.clear()
+        with self._refresh_state_lock:
+            refresh_thread = self._refresh_thread
+        if (
+            refresh_thread is not None
+            and refresh_thread is not threading.current_thread()
+        ):
+            refresh_thread.join(timeout=0.5)
+        acquired = self._refresh_lock.acquire(blocking=False)
+        try:
+            for node_name in list(self._node_pubsubs.keys()):
+                self._cleanup_node(node_name)
+            self._subscribed_patterns.clear()
+            self._subscribed_channels.clear()
+        finally:
+            if acquired:
+                self._refresh_lock.release()

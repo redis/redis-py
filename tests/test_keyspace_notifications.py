@@ -818,6 +818,285 @@ class TestClusterKeyspaceNotificationsMocked:
 
         notifications.close()
 
+    def test_get_message_retries_dropped_primary_after_failover(self):
+        """Ensure get_message() resubscribes when primaries diverge from _node_pubsubs."""
+        node1, pubsub1 = self._create_mock_node("127.0.0.1:7000", "127.0.0.1", 7000, "primary")
+        node2, pubsub2 = self._create_mock_node("127.0.0.1:7001", "127.0.0.1", 7001, "primary")
+        cluster = self._create_mock_cluster([node1, node2])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        notifications._cleanup_node(node2.name)
+        node3, pubsub3 = self._create_mock_node("127.0.0.1:7002", "127.0.0.1", 7002, "primary")
+        cluster.get_primaries.return_value = [node1, node3]
+        notifications._last_topology_check = 0.0
+
+        assert notifications.get_message(timeout=0.1) is None
+        cluster.nodes_manager.initialize.assert_called_once()
+        assert node3.name in notifications._node_pubsubs
+        pubsub3.subscribe.assert_called_once()
+
+        notifications.close()
+
+    def test_get_message_timeout_zero_schedules_background_recovery(self):
+        """Ensure timeout=0.0 stays non-blocking while scheduling background resubscription."""
+        import threading
+
+        node1, pubsub1 = self._create_mock_node(
+            "127.0.0.1:7000", "127.0.0.1", 7000, "primary"
+        )
+        node2, pubsub2 = self._create_mock_node(
+            "127.0.0.1:7001", "127.0.0.1", 7001, "primary"
+        )
+        cluster = self._create_mock_cluster([node1, node2])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        notifications._cleanup_node(node2.name)
+        node3, pubsub3 = self._create_mock_node(
+            "127.0.0.1:7002", "127.0.0.1", 7002, "primary"
+        )
+        cluster.get_primaries.return_value = [node1, node3]
+
+        refresh_started = threading.Event()
+        allow_refresh_finish = threading.Event()
+
+        def slow_initialize():
+            refresh_started.set()
+            allow_refresh_finish.wait(timeout=2.0)
+
+        cluster.nodes_manager.initialize.side_effect = slow_initialize
+        notifications._last_topology_check = 0.0
+
+        assert notifications.get_message(timeout=0.0) is None
+        assert refresh_started.wait(timeout=1.0)
+        first_thread = notifications._refresh_thread
+        assert first_thread is not None
+
+        assert notifications.get_message(timeout=0.0) is None
+        assert notifications._refresh_thread is first_thread
+
+        allow_refresh_finish.set()
+        first_thread.join(timeout=2.0)
+        assert not first_thread.is_alive()
+
+        assert cluster.nodes_manager.initialize.call_count == 1
+        assert node3.name in notifications._node_pubsubs
+        pubsub3.subscribe.assert_called_once()
+
+        pubsub3.get_message.return_value = {
+            "type": "message",
+            "channel": b"__keyspace@0__:mykey",
+            "data": b"set",
+            "pattern": None,
+        }
+        notification = notifications.get_message(timeout=0.0)
+        assert notification is not None
+        assert notification.key == "mykey"
+        assert notification.event_type == EventType.SET
+
+        notifications.close()
+
+    def test_get_message_timeout_zero_skips_error_refresh_while_refresh_active(self):
+        """Ensure timeout=0.0 poll errors do not block on an in-progress refresh."""
+        node1, pubsub1 = self._create_mock_node(
+            "127.0.0.1:7000", "127.0.0.1", 7000, "primary"
+        )
+        node2, pubsub2 = self._create_mock_node(
+            "127.0.0.1:7001", "127.0.0.1", 7001, "primary"
+        )
+        cluster = self._create_mock_cluster([node1, node2])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        pubsub1.get_message.side_effect = ConnectionError("closed during refresh")
+        pubsub2.get_message.return_value = None
+        notifications._refresh_in_progress = True
+
+        from unittest.mock import patch
+
+        with patch.object(
+            notifications, "_refresh_subscriptions_on_error"
+        ) as mock_refresh:
+            assert notifications.get_message(timeout=0.0) is None
+            mock_refresh.assert_not_called()
+
+        notifications._refresh_in_progress = False
+        notifications.close()
+
+    def test_close_does_not_block_on_stuck_refresh_lock(self):
+        """Ensure close() returns promptly when refresh_subscriptions holds _refresh_lock."""
+        import threading
+        import time
+
+        node1, pubsub1 = self._create_mock_node(
+            "127.0.0.1:7000", "127.0.0.1", 7000, "primary"
+        )
+        node2, pubsub2 = self._create_mock_node(
+            "127.0.0.1:7001", "127.0.0.1", 7001, "primary"
+        )
+        cluster = self._create_mock_cluster([node1])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        subscribe_entered = threading.Event()
+        release_subscribe = threading.Event()
+
+        def blocking_subscribe(**kwargs):
+            subscribe_entered.set()
+            release_subscribe.wait(timeout=5.0)
+
+        pubsub2.subscribe.side_effect = blocking_subscribe
+        cluster.get_primaries.return_value = [node1, node2]
+
+        refresh_thread = threading.Thread(target=notifications.refresh_subscriptions)
+        refresh_thread.start()
+        assert subscribe_entered.wait(timeout=2.0)
+
+        with notifications._refresh_state_lock:
+            notifications._refresh_thread = refresh_thread
+
+        start = time.monotonic()
+        try:
+            notifications.close()
+            elapsed = time.monotonic() - start
+            assert elapsed < 2.0
+            assert not notifications.subscribed
+            assert not notifications._subscribed_patterns
+            assert not notifications._subscribed_channels
+            assert not notifications._node_pubsubs
+        finally:
+            release_subscribe.set()
+            refresh_thread.join(timeout=2.0)
+
+    def test_get_message_rechecks_empty_subscriptions_before_timeout(self, monkeypatch):
+        """Ensure empty _node_pubsubs retries at topology-check intervals before deadline."""
+        node1, pubsub1 = self._create_mock_node(
+            "127.0.0.1:7000", "127.0.0.1", 7000, "primary"
+        )
+        cluster = self._create_mock_cluster([node1])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        notifications._cleanup_node(node1.name)
+        assert not notifications._node_pubsubs
+
+        now = [10.0]
+        sleeps = []
+
+        def fake_monotonic():
+            return now[0]
+
+        def fake_sleep(duration):
+            sleeps.append(duration)
+            now[0] += duration
+
+        monkeypatch.setattr(
+            "redis.keyspace_notifications.time.monotonic", fake_monotonic
+        )
+        monkeypatch.setattr("redis.keyspace_notifications.time.sleep", fake_sleep)
+
+        attempts = [0]
+
+        def fake_initialize():
+            attempts[0] += 1
+            cluster.get_primaries.return_value = [] if attempts[0] == 1 else [node1]
+
+        cluster.nodes_manager.initialize.side_effect = fake_initialize
+        pubsub1.get_message.return_value = {
+            "type": "message",
+            "channel": b"__keyspace@0__:mykey",
+            "data": b"set",
+            "pattern": None,
+        }
+        notifications._last_topology_check = 0.0
+        notifications._topology_check_interval = 1.0
+
+        notification = notifications.get_message(timeout=3.0)
+        assert sleeps == [1.0]
+        assert cluster.nodes_manager.initialize.call_count == 2
+        assert node1.name in notifications._node_pubsubs
+        assert notification is not None
+        assert notification.key == "mykey"
+        assert notification.event_type == EventType.SET
+        assert now[0] == 11.0
+
+        notifications.close()
+
+    def test_get_message_positive_timeout_bounds_slow_refresh(self):
+        """Ensure get_message(timeout > 0) returns near the deadline on slow refresh."""
+        import threading
+        import time
+
+        node1, pubsub1 = self._create_mock_node(
+            "127.0.0.1:7000", "127.0.0.1", 7000, "primary"
+        )
+        cluster = self._create_mock_cluster([node1])
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        refresh_started = threading.Event()
+        release_refresh = threading.Event()
+
+        def slow_initialize():
+            refresh_started.set()
+            release_refresh.wait(timeout=5.0)
+
+        cluster.nodes_manager.initialize.side_effect = slow_initialize
+        notifications._last_topology_check = 0.0
+
+        start = time.monotonic()
+        try:
+            assert notifications.get_message(timeout=0.05) is None
+            elapsed = time.monotonic() - start
+            assert refresh_started.is_set()
+            assert elapsed < 0.5
+        finally:
+            release_refresh.set()
+            refresh_thread = notifications._refresh_thread
+            if refresh_thread is not None:
+                refresh_thread.join(timeout=2.0)
+            notifications.close()
+
+    def test_periodic_refresh_preserves_load_balancer_cursor_when_topology_unchanged(
+        self,
+    ):
+        """Ensure unchanged periodic topology checks keep ROUND_ROBIN_REPLICAS cursor."""
+        from redis.cluster import LoadBalancer, LoadBalancingStrategy
+
+        node1, _ = self._create_mock_node("127.0.0.1:7000", "127.0.0.1", 7000, "primary")
+        replica1, _ = self._create_mock_node(
+            "127.0.0.1:7001", "127.0.0.1", 7001, "replica"
+        )
+        replica2, _ = self._create_mock_node(
+            "127.0.0.1:7002", "127.0.0.1", 7002, "replica"
+        )
+        cluster = self._create_mock_cluster([node1])
+        lb = LoadBalancer()
+        cluster.nodes_manager.read_load_balancer = lb
+        cluster.nodes_manager.nodes_cache = {
+            node1.name: node1,
+            replica1.name: replica1,
+            replica2.name: replica2,
+        }
+        cluster.nodes_manager.initialize.side_effect = lb.reset
+
+        notifications = ClusterKeyspaceNotifications(cluster)
+        notifications.subscribe(KeyspaceChannel("mykey"))
+
+        first_idx = lb.get_server_index(
+            node1.name, 3, LoadBalancingStrategy.ROUND_ROBIN_REPLICAS
+        )
+        assert first_idx == 1
+
+        notifications._do_refresh_subscriptions()
+        second_idx = lb.get_server_index(
+            node1.name, 3, LoadBalancingStrategy.ROUND_ROBIN_REPLICAS
+        )
+        assert second_idx == 2
+
+        notifications.close()
+
 
 @pytest.mark.onlycluster
 class TestClusterKeyspaceNotifications:
