@@ -707,11 +707,9 @@ class TestExtractExpireFlags:
         "option,value",
         [("ex", True), ("px", False), ("exat", True), ("pxat", False)],
     )
-
     def test_bool_expiry_raises_data_error(self, option, value):
         with pytest.raises(DataError, match=f"{option} must be"):
             extract_expire_flags(**{option: value})
-
 
     def test_exat_as_int(self):
         assert extract_expire_flags(exat=1700000000) == ["EXAT", 1700000000]
