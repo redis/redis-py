@@ -1,5 +1,5 @@
-import copy
 import re
+from collections.abc import Mapping
 
 from ..helpers import nativestr
 
@@ -19,13 +19,26 @@ def bulk_of_jsons(d):
 
 
 def decode_dict_keys(obj):
-    """Decode the keys of the given dictionary with utf-8."""
-    newobj = copy.copy(obj)
-    for k in obj.keys():
-        if isinstance(k, bytes):
-            newobj[k.decode("utf-8")] = newobj[k]
-            newobj.pop(k)
-    return newobj
+    """Decode UTF-8 keys in JSON objects and arrays without modifying them."""
+    parents = set()
+
+    def decode(value):
+        if not isinstance(value, (Mapping, list, tuple)) or id(value) in parents:
+            return value
+        parents.add(id(value))
+        try:
+            if isinstance(value, Mapping):
+                result = {key: decode(item) for key, item in value.items()}
+                for key in value:
+                    if isinstance(key, bytes):
+                        result[key.decode("utf-8")] = result.pop(key)
+                return result
+            items = [decode(item) for item in value]
+            return tuple(items) if isinstance(value, tuple) else items
+        finally:
+            parents.remove(id(value))
+
+    return decode(obj)
 
 
 def unstring(obj):

@@ -1764,3 +1764,31 @@ def test_set_path_key_strips_only_extension(tmp_path, monkeypatch):
     json_client.set_path(Path.root_path(), str(tmp_path))
 
     assert set(captured) == {str(key) for key in expected_keys.values()}
+
+
+@pytest.mark.redismod
+@pytest.mark.parametrize("command", ["set", "merge"])
+def test_json_decode_nested_keys(client, command):
+    obj = {b"flat": 1, "nested": [{b"\xc3\xa9": {b"key": "value"}}]}
+    expected = {"flat": 1, "nested": [{"é": {"key": "value"}}]}
+    original = {b"flat": 1, "nested": [{b"\xc3\xa9": {b"key": "value"}}]}
+    json_client = client.json()
+    json_client.set("decode_keys", "$", {})
+    operation = getattr(json_client, command)
+    with pytest.raises(TypeError):
+        operation("decode_keys", "$", obj)
+    with pytest.raises(UnicodeDecodeError):
+        operation("decode_keys", "$", {b"\xff": 1}, decode_keys=True)
+    with pytest.raises(TypeError):
+        operation("decode_keys", "$", {"key": b"value"}, decode_keys=True)
+    cyclic = {}
+    cyclic["self"] = cyclic
+    with pytest.raises(ValueError, match="Circular reference detected"):
+        operation("decode_keys", "$", cyclic, decode_keys=True)
+    assert operation("decode_keys", "$", obj, decode_keys=True)
+    assert json_client.get("decode_keys") == expected
+    assert obj == original
+    for value in (42, None, [{b"key": "value"}]):
+        assert operation("decode_keys", "$", value, decode_keys=True)
+        expected_value = [{"key": "value"}] if isinstance(value, list) else value
+        assert json_client.get("decode_keys", "$") == [expected_value]

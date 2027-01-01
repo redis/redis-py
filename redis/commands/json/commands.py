@@ -510,8 +510,8 @@ class JSONCommands:
 
         ``nx`` if set to True, set ``value`` only if it does not exist.
         ``xx`` if set to True, set ``value`` only if it exists.
-        ``decode_keys`` If set to True, the keys of ``obj`` will be decoded
-        with utf-8.
+        ``decode_keys`` If set to True, byte keys in ``obj`` are decoded
+        recursively with UTF-8.
         ``fpha`` if set, forces Redis to use the specified floating-point type
         for storing all FP homogeneous arrays in ``obj``.
         Accepts a :class:`FPHAType` enum value or a string
@@ -599,8 +599,8 @@ class JSONCommands:
         Merges a given JSON value into matching paths. Consequently, JSON values
         at matching paths are updated, deleted, or expanded with new children
 
-        ``decode_keys`` If set to True, the keys of ``obj`` will be decoded
-        with utf-8.
+        ``decode_keys`` If set to True, byte keys in ``obj`` are decoded
+        recursively with UTF-8.
 
         For more information see `JSON.MERGE <https://redis.io/commands/json.merge>`_.
         """
