@@ -3237,6 +3237,16 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
                 self._cache.flush()
             else:
                 keys_deleted = self._cache.delete_by_redis_keys(data[1])
+                if self.encoder.decode_responses:
+                    for key in data[1]:
+                        if isinstance(key, bytes):
+                            try:
+                                decoded = self.encoder.decode(key)
+                            except UnicodeDecodeError:
+                                continue
+                            keys_deleted.extend(
+                                self._cache.delete_by_redis_keys([decoded])
+                            )
 
                 if len(keys_deleted) > 0:
                     record_csc_eviction(

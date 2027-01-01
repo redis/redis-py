@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from redis import DataError, ResponseError
 from redis.cache import CacheConfig, CacheKey
+from redis.connection import CacheProxyConnection
 from redis.multidb.client import MultiDBClient
 import redis
 
@@ -7229,3 +7230,46 @@ def test_load_document_uses_responding_multidb_encoder(request, switch_before_se
         old.delete(key)
         old.close()
         new.close()
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.fixed_client
+@skip_if_server_version_lt("7.4.0")
+@pytest.mark.parametrize("encoding,key", [("latin-1", "café"), ("utf-8", b"\xff")])
+def test_load_document_invalidates_non_utf8_cache_keys(request, encoding, key):
+    url = request.config.getoption("--redis-url")
+    client = redis.Redis.from_url(
+        url,
+        protocol=3,
+        encoding=encoding,
+        decode_responses=True,
+        cache_config=CacheConfig(),
+        single_connection_client=True,
+    )
+    writer = redis.Redis.from_url(url, encoding=encoding)
+    byte_key = key.encode(encoding) if isinstance(key, str) else key
+    doc_key = "test:load-document:invalidation"
+    try:
+        writer.set(key, "old")
+        writer.hset(doc_key, mapping={"vector": b"\xff"})
+        assert client.get(key) == "old"
+        assert client.get(byte_key) == "old"
+        drain = CacheProxyConnection._process_pending_invalidations
+
+        def invalidate_after_drain(connection):
+            drain(connection)
+            writer.set(key, "new")
+
+        with mock.patch.object(
+            CacheProxyConnection,
+            "_process_pending_invalidations",
+            invalidate_after_drain,
+        ):
+            doc = client.ft().load_document(doc_key, field_encodings={"vector": None})
+        assert doc.vector == b"\xff"
+        assert client.get(key) == "new"
+        assert client.get(byte_key) == "new"
+    finally:
+        writer.delete(key, doc_key)
+        client.close()
+        writer.close()
