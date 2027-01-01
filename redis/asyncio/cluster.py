@@ -2955,15 +2955,14 @@ class ClusterNode:
         **kwargs: Any,
     ) -> Any:
         transform = kwargs.pop("_response_transform", None)
-        if transform is not None and command == "HGETALL":
-            if connection.encoder.decode_responses:
-                kwargs[NEVER_DECODE] = True
-            else:
-                transform = None
+        if transform is not None and (
+            command != "HGETALL" or not connection.encoder.decode_responses
+        ):
+            transform = None
         try:
-            if NEVER_DECODE in kwargs:
+            if NEVER_DECODE in kwargs or transform is not None:
                 response = await connection.read_response(disable_decoding=True)
-                kwargs.pop(NEVER_DECODE)
+                kwargs.pop(NEVER_DECODE, None)
                 if transform is not None:
                     response = transform(response, connection.encoder)
                 if command == "INFO":
