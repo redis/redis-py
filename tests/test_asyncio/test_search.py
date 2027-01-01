@@ -11,6 +11,7 @@ import pytest
 import pytest_asyncio
 from redis import DataError, ResponseError
 import redis.asyncio as redis
+from redis.asyncio.multidb.client import MultiDBClient
 import redis.commands.search.aggregation as aggregations
 from redis.commands.search.hybrid_query import (
     CombinationMethods,
@@ -4957,3 +4958,127 @@ async def _queue_parsed_commands(ft):
     ]
     # ``profile`` and ``syndump`` queue synchronously on pipelines.
     return [await res if asyncio.iscoroutine(res) else res for res in queued]
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("protocol", [2, 3])
+@pytest.mark.parametrize("decode_responses", [False, True])
+async def test_load_document_field_encodings(request, protocol, decode_responses):
+    client = redis.Redis.from_url(
+        request.config.getoption("--redis-url"),
+        protocol=protocol,
+        decode_responses=decode_responses,
+    )
+    key = "test:load-document:encodings:async"
+    try:
+        await client.hset(
+            key,
+            mapping={
+                "vector": b"\xff\x00\x80",
+                "utf8": "café",
+                "latin1": b"caf\xe9",
+            },
+        )
+        original_callback = client.response_callbacks["HGETALL"]
+
+        def check_callback(response, **kwargs):
+            raw = (
+                response
+                if isinstance(response, dict)
+                else dict(zip(response[::2], response[1::2]))
+            )
+            field = "utf8" if decode_responses else b"utf8"
+            assert raw[field] == ("café" if decode_responses else b"caf\xc3\xa9")
+            field = "latin1" if decode_responses else b"latin1"
+            assert raw[field] == ("café" if decode_responses else b"caf\xe9")
+            return original_callback(response, **kwargs)
+
+        client.set_response_callback("HGETALL", check_callback)
+        doc = await client.ft().load_document(
+            key, field_encodings={"vector": None, "latin1": "latin-1"}
+        )
+        assert (doc.id, doc.vector, doc.utf8, doc.latin1) == (
+            key,
+            b"\xff\x00\x80",
+            "café",
+            "café",
+        )
+    finally:
+        await client.delete(key)
+        await client.aclose()
+
+
+@pytest.mark.onlycluster
+async def test_load_document_cluster_callbacks(request):
+    client = redis.RedisCluster.from_url(
+        request.config.getoption("--redis-url"), decode_responses=True
+    )
+    key = "test:load-document:cluster:async"
+    try:
+        await client.hset(key, mapping={"vector": b"\xff\x00", "text": "hello"})
+
+        def result_callback(command, res, keys):
+            assert keys == [key]
+            return next(iter(res.values()))
+
+        client.result_callbacks["HGETALL"] = result_callback
+        doc = await client.ft().load_document(key, field_encodings={"vector": None})
+        assert (doc.vector, doc.text) == (b"\xff\x00", "hello")
+    finally:
+        await client.delete(key)
+        await client.aclose()
+
+
+@pytest.mark.fixed_client
+@pytest.mark.onlynoncluster
+@pytest.mark.parametrize("switch_before_send", [False, True])
+async def test_load_document_uses_responding_multidb_encoder(
+    request, switch_before_send
+):
+    url = request.config.getoption("--redis-url")
+    old = redis.Redis.from_url(
+        url,
+        encoding="latin-1",
+        decode_responses=not switch_before_send,
+        single_connection_client=True,
+    )
+    new = redis.Redis.from_url(
+        url,
+        encoding="utf-8" if not switch_before_send else "latin-1",
+        decode_responses=True,
+    )
+    key = "test:load-document:multidb:async"
+    multi = MultiDBClient.__new__(MultiDBClient)
+    multi.initialized = True
+    multi.command_executor = mock.Mock()
+    multi.command_executor.active_database = mock.Mock(client=old)
+
+    async def execute(*args, **kwargs):
+        if switch_before_send:
+            multi.command_executor.active_database = mock.Mock(client=new)
+            return await new.execute_command(*args, **kwargs)
+
+        read_response = old.connection.read_response
+
+        async def switch_after_read(*args, **kwargs):
+            response = await read_response(*args, **kwargs)
+            multi.command_executor.active_database = mock.Mock(client=new)
+            return response
+
+        with mock.patch.object(old.connection, "read_response", switch_after_read):
+            return await old.execute_command(*args, **kwargs)
+
+    multi.command_executor.execute_command = mock.AsyncMock(side_effect=execute)
+    try:
+        await old.hset(
+            key, mapping={"vector": b"\xff", "café": b"\xe9", "utf8": b"caf\xc3\xa9"}
+        )
+        doc = await multi.ft().load_document(
+            key, field_encodings={"vector": None, "utf8": "utf-8"}
+        )
+        assert (doc.vector, doc.café, doc.utf8) == (b"\xff", "é", "café")
+    finally:
+        await old.delete(key)
+        await old.aclose()
+        await new.aclose()

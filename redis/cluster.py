@@ -2960,6 +2960,8 @@ class RedisCluster(
 
                     # Remove keys entry, it needs only for cache.
                     kwargs.pop("keys", None)
+                    if command == "HGETALL":
+                        kwargs.pop("_response_transform", None)
 
                     if command in self.cluster_response_callbacks:
                         response = self.cluster_response_callbacks[command](
@@ -3318,6 +3320,8 @@ class RedisCluster(
         single reply is returned as it is, and the replies of several nodes are folded by
         the command's response policy.
         """
+        if command == "HGETALL":
+            kwargs.pop("_response_transform", None)
         if command in self.result_callbacks:
             return self.result_callbacks[command](command, res, **kwargs)
         elif len(res) == 1:

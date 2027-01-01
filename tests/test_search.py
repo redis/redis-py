@@ -9,6 +9,9 @@ from unittest import mock
 import numpy as np
 import pytest
 from redis import DataError, ResponseError
+from redis.cache import CacheConfig
+from redis.connection import CacheProxyConnection
+from redis.multidb.client import MultiDBClient
 import redis
 
 import redis.commands.search.aggregation as aggregations
@@ -7045,3 +7048,194 @@ def _queue_parsed_commands(ft):
         ft.sugget("ac", "he"),
         ft.sugget("ac", "he", with_scores=True),
     ]
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("protocol", [2, 3])
+@pytest.mark.parametrize("decode_responses", [False, True])
+def test_load_document_field_encodings(request, protocol, decode_responses):
+    client = redis.Redis.from_url(
+        request.config.getoption("--redis-url"),
+        protocol=protocol,
+        decode_responses=decode_responses,
+    )
+    key = "test:load-document:encodings"
+    try:
+        client.hset(
+            key,
+            mapping={
+                "vector": b"\xff\x00\x80",
+                "utf8": "café",
+                "latin1": b"caf\xe9",
+            },
+        )
+        original_callback = client.response_callbacks["HGETALL"]
+
+        def check_callback(response, **kwargs):
+            raw = (
+                response
+                if isinstance(response, dict)
+                else dict(zip(response[::2], response[1::2]))
+            )
+            field = "utf8" if decode_responses else b"utf8"
+            assert raw[field] == ("café" if decode_responses else b"caf\xc3\xa9")
+            field = "latin1" if decode_responses else b"latin1"
+            assert raw[field] == ("café" if decode_responses else b"caf\xe9")
+            return original_callback(response, **kwargs)
+
+        client.set_response_callback("HGETALL", check_callback)
+        doc = client.ft().load_document(
+            key, field_encodings={"vector": None, "latin1": "latin-1"}
+        )
+        assert (doc.id, doc.vector, doc.utf8, doc.latin1) == (
+            key,
+            b"\xff\x00\x80",
+            "café",
+            "café",
+        )
+    finally:
+        client.delete(key)
+        client.close()
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.fixed_client
+@skip_if_server_version_lt("7.4.0")
+@pytest.mark.parametrize("ordinary_first", [False, True])
+def test_load_document_field_encodings_with_cache(request, ordinary_first):
+    client = redis.Redis.from_url(
+        request.config.getoption("--redis-url"),
+        protocol=3,
+        decode_responses=True,
+        cache_config=CacheConfig(),
+    )
+    key = "test:load-document:cache"
+    try:
+        client.hset(key, mapping={"vector": "ascii", "text": "hello"})
+        expected = {"vector": "ascii", "text": "hello"}
+        if ordinary_first:
+            assert client.hgetall(key) == expected
+        doc = client.ft().load_document(key, field_encodings={"vector": None})
+        assert (doc.vector, doc.text) == (b"ascii", "hello")
+        assert client.hgetall(key) == expected
+    finally:
+        client.delete(key)
+        client.close()
+
+
+@pytest.mark.onlycluster
+def test_load_document_cluster_callbacks(request):
+    client = redis.RedisCluster.from_url(
+        request.config.getoption("--redis-url"), decode_responses=True
+    )
+    key = "test:load-document:cluster"
+    try:
+        client.hset(key, mapping={"vector": b"\xff\x00", "text": "hello"})
+        client.set_response_callback("HGETALL", lambda response: response)
+
+        def result_callback(command, res, keys):
+            assert keys == [key]
+            return next(iter(res.values()))
+
+        client.result_callbacks["HGETALL"] = result_callback
+        doc = client.ft().load_document(key, field_encodings={"vector": None})
+        assert (doc.vector, doc.text) == (b"\xff\x00", "hello")
+    finally:
+        client.delete(key)
+        client.close()
+
+
+@pytest.mark.fixed_client
+@pytest.mark.onlynoncluster
+@pytest.mark.parametrize("switch_before_send", [False, True])
+def test_load_document_uses_responding_multidb_encoder(request, switch_before_send):
+    url = request.config.getoption("--redis-url")
+    old = redis.Redis.from_url(
+        url,
+        encoding="latin-1",
+        decode_responses=not switch_before_send,
+        single_connection_client=True,
+    )
+    new = redis.Redis.from_url(
+        url,
+        encoding="utf-8" if not switch_before_send else "latin-1",
+        decode_responses=True,
+    )
+    key = "test:load-document:multidb"
+    multi = MultiDBClient.__new__(MultiDBClient)
+    multi.initialized = True
+    multi.command_executor = mock.Mock()
+    multi.command_executor.active_database = mock.Mock(client=old)
+
+    def execute(*args, **kwargs):
+        if switch_before_send:
+            multi.command_executor.active_database = mock.Mock(client=new)
+            return new.execute_command(*args, **kwargs)
+
+        read_response = old.connection.read_response
+
+        def switch_after_read(*args, **kwargs):
+            response = read_response(*args, **kwargs)
+            multi.command_executor.active_database = mock.Mock(client=new)
+            return response
+
+        with mock.patch.object(old.connection, "read_response", switch_after_read):
+            return old.execute_command(*args, **kwargs)
+
+    multi.command_executor.execute_command.side_effect = execute
+    try:
+        old.hset(
+            key, mapping={"vector": b"\xff", "café": b"\xe9", "utf8": b"caf\xc3\xa9"}
+        )
+        doc = multi.ft().load_document(
+            key, field_encodings={"vector": None, "utf8": "utf-8"}
+        )
+        assert (doc.vector, doc.café, doc.utf8) == (b"\xff", "é", "café")
+    finally:
+        old.delete(key)
+        old.close()
+        new.close()
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.fixed_client
+@skip_if_server_version_lt("7.4.0")
+@pytest.mark.parametrize("encoding,key", [("latin-1", "café"), ("utf-8", b"\xff")])
+def test_load_document_invalidates_non_utf8_cache_keys(request, encoding, key):
+    url = request.config.getoption("--redis-url")
+    client = redis.Redis.from_url(
+        url,
+        protocol=3,
+        encoding=encoding,
+        decode_responses=True,
+        cache_config=CacheConfig(),
+        single_connection_client=True,
+    )
+    writer = redis.Redis.from_url(url, encoding=encoding)
+    byte_key = key.encode(encoding) if isinstance(key, str) else key
+    doc_key = "test:load-document:invalidation"
+    try:
+        writer.set(key, "old")
+        writer.hset(doc_key, mapping={"vector": b"\xff"})
+        assert client.get(key) == "old"
+        assert client.get(byte_key) == "old"
+        drain = CacheProxyConnection._process_pending_invalidations
+
+        def invalidate_after_drain(connection):
+            drain(connection)
+            writer.set(key, "new")
+
+        with mock.patch.object(
+            CacheProxyConnection,
+            "_process_pending_invalidations",
+            invalidate_after_drain,
+        ):
+            doc = client.ft().load_document(doc_key, field_encodings={"vector": None})
+        assert doc.vector == b"\xff"
+        assert client.get(key) == "new"
+        assert client.get(byte_key) == "new"
+    finally:
+        writer.delete(key, doc_key)
+        client.close()
+        writer.close()

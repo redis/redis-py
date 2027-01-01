@@ -2452,6 +2452,10 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         return self._conn.repr_pieces()
 
     @property
+    def encoder(self):
+        return self._conn.encoder
+
+    @property
     def is_connected(self) -> bool:
         return self._conn.is_connected
 
@@ -2583,6 +2587,12 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
         # has been taught, not an error: send it normally and cache nothing. The configured
         # tracking mode and predicate answer the third.
         keys = kwargs.get("keys")
+        if (
+            kwargs.get("_response_transform") is not None
+            and self.encoder.decode_responses
+        ):
+            # Raw HGETALL replies must not share the cache with decoded replies.
+            keys = None
         store = False
 
         if keys is not None:
@@ -3227,6 +3237,16 @@ class CacheProxyConnection(MaintNotificationsAbstractConnection, ConnectionInter
                 self._cache.flush()
             else:
                 keys_deleted = self._cache.delete_by_redis_keys(data[1])
+                if self.encoder.decode_responses:
+                    for key in data[1]:
+                        if isinstance(key, bytes):
+                            try:
+                                decoded = self.encoder.decode(key)
+                            except UnicodeDecodeError:
+                                continue
+                            keys_deleted.extend(
+                                self._cache.delete_by_redis_keys([decoded])
+                            )
 
                 if len(keys_deleted) > 0:
                     record_csc_eviction(
