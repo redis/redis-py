@@ -573,7 +573,7 @@ def extract_expire_flags(
         exp_options.append("EX")
         if isinstance(ex, datetime.timedelta):
             exp_options.append(int(ex.total_seconds()))
-        elif isinstance(ex, int):
+        elif isinstance(ex, int) and not isinstance(ex, bool):
             exp_options.append(ex)
         elif isinstance(ex, str) and ex.isdecimal():
             exp_options.append(int(ex))
@@ -583,17 +583,21 @@ def extract_expire_flags(
         exp_options.append("PX")
         if isinstance(px, datetime.timedelta):
             exp_options.append(_timedelta_to_ms(px))
-        elif isinstance(px, int):
+        elif isinstance(px, int) and not isinstance(px, bool):
             exp_options.append(px)
         elif isinstance(px, str) and px.isdecimal():
             exp_options.append(int(px))
         else:
             raise DataError("px must be datetime.timedelta, int, or a digit string")
     elif exat is not None:
+        if isinstance(exat, bool):
+            raise DataError("exat must be datetime.datetime or int")
         if isinstance(exat, datetime.datetime):
             exat = int(exat.timestamp())
         exp_options.extend(["EXAT", exat])
     elif pxat is not None:
+        if isinstance(pxat, bool):
+            raise DataError("pxat must be datetime.datetime or int")
         if isinstance(pxat, datetime.datetime):
             pxat = _datetime_to_unix_ms(pxat)
         exp_options.extend(["PXAT", pxat])
