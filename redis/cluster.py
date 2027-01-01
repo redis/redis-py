@@ -3331,6 +3331,7 @@ class RedisCluster(
         """
         if command == "HGETALL" and kwargs.pop("_response_transform", None) is not None:
             kwargs.pop(NEVER_DECODE, None)
+            kwargs.pop("keys", None)
         if command in self.result_callbacks:
             return self.result_callbacks[command](command, res, **kwargs)
         elif len(res) == 1:

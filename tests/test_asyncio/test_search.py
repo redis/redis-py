@@ -11,6 +11,7 @@ import pytest
 import pytest_asyncio
 from redis import DataError, ResponseError
 import redis.asyncio as redis
+from redis.asyncio.multidb.client import MultiDBClient
 import redis.commands.search.aggregation as aggregations
 from redis.commands.search.hybrid_query import (
     CombinationMethods,
@@ -5052,3 +5053,53 @@ async def test_load_document_cluster_callbacks(request):
     finally:
         await client.delete(key)
         await client.aclose()
+
+
+@pytest.mark.fixed_client
+@pytest.mark.onlynoncluster
+@pytest.mark.parametrize("switch_before_send", [False, True])
+async def test_load_document_uses_responding_multidb_encoder(
+    request, switch_before_send
+):
+    url = request.config.getoption("--redis-url")
+    old = redis.Redis.from_url(
+        url,
+        encoding="latin-1",
+        decode_responses=not switch_before_send,
+        single_connection_client=True,
+    )
+    new = redis.Redis.from_url(
+        url,
+        encoding="utf-8" if not switch_before_send else "latin-1",
+        decode_responses=True,
+    )
+    key = "test:load-document:multidb:async"
+    multi = MultiDBClient.__new__(MultiDBClient)
+    multi.initialized = True
+    multi.command_executor = mock.Mock()
+    multi.command_executor.active_database = mock.Mock(client=old)
+
+    async def execute(*args, **kwargs):
+        if switch_before_send:
+            multi.command_executor.active_database = mock.Mock(client=new)
+            return await new.execute_command(*args, **kwargs)
+
+        read_response = old.connection.read_response
+
+        async def switch_after_read(*args, **kwargs):
+            response = await read_response(*args, **kwargs)
+            multi.command_executor.active_database = mock.Mock(client=new)
+            return response
+
+        with mock.patch.object(old.connection, "read_response", switch_after_read):
+            return await old.execute_command(*args, **kwargs)
+
+    multi.command_executor.execute_command = mock.AsyncMock(side_effect=execute)
+    try:
+        await old.hset(key, mapping={"vector": b"\xff", "plain": b"\xe9"})
+        doc = await multi.ft().load_document(key, field_encodings={"vector": None})
+        assert (doc.vector, doc.plain) == (b"\xff", "é")
+    finally:
+        await old.delete(key)
+        await old.aclose()
+        await new.aclose()

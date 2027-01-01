@@ -2072,6 +2072,7 @@ class RedisCluster(
         """
         if command == "HGETALL" and kwargs.pop("_response_transform", None) is not None:
             kwargs.pop(NEVER_DECODE, None)
+            kwargs.pop("keys", None)
         if command in self.result_callbacks:
             return self.result_callbacks[command](command, res, **kwargs)
         elif len(res) == 1:
@@ -2953,13 +2954,18 @@ class ClusterNode:
         _block_time: float | None = None,
         **kwargs: Any,
     ) -> Any:
+        transform = kwargs.pop("_response_transform", None)
+        if transform is not None and command == "HGETALL":
+            if connection.encoder.decode_responses:
+                kwargs[NEVER_DECODE] = True
+            else:
+                transform = None
         try:
             if NEVER_DECODE in kwargs:
                 response = await connection.read_response(disable_decoding=True)
                 kwargs.pop(NEVER_DECODE)
-                transform = kwargs.pop("_response_transform", None)
-                if transform is not None and command == "HGETALL":
-                    response = transform(response)
+                if transform is not None:
+                    response = transform(response, connection.encoder)
                 if command == "INFO":
                     response = decode_info(response, self.get_encoder())
             elif _block_time is None:

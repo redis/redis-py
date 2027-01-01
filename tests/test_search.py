@@ -9,7 +9,8 @@ from unittest import mock
 import numpy as np
 import pytest
 from redis import DataError, ResponseError
-from redis.cache import CacheConfig
+from redis.cache import CacheConfig, CacheKey
+from redis.multidb.client import MultiDBClient
 import redis
 
 import redis.commands.search.aggregation as aggregations
@@ -7129,21 +7130,34 @@ def test_load_document_field_encodings(request, protocol, decode_responses):
 @pytest.mark.fixed_client
 @skip_if_server_version_lt("7.4.0")
 @pytest.mark.parametrize("ordinary_first", [False, True])
-def test_load_document_field_encodings_with_cache(request, ordinary_first):
+@pytest.mark.parametrize("decode_responses", [False, True])
+def test_load_document_field_encodings_with_cache(
+    request, ordinary_first, decode_responses
+):
     client = redis.Redis.from_url(
         request.config.getoption("--redis-url"),
         protocol=3,
-        decode_responses=True,
+        decode_responses=decode_responses,
         cache_config=CacheConfig(),
     )
     key = "test:load-document:cache"
     try:
         client.hset(key, mapping={"vector": "ascii", "text": "hello"})
-        expected = {"vector": "ascii", "text": "hello"}
+        expected = (
+            {"vector": "ascii", "text": "hello"}
+            if decode_responses
+            else {b"vector": b"ascii", b"text": b"hello"}
+        )
         if ordinary_first:
             assert client.hgetall(key) == expected
         doc = client.ft().load_document(key, field_encodings={"vector": None})
         assert (doc.vector, doc.text) == (b"ascii", "hello")
+        cache_key = CacheKey(
+            command="HGETALL", redis_keys=(key,), redis_args=("HGETALL", key)
+        )
+        assert (client.get_cache().get(cache_key) is not None) == (
+            ordinary_first or not decode_responses
+        )
         assert client.hgetall(key) == expected
     finally:
         client.delete(key)
@@ -7167,3 +7181,51 @@ def test_load_document_cluster_callbacks(request):
     finally:
         client.delete(key)
         client.close()
+
+
+@pytest.mark.fixed_client
+@pytest.mark.onlynoncluster
+@pytest.mark.parametrize("switch_before_send", [False, True])
+def test_load_document_uses_responding_multidb_encoder(request, switch_before_send):
+    url = request.config.getoption("--redis-url")
+    old = redis.Redis.from_url(
+        url,
+        encoding="latin-1",
+        decode_responses=not switch_before_send,
+        single_connection_client=True,
+    )
+    new = redis.Redis.from_url(
+        url,
+        encoding="utf-8" if not switch_before_send else "latin-1",
+        decode_responses=True,
+    )
+    key = "test:load-document:multidb"
+    multi = MultiDBClient.__new__(MultiDBClient)
+    multi.initialized = True
+    multi.command_executor = mock.Mock()
+    multi.command_executor.active_database = mock.Mock(client=old)
+
+    def execute(*args, **kwargs):
+        if switch_before_send:
+            multi.command_executor.active_database = mock.Mock(client=new)
+            return new.execute_command(*args, **kwargs)
+
+        read_response = old.connection.read_response
+
+        def switch_after_read(*args, **kwargs):
+            response = read_response(*args, **kwargs)
+            multi.command_executor.active_database = mock.Mock(client=new)
+            return response
+
+        with mock.patch.object(old.connection, "read_response", switch_after_read):
+            return old.execute_command(*args, **kwargs)
+
+    multi.command_executor.execute_command.side_effect = execute
+    try:
+        old.hset(key, mapping={"vector": b"\xff", "plain": b"\xe9"})
+        doc = multi.ft().load_document(key, field_encodings={"vector": None})
+        assert (doc.vector, doc.plain) == (b"\xff", "é")
+    finally:
+        old.delete(key)
+        old.close()
+        new.close()

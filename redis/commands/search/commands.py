@@ -1292,8 +1292,7 @@ class SearchCommands:
 
         return self.execute_command(*args)
 
-    def _decode_document_response(self, field_encodings, response):
-        encoder = self.client.get_encoder()
+    def _decode_document_response(self, field_encodings, response, encoder):
         if isinstance(response, dict):
             pairs = response.items()
         else:
@@ -1319,17 +1318,14 @@ class SearchCommands:
           If a field's encoding is ``None`` the raw bytes value is preserved
           (useful for binary data such as vectors).
         """
-        if field_encodings and self.client.get_encoder().decode_responses:
-            # Omitting keys keeps raw replies out of the decoded HGETALL cache.
+        if field_encodings:
             fields = self.client.execute_command(
                 "HGETALL",
                 id,
-                **{
-                    NEVER_DECODE: True,
-                    "_response_transform": partial(
-                        self._decode_document_response, field_encodings
-                    ),
-                },
+                keys=[id],
+                _response_transform=partial(
+                    self._decode_document_response, field_encodings
+                ),
             )
         else:
             fields = self.client.hgetall(id)
@@ -2317,17 +2313,14 @@ class AsyncSearchCommands(SearchCommands):
           If a field's encoding is ``None`` the raw bytes value is preserved
           (useful for binary data such as vectors).
         """
-        if field_encodings and self.client.get_encoder().decode_responses:
-            # Omitting keys keeps raw replies out of the decoded HGETALL cache.
+        if field_encodings:
             fields = await self.client.execute_command(
                 "HGETALL",
                 id,
-                **{
-                    NEVER_DECODE: True,
-                    "_response_transform": partial(
-                        self._decode_document_response, field_encodings
-                    ),
-                },
+                keys=[id],
+                _response_transform=partial(
+                    self._decode_document_response, field_encodings
+                ),
             )
         else:
             fields = await self.client.hgetall(id)
