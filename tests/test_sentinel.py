@@ -1,5 +1,7 @@
 import os
 import socket
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import pytest
@@ -186,6 +188,38 @@ def test_discover_master_sentinel_response_error(cluster, sentinel, master_ip):
     assert address == (master_ip, 6379)
     # 'bar' is now first sentinel
     assert sentinel.sentinels[0].id == ("bar", 26379)
+
+
+@pytest.mark.onlynoncluster
+def test_discover_master_overlapping_calls_keep_all_sentinels(cluster, master_ip):
+    sentinel = Sentinel([("foo", 26379), ("bar", 26379), ("baz", 26379)])
+    foo, bar, baz = sentinel.sentinels
+    # Put first sentinel 'foo' down, so both calls get their answer from 'bar'
+    cluster.nodes_down.add(foo.id)
+
+    first_call_waiting = threading.Event()
+    second_call_done = threading.Event()
+    answer_from_bar = bar.sentinel_masters
+
+    def answer_after_second_call():
+        # Only the first call waits
+        bar.sentinel_masters = answer_from_bar
+        first_call_waiting.set()
+        assert second_call_done.wait(timeout=5)
+        return answer_from_bar()
+
+    bar.sentinel_masters = answer_after_second_call
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first_call = executor.submit(sentinel.discover_master, "mymaster")
+        assert first_call_waiting.wait(timeout=5)
+        second_address = sentinel.discover_master("mymaster")
+        second_call_done.set()
+        first_address = first_call.result(timeout=5)
+
+    assert first_address == second_address == (master_ip, 6379)
+    # 'bar' is now first sentinel and the others are still there
+    assert sentinel.sentinels == [bar, foo, baz]
 
 
 @pytest.mark.onlynoncluster
