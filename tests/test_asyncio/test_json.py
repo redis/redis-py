@@ -1228,7 +1228,10 @@ async def test_set_path_key_strips_only_extension(tmp_path, monkeypatch):
 
 
 @pytest.mark.redismod
-@pytest.mark.parametrize("command", ["set", "merge"])
+@pytest.mark.parametrize(
+    "command",
+    ["set", pytest.param("merge", marks=skip_ifmodversion_lt("2.6.0", "ReJSON"))],
+)
 async def test_json_decode_nested_keys(decoded_r, command):
     obj = {b"flat": 1, "nested": [{b"\xc3\xa9": {b"key": "value"}}]}
     expected = {"flat": 1, "nested": [{"é": {"key": "value"}}]}
