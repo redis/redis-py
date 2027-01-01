@@ -1764,3 +1764,23 @@ def test_set_path_key_strips_only_extension(tmp_path, monkeypatch):
     json_client.set_path(Path.root_path(), str(tmp_path))
 
     assert set(captured) == {str(key) for key in expected_keys.values()}
+
+
+@pytest.mark.redismod
+@pytest.mark.parametrize(
+    "command",
+    ["set", pytest.param("merge", marks=skip_ifmodversion_lt("2.6.0", "ReJSON"))],
+)
+def test_json_decode_nested_keys(client, command):
+    obj = {b"flat": 1, "nested": [{b"\xc3\xa9": {b"key": "value"}}]}
+    expected = {"flat": 1, "nested": [{"é": {"key": "value"}}]}
+    json_client = client.json()
+    json_client.set("decode_keys", "$", {})
+    operation = getattr(json_client, command)
+    assert operation("decode_keys", "$", obj, decode_keys=True)
+    assert json_client.get("decode_keys") == expected
+    assert obj == {b"flat": 1, "nested": [{b"\xc3\xa9": {b"key": "value"}}]}
+    for value in (None, [{b"key": "value"}]):
+        assert operation("decode_keys", "$", value, decode_keys=True)
+        expected_value = [{"key": "value"}] if isinstance(value, list) else value
+        assert json_client.get("decode_keys", "$") == [expected_value]
