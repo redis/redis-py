@@ -2070,9 +2070,8 @@ class RedisCluster(
         single reply is returned as it is, and the replies of several nodes are folded by
         the command's response policy.
         """
-        if command == "HGETALL" and kwargs.pop("_response_transform", None) is not None:
-            kwargs.pop(NEVER_DECODE, None)
-            kwargs.pop("keys", None)
+        if command == "HGETALL":
+            kwargs.pop("_response_transform", None)
         if command in self.result_callbacks:
             return self.result_callbacks[command](command, res, **kwargs)
         elif len(res) == 1:

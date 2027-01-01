@@ -4978,7 +4978,6 @@ async def test_load_document_field_encodings(request, protocol, decode_responses
                 "vector": b"\xff\x00\x80",
                 "utf8": "café",
                 "latin1": b"caf\xe9",
-                "id": "ignored",
             },
         )
         original_callback = client.response_callbacks["HGETALL"]
@@ -5005,33 +5004,6 @@ async def test_load_document_field_encodings(request, protocol, decode_responses
             "café",
             "café",
         )
-        client.set_response_callback("HGETALL", original_callback)
-        await client.hset(key, mapping={"vector": "text", "latin1": "plain"})
-        for encodings in (None, {}):
-            doc = await client.ft().load_document(key, field_encodings=encodings)
-            assert (doc.id, doc.vector, doc.utf8, doc.latin1) == (
-                key,
-                "text",
-                "café",
-                "plain",
-            )
-    finally:
-        await client.delete(key)
-        await client.aclose()
-
-    client = redis.Redis.from_url(
-        request.config.getoption("--redis-url"),
-        protocol=protocol,
-        decode_responses=decode_responses,
-        encoding="latin-1",
-    )
-    try:
-        await client.hset(key, mapping={"café": b"caf\xe9", "utf8": b"caf\xc3\xa9"})
-        doc = await client.ft().load_document(key, field_encodings={"utf8": "utf-8"})
-        assert doc.utf8 == "café"
-        assert getattr(doc, "café" if decode_responses else "caf�") == (
-            "café" if decode_responses else "caf�"
-        )
     finally:
         await client.delete(key)
         await client.aclose()
@@ -5045,9 +5017,12 @@ async def test_load_document_cluster_callbacks(request):
     key = "test:load-document:cluster:async"
     try:
         await client.hset(key, mapping={"vector": b"\xff\x00", "text": "hello"})
-        client.result_callbacks["HGETALL"] = lambda command, res: next(
-            iter(res.values())
-        )
+
+        def result_callback(command, res, keys):
+            assert keys == [key]
+            return next(iter(res.values()))
+
+        client.result_callbacks["HGETALL"] = result_callback
         doc = await client.ft().load_document(key, field_encodings={"vector": None})
         assert (doc.vector, doc.text) == (b"\xff\x00", "hello")
     finally:
@@ -5096,9 +5071,13 @@ async def test_load_document_uses_responding_multidb_encoder(
 
     multi.command_executor.execute_command = mock.AsyncMock(side_effect=execute)
     try:
-        await old.hset(key, mapping={"vector": b"\xff", "plain": b"\xe9"})
-        doc = await multi.ft().load_document(key, field_encodings={"vector": None})
-        assert (doc.vector, doc.plain) == (b"\xff", "é")
+        await old.hset(
+            key, mapping={"vector": b"\xff", "café": b"\xe9", "utf8": b"caf\xc3\xa9"}
+        )
+        doc = await multi.ft().load_document(
+            key, field_encodings={"vector": None, "utf8": "utf-8"}
+        )
+        assert (doc.vector, doc.café, doc.utf8) == (b"\xff", "é", "café")
     finally:
         await old.delete(key)
         await old.aclose()

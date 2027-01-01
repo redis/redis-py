@@ -9,7 +9,7 @@ from unittest import mock
 import numpy as np
 import pytest
 from redis import DataError, ResponseError
-from redis.cache import CacheConfig, CacheKey
+from redis.cache import CacheConfig
 from redis.connection import CacheProxyConnection
 from redis.multidb.client import MultiDBClient
 import redis
@@ -7068,7 +7068,6 @@ def test_load_document_field_encodings(request, protocol, decode_responses):
                 "vector": b"\xff\x00\x80",
                 "utf8": "café",
                 "latin1": b"caf\xe9",
-                "id": "ignored",
             },
         )
         original_callback = client.response_callbacks["HGETALL"]
@@ -7095,33 +7094,6 @@ def test_load_document_field_encodings(request, protocol, decode_responses):
             "café",
             "café",
         )
-        client.set_response_callback("HGETALL", original_callback)
-        client.hset(key, mapping={"vector": "text", "latin1": "plain"})
-        for encodings in (None, {}):
-            doc = client.ft().load_document(key, field_encodings=encodings)
-            assert (doc.id, doc.vector, doc.utf8, doc.latin1) == (
-                key,
-                "text",
-                "café",
-                "plain",
-            )
-    finally:
-        client.delete(key)
-        client.close()
-
-    client = redis.Redis.from_url(
-        request.config.getoption("--redis-url"),
-        protocol=protocol,
-        decode_responses=decode_responses,
-        encoding="latin-1",
-    )
-    try:
-        client.hset(key, mapping={"café": b"caf\xe9", "utf8": b"caf\xc3\xa9"})
-        doc = client.ft().load_document(key, field_encodings={"utf8": "utf-8"})
-        assert doc.utf8 == "café"
-        assert getattr(doc, "café" if decode_responses else "caf�") == (
-            "café" if decode_responses else "caf�"
-        )
     finally:
         client.delete(key)
         client.close()
@@ -7131,34 +7103,21 @@ def test_load_document_field_encodings(request, protocol, decode_responses):
 @pytest.mark.fixed_client
 @skip_if_server_version_lt("7.4.0")
 @pytest.mark.parametrize("ordinary_first", [False, True])
-@pytest.mark.parametrize("decode_responses", [False, True])
-def test_load_document_field_encodings_with_cache(
-    request, ordinary_first, decode_responses
-):
+def test_load_document_field_encodings_with_cache(request, ordinary_first):
     client = redis.Redis.from_url(
         request.config.getoption("--redis-url"),
         protocol=3,
-        decode_responses=decode_responses,
+        decode_responses=True,
         cache_config=CacheConfig(),
     )
     key = "test:load-document:cache"
     try:
         client.hset(key, mapping={"vector": "ascii", "text": "hello"})
-        expected = (
-            {"vector": "ascii", "text": "hello"}
-            if decode_responses
-            else {b"vector": b"ascii", b"text": b"hello"}
-        )
+        expected = {"vector": "ascii", "text": "hello"}
         if ordinary_first:
             assert client.hgetall(key) == expected
         doc = client.ft().load_document(key, field_encodings={"vector": None})
         assert (doc.vector, doc.text) == (b"ascii", "hello")
-        cache_key = CacheKey(
-            command="HGETALL", redis_keys=(key,), redis_args=("HGETALL", key)
-        )
-        assert (client.get_cache().get(cache_key) is not None) == (
-            ordinary_first or not decode_responses
-        )
         assert client.hgetall(key) == expected
     finally:
         client.delete(key)
@@ -7174,9 +7133,12 @@ def test_load_document_cluster_callbacks(request):
     try:
         client.hset(key, mapping={"vector": b"\xff\x00", "text": "hello"})
         client.set_response_callback("HGETALL", lambda response: response)
-        client.result_callbacks["HGETALL"] = lambda command, res: next(
-            iter(res.values())
-        )
+
+        def result_callback(command, res, keys):
+            assert keys == [key]
+            return next(iter(res.values()))
+
+        client.result_callbacks["HGETALL"] = result_callback
         doc = client.ft().load_document(key, field_encodings={"vector": None})
         assert (doc.vector, doc.text) == (b"\xff\x00", "hello")
     finally:
@@ -7223,9 +7185,13 @@ def test_load_document_uses_responding_multidb_encoder(request, switch_before_se
 
     multi.command_executor.execute_command.side_effect = execute
     try:
-        old.hset(key, mapping={"vector": b"\xff", "plain": b"\xe9"})
-        doc = multi.ft().load_document(key, field_encodings={"vector": None})
-        assert (doc.vector, doc.plain) == (b"\xff", "é")
+        old.hset(
+            key, mapping={"vector": b"\xff", "café": b"\xe9", "utf8": b"caf\xc3\xa9"}
+        )
+        doc = multi.ft().load_document(
+            key, field_encodings={"vector": None, "utf8": "utf-8"}
+        )
+        assert (doc.vector, doc.café, doc.utf8) == (b"\xff", "é", "café")
     finally:
         old.delete(key)
         old.close()

@@ -45,13 +45,7 @@ from redis._parsers.response_callbacks import (
 )
 from redis.backoff import ExponentialWithJitterBackoff, NoBackoff
 from redis.cache import CacheConfig, CacheFactory, CacheFactoryInterface, CacheInterface
-from redis.client import (
-    EMPTY_RESPONSE,
-    NEVER_DECODE,
-    CaseInsensitiveDict,
-    PubSub,
-    Redis,
-)
+from redis.client import EMPTY_RESPONSE, CaseInsensitiveDict, PubSub, Redis
 from redis.commands import RedisClusterCommands
 from redis.commands.helpers import list_or_args, parse_pubsub_subscriptions
 from redis.commands.metadata import (
@@ -2966,11 +2960,8 @@ class RedisCluster(
 
                     # Remove keys entry, it needs only for cache.
                     kwargs.pop("keys", None)
-                    if (
-                        command == "HGETALL"
-                        and kwargs.pop("_response_transform", None) is not None
-                    ):
-                        kwargs.pop(NEVER_DECODE, None)
+                    if command == "HGETALL":
+                        kwargs.pop("_response_transform", None)
 
                     if command in self.cluster_response_callbacks:
                         response = self.cluster_response_callbacks[command](
@@ -3329,9 +3320,8 @@ class RedisCluster(
         single reply is returned as it is, and the replies of several nodes are folded by
         the command's response policy.
         """
-        if command == "HGETALL" and kwargs.pop("_response_transform", None) is not None:
-            kwargs.pop(NEVER_DECODE, None)
-            kwargs.pop("keys", None)
+        if command == "HGETALL":
+            kwargs.pop("_response_transform", None)
         if command in self.result_callbacks:
             return self.result_callbacks[command](command, res, **kwargs)
         elif len(res) == 1:
