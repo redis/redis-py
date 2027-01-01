@@ -4957,3 +4957,102 @@ async def _queue_parsed_commands(ft):
     ]
     # ``profile`` and ``syndump`` queue synchronously on pipelines.
     return [await res if asyncio.iscoroutine(res) else res for res in queued]
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("protocol", [2, 3])
+@pytest.mark.parametrize("decode_responses", [False, True])
+async def test_load_document_field_encodings(request, protocol, decode_responses):
+    client = redis.Redis.from_url(
+        request.config.getoption("--redis-url"),
+        protocol=protocol,
+        decode_responses=decode_responses,
+    )
+    key = "test:load-document:encodings:async"
+    try:
+        await client.hset(
+            key,
+            mapping={
+                "vector": b"\xff\x00\x80",
+                "utf8": "café",
+                "latin1": b"caf\xe9",
+                "id": "ignored",
+            },
+        )
+        doc = await client.ft().load_document(
+            key, field_encodings={"vector": None, "latin1": "latin-1"}
+        )
+        assert (doc.id, doc.vector, doc.utf8, doc.latin1) == (
+            key,
+            b"\xff\x00\x80",
+            "café",
+            "café",
+        )
+        original_callback = client.response_callbacks["HGETALL"]
+
+        def check_callback(response, **kwargs):
+            raw = (
+                response
+                if isinstance(response, dict)
+                else dict(zip(response[::2], response[1::2]))
+            )
+            field = "utf8" if decode_responses else b"utf8"
+            assert raw[field] == ("café" if decode_responses else b"caf\xc3\xa9")
+            field = "latin1" if decode_responses else b"latin1"
+            assert raw[field] == ("café" if decode_responses else b"caf\xe9")
+            return original_callback(response, **kwargs)
+
+        client.set_response_callback("HGETALL", check_callback)
+        doc = await client.ft().load_document(
+            key, field_encodings={"vector": None, "latin1": "latin-1"}
+        )
+        assert (doc.vector, doc.latin1) == (b"\xff\x00\x80", "café")
+        client.set_response_callback("HGETALL", original_callback)
+        await client.hset(key, mapping={"vector": "text", "latin1": "plain"})
+        for encodings in (None, {}):
+            doc = await client.ft().load_document(key, field_encodings=encodings)
+            assert (doc.id, doc.vector, doc.utf8, doc.latin1) == (
+                key,
+                "text",
+                "café",
+                "plain",
+            )
+    finally:
+        await client.delete(key)
+        await client.aclose()
+
+    client = redis.Redis.from_url(
+        request.config.getoption("--redis-url"),
+        protocol=protocol,
+        decode_responses=decode_responses,
+        encoding="latin-1",
+    )
+    try:
+        await client.hset(key, mapping={"café": b"caf\xe9", "utf8": b"caf\xc3\xa9"})
+        doc = await client.ft().load_document(key, field_encodings={"utf8": "utf-8"})
+        assert doc.utf8 == "café"
+        assert getattr(doc, "café" if decode_responses else "caf�") == (
+            "café" if decode_responses else "caf�"
+        )
+    finally:
+        await client.delete(key)
+        await client.aclose()
+
+
+@pytest.mark.onlycluster
+async def test_load_document_cluster_callbacks(request):
+    client = redis.RedisCluster.from_url(
+        request.config.getoption("--redis-url"), decode_responses=True
+    )
+    key = "test:load-document:cluster:async"
+    try:
+        await client.hset(key, mapping={"vector": b"\xff\x00", "text": "hello"})
+        client.result_callbacks["HGETALL"] = lambda command, res: next(
+            iter(res.values())
+        )
+        doc = await client.ft().load_document(key, field_encodings={"vector": None})
+        assert (doc.vector, doc.text) == (b"\xff\x00", "hello")
+    finally:
+        await client.delete(key)
+        await client.aclose()

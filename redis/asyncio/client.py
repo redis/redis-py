@@ -1119,6 +1119,9 @@ class Redis(
             if NEVER_DECODE in options:
                 response = await connection.read_response(disable_decoding=True)
                 options.pop(NEVER_DECODE)
+                transform = options.pop("_response_transform", None)
+                if transform is not None and command_name == "HGETALL":
+                    response = transform(response)
                 if command_name == "INFO":
                     response = decode_info(response, self.get_encoder())
             elif _block_time is None:

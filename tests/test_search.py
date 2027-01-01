@@ -9,6 +9,7 @@ from unittest import mock
 import numpy as np
 import pytest
 from redis import DataError, ResponseError
+from redis.cache import CacheConfig
 import redis
 
 import redis.commands.search.aggregation as aggregations
@@ -7045,3 +7046,128 @@ def _queue_parsed_commands(ft):
         ft.sugget("ac", "he"),
         ft.sugget("ac", "he", with_scores=True),
     ]
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.fixed_client
+@pytest.mark.parametrize("protocol", [2, 3])
+@pytest.mark.parametrize("decode_responses", [False, True])
+def test_load_document_field_encodings(request, protocol, decode_responses):
+    client = redis.Redis.from_url(
+        request.config.getoption("--redis-url"),
+        protocol=protocol,
+        decode_responses=decode_responses,
+    )
+    key = "test:load-document:encodings"
+    try:
+        client.hset(
+            key,
+            mapping={
+                "vector": b"\xff\x00\x80",
+                "utf8": "café",
+                "latin1": b"caf\xe9",
+                "id": "ignored",
+            },
+        )
+        doc = client.ft().load_document(
+            key, field_encodings={"vector": None, "latin1": "latin-1"}
+        )
+        assert (doc.id, doc.vector, doc.utf8, doc.latin1) == (
+            key,
+            b"\xff\x00\x80",
+            "café",
+            "café",
+        )
+        original_callback = client.response_callbacks["HGETALL"]
+
+        def check_callback(response, **kwargs):
+            raw = (
+                response
+                if isinstance(response, dict)
+                else dict(zip(response[::2], response[1::2]))
+            )
+            field = "utf8" if decode_responses else b"utf8"
+            assert raw[field] == ("café" if decode_responses else b"caf\xc3\xa9")
+            field = "latin1" if decode_responses else b"latin1"
+            assert raw[field] == ("café" if decode_responses else b"caf\xe9")
+            return original_callback(response, **kwargs)
+
+        client.set_response_callback("HGETALL", check_callback)
+        doc = client.ft().load_document(
+            key, field_encodings={"vector": None, "latin1": "latin-1"}
+        )
+        assert (doc.vector, doc.latin1) == (b"\xff\x00\x80", "café")
+        client.set_response_callback("HGETALL", original_callback)
+        client.hset(key, mapping={"vector": "text", "latin1": "plain"})
+        for encodings in (None, {}):
+            doc = client.ft().load_document(key, field_encodings=encodings)
+            assert (doc.id, doc.vector, doc.utf8, doc.latin1) == (
+                key,
+                "text",
+                "café",
+                "plain",
+            )
+    finally:
+        client.delete(key)
+        client.close()
+
+    client = redis.Redis.from_url(
+        request.config.getoption("--redis-url"),
+        protocol=protocol,
+        decode_responses=decode_responses,
+        encoding="latin-1",
+    )
+    try:
+        client.hset(key, mapping={"café": b"caf\xe9", "utf8": b"caf\xc3\xa9"})
+        doc = client.ft().load_document(key, field_encodings={"utf8": "utf-8"})
+        assert doc.utf8 == "café"
+        assert getattr(doc, "café" if decode_responses else "caf�") == (
+            "café" if decode_responses else "caf�"
+        )
+    finally:
+        client.delete(key)
+        client.close()
+
+
+@pytest.mark.onlynoncluster
+@pytest.mark.fixed_client
+@skip_if_server_version_lt("7.4.0")
+@pytest.mark.parametrize("ordinary_first", [False, True])
+def test_load_document_field_encodings_with_cache(request, ordinary_first):
+    client = redis.Redis.from_url(
+        request.config.getoption("--redis-url"),
+        protocol=3,
+        decode_responses=True,
+        cache_config=CacheConfig(),
+    )
+    key = "test:load-document:cache"
+    try:
+        client.hset(key, mapping={"vector": "ascii", "text": "hello"})
+        expected = {"vector": "ascii", "text": "hello"}
+        if ordinary_first:
+            assert client.hgetall(key) == expected
+        doc = client.ft().load_document(key, field_encodings={"vector": None})
+        assert (doc.vector, doc.text) == (b"ascii", "hello")
+        assert client.hgetall(key) == expected
+    finally:
+        client.delete(key)
+        client.close()
+
+
+@pytest.mark.onlycluster
+def test_load_document_cluster_callbacks(request):
+    client = redis.RedisCluster.from_url(
+        request.config.getoption("--redis-url"), decode_responses=True
+    )
+    key = "test:load-document:cluster"
+    try:
+        client.hset(key, mapping={"vector": b"\xff\x00", "text": "hello"})
+        client.set_response_callback("HGETALL", lambda response: response)
+        client.result_callbacks["HGETALL"] = lambda command, res: next(
+            iter(res.values())
+        )
+        doc = client.ft().load_document(key, field_encodings={"vector": None})
+        assert (doc.vector, doc.text) == (b"\xff\x00", "hello")
+    finally:
+        client.delete(key)
+        client.close()

@@ -1,5 +1,6 @@
 import itertools
 import time
+from functools import partial
 from typing import Any, Awaitable, Dict, List, Optional, Set, Union
 
 from redis._parsers.helpers import _score_to_resp2_reply, pairs_to_dict
@@ -1291,6 +1292,25 @@ class SearchCommands:
 
         return self.execute_command(*args)
 
+    def _decode_document_response(self, field_encodings, response):
+        encoder = self.client.get_encoder()
+        if isinstance(response, dict):
+            pairs = response.items()
+        else:
+            pairs = zip(response[::2], response[1::2])
+        decoded = []
+        for key, value in pairs:
+            key = encoder.decode(key)
+            field = str_if_bytes(key)
+            if field in field_encodings:
+                value = decode_field_value(value, field, field_encodings)
+            else:
+                value = encoder.decode(value)
+            decoded.extend((key, value))
+        if isinstance(response, dict):
+            return dict(zip(decoded[::2], decoded[1::2]))
+        return decoded
+
     def load_document(self, id, field_encodings: Optional[Dict[str, Any]] = None):
         """
         Load a single document by id
@@ -1299,7 +1319,20 @@ class SearchCommands:
           If a field's encoding is ``None`` the raw bytes value is preserved
           (useful for binary data such as vectors).
         """
-        fields = self.client.hgetall(id)
+        if field_encodings and self.client.get_encoder().decode_responses:
+            # Omitting keys keeps raw replies out of the decoded HGETALL cache.
+            fields = self.client.execute_command(
+                "HGETALL",
+                id,
+                **{
+                    NEVER_DECODE: True,
+                    "_response_transform": partial(
+                        self._decode_document_response, field_encodings
+                    ),
+                },
+            )
+        else:
+            fields = self.client.hgetall(id)
         fields = {
             str_if_bytes(k): decode_field_value(v, str_if_bytes(k), field_encodings)
             for k, v in fields.items()
@@ -2284,7 +2317,20 @@ class AsyncSearchCommands(SearchCommands):
           If a field's encoding is ``None`` the raw bytes value is preserved
           (useful for binary data such as vectors).
         """
-        fields = await self.client.hgetall(id)
+        if field_encodings and self.client.get_encoder().decode_responses:
+            # Omitting keys keeps raw replies out of the decoded HGETALL cache.
+            fields = await self.client.execute_command(
+                "HGETALL",
+                id,
+                **{
+                    NEVER_DECODE: True,
+                    "_response_transform": partial(
+                        self._decode_document_response, field_encodings
+                    ),
+                },
+            )
+        else:
+            fields = await self.client.hgetall(id)
         fields = {
             str_if_bytes(k): decode_field_value(v, str_if_bytes(k), field_encodings)
             for k, v in fields.items()

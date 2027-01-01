@@ -2070,6 +2070,8 @@ class RedisCluster(
         single reply is returned as it is, and the replies of several nodes are folded by
         the command's response policy.
         """
+        if command == "HGETALL" and kwargs.pop("_response_transform", None) is not None:
+            kwargs.pop(NEVER_DECODE, None)
         if command in self.result_callbacks:
             return self.result_callbacks[command](command, res, **kwargs)
         elif len(res) == 1:
@@ -2955,6 +2957,9 @@ class ClusterNode:
             if NEVER_DECODE in kwargs:
                 response = await connection.read_response(disable_decoding=True)
                 kwargs.pop(NEVER_DECODE)
+                transform = kwargs.pop("_response_transform", None)
+                if transform is not None and command == "HGETALL":
+                    response = transform(response)
                 if command == "INFO":
                     response = decode_info(response, self.get_encoder())
             elif _block_time is None:
