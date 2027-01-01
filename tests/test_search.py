@@ -7069,15 +7069,6 @@ def test_load_document_field_encodings(request, protocol, decode_responses):
                 "id": "ignored",
             },
         )
-        doc = client.ft().load_document(
-            key, field_encodings={"vector": None, "latin1": "latin-1"}
-        )
-        assert (doc.id, doc.vector, doc.utf8, doc.latin1) == (
-            key,
-            b"\xff\x00\x80",
-            "café",
-            "café",
-        )
         original_callback = client.response_callbacks["HGETALL"]
 
         def check_callback(response, **kwargs):
@@ -7096,7 +7087,12 @@ def test_load_document_field_encodings(request, protocol, decode_responses):
         doc = client.ft().load_document(
             key, field_encodings={"vector": None, "latin1": "latin-1"}
         )
-        assert (doc.vector, doc.latin1) == (b"\xff\x00\x80", "café")
+        assert (doc.id, doc.vector, doc.utf8, doc.latin1) == (
+            key,
+            b"\xff\x00\x80",
+            "café",
+            "café",
+        )
         client.set_response_callback("HGETALL", original_callback)
         client.hset(key, mapping={"vector": "text", "latin1": "plain"})
         for encodings in (None, {}):
