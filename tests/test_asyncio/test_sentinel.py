@@ -177,6 +177,37 @@ async def test_discover_master_sentinel_response_error(cluster, sentinel, master
 
 
 @pytest.mark.onlynoncluster
+async def test_discover_master_overlapping_calls_keep_all_sentinels(cluster, master_ip):
+    sentinel = Sentinel([("foo", 26379), ("bar", 26379), ("baz", 26379)])
+    foo, bar, baz = sentinel.sentinels
+    # Put first sentinel 'foo' down, so both calls get their answer from 'bar'
+    cluster.nodes_down.add(foo.id)
+
+    first_call_waiting = asyncio.Event()
+    second_call_done = asyncio.Event()
+    answer_from_bar = bar.sentinel_masters
+
+    async def answer_after_second_call():
+        # Only the first call waits
+        bar.sentinel_masters = answer_from_bar
+        first_call_waiting.set()
+        await asyncio.wait_for(second_call_done.wait(), timeout=5)
+        return await answer_from_bar()
+
+    bar.sentinel_masters = answer_after_second_call
+
+    first_call = asyncio.create_task(sentinel.discover_master("mymaster"))
+    await asyncio.wait_for(first_call_waiting.wait(), timeout=5)
+    second_address = await sentinel.discover_master("mymaster")
+    second_call_done.set()
+    first_address = await asyncio.wait_for(first_call, timeout=5)
+
+    assert first_address == second_address == (master_ip, 6379)
+    # 'bar' is now first sentinel and the others are still there
+    assert sentinel.sentinels == [bar, foo, baz]
+
+
+@pytest.mark.onlynoncluster
 async def test_discover_master_error_names_response_error(cluster, sentinel):
     cluster.nodes_response_error.update({("foo", 26379), ("bar", 26379)})
     with pytest.raises(

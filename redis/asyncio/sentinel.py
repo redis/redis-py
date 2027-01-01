@@ -391,7 +391,7 @@ class Sentinel(AsyncSentinelCommands):
         master is found.
         """
         collected_errors = list()
-        for sentinel_no, sentinel in enumerate(self.sentinels):
+        for sentinel in self.sentinels:
             try:
                 masters = await sentinel.sentinel_masters()
             except (ConnectionError, ResponseError, TimeoutError) as e:
@@ -403,11 +403,12 @@ class Sentinel(AsyncSentinelCommands):
                 continue
             state = masters.get(service_name)
             if state and self.check_master_state(state, service_name):
-                # Put this sentinel at the top of the list
-                self.sentinels[0], self.sentinels[sentinel_no] = (
-                    sentinel,
-                    self.sentinels[0],
-                )
+                # Put this sentinel at the top of the list. Don't swap by index:
+                # a concurrent call may have reordered the list since we read it,
+                # and the swap would then overwrite another sentinel.
+                self.sentinels = [sentinel] + [
+                    s for s in self.sentinels if s is not sentinel
+                ]
 
                 ip = (
                     self._force_master_ip
