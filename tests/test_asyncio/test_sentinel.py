@@ -342,36 +342,40 @@ async def test_replica_round_robin(cluster, sentinel, master_ip):
         await rotator.__anext__()
 
 
+class FakeConnection:
+    def __init__(self, **kwargs):
+        self.connection_pool = kwargs["connection_pool"]
+        self.host = self.port = None
+        self._should_reconnect = False
+
+    async def connect(self):
+        if self.host is None:
+            self.host, self.port = await self.connection_pool.get_master_address()
+
+    async def disconnect(self):
+        self.host = self.port = None
+        self._should_reconnect = False
+
+    async def can_read(self):
+        return False
+
+    async def re_auth(self):
+        pass
+
+    def mark_for_reconnect(self):
+        self._should_reconnect = True
+
+    def should_reconnect(self):
+        return self._should_reconnect
+
+    def extract_connection_details(self):
+        return f"{self.host}:{self.port}"
+
+
 @pytest.mark.fixed_client
 async def test_master_failover_does_not_reuse_connection_to_old_master():
     master_a = ("master-a", 6379)
     master_b = ("master-b", 6379)
-
-    class FakeConnection:
-        def __init__(self, **kwargs):
-            self.connection_pool = kwargs["connection_pool"]
-            self.host = self.port = None
-            self._should_reconnect = False
-
-        async def connect(self):
-            if self.host is None:
-                self.host, self.port = await self.connection_pool.get_master_address()
-
-        async def disconnect(self):
-            self.host = self.port = None
-            self._should_reconnect = False
-
-        async def can_read(self):
-            return False
-
-        async def re_auth(self):
-            pass
-
-        def mark_for_reconnect(self):
-            self._should_reconnect = True
-
-        def should_reconnect(self):
-            return self._should_reconnect
 
     sentinel_manager = mock.AsyncMock()
     sentinel_manager.discover_master.return_value = master_a
@@ -744,4 +748,76 @@ async def test_re_auth_checks_master_ownership_under_the_pool_lock():
     await refresh
 
     connection.disconnect.assert_awaited_once_with(nowait=True)
+    assert pool._available_connections == [connection]
+
+
+@pytest.mark.fixed_client
+async def test_release_reconnects_if_master_changes_during_listener():
+    master_a = ("master-a", 6379)
+    master_b = ("master-b", 6379)
+    sentinel_manager = mock.AsyncMock()
+    sentinel_manager.discover_master.return_value = master_a
+    pool = SentinelConnectionPool(
+        "mymaster", sentinel_manager, connection_class=FakeConnection
+    )
+    connection = await pool.get_connection()
+    assert (connection.host, connection.port) == master_a
+
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def pause_re_auth():
+        entered.set()
+        await resume.wait()
+
+    # The default release listener runs deferred AUTH before taking the pool lock.
+    connection.re_auth = pause_re_auth
+    async with asyncio.timeout(5):
+        release_task = asyncio.create_task(pool.release(connection))
+        try:
+            await entered.wait()
+            sentinel_manager.discover_master.return_value = master_b
+            await pool.get_master_address()
+        finally:
+            resume.set()
+            await release_task
+
+    reused = await pool.get_connection()
+    assert reused is connection
+    assert (reused.host, reused.port) == master_b
+
+
+@pytest.mark.fixed_client
+async def test_release_checks_master_ownership_under_the_pool_lock():
+    """
+    A master change while release() waits for a busy pool lock still
+    disconnects the old-master connection once the lock is acquired.
+    """
+    pool = SentinelConnectionPool("mymaster", mock.AsyncMock())
+    pool.master_address = ("master-a", 6379)
+    connection = mock.Mock(
+        spec=redis.asyncio.connection.Connection,
+        host="master-a",
+        port=6379,
+        **{"should_reconnect.return_value": False},
+    )
+    pool._in_use_connections.add(connection)
+
+    waiting = asyncio.Event()
+    acquire = pool._lock.acquire
+
+    async def signal_acquire():
+        waiting.set()
+        return await acquire()
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        async with pool._lock:
+            with mock.patch.object(pool._lock, "acquire", signal_acquire):
+                tasks.create_task(pool.release(connection))
+                await waiting.wait()
+
+            pool.sentinel_manager.discover_master.return_value = ("master-b", 6379)
+            await pool.get_master_address()
+
+    connection.disconnect.assert_awaited_once_with()
     assert pool._available_connections == [connection]
