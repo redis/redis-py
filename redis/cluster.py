@@ -41,11 +41,18 @@ from redis._parsers.base import DEMOTED_MASTER_UNBLOCKED_ERROR
 from redis._parsers.helpers import parse_scan
 from redis._parsers.response_callbacks import (
     _COMMAND_NAMES,
+    _get_response_callback,
     _get_response_callback_name,
 )
 from redis.backoff import ExponentialWithJitterBackoff, NoBackoff
 from redis.cache import CacheConfig, CacheFactory, CacheFactoryInterface, CacheInterface
-from redis.client import EMPTY_RESPONSE, CaseInsensitiveDict, PubSub, Redis
+from redis.client import (
+    EMPTY_RESPONSE,
+    NEVER_DECODE,
+    CaseInsensitiveDict,
+    PubSub,
+    Redis,
+)
 from redis.commands import RedisClusterCommands
 from redis.commands.helpers import list_or_args, parse_pubsub_subscriptions
 from redis.commands.metadata import (
@@ -7647,12 +7654,20 @@ class TransactionStrategy(AbstractStrategy):
         ClusterDownError,
         SlotNotCoveredError,
     )
+    _WATCH_REJECTED_ERRORS = (
+        ResponseError,
+        *RedisCluster.NOT_NODE_FAILURE_ERRORS,
+        DataError,
+        CrossSlotTransactionError,
+        RedisClusterException,
+    )
 
     def __init__(self, pipe: ClusterPipeline):
         super().__init__(pipe)
         self._explicit_transaction = False
         self._watching = False
         self._watch_acknowledged = False
+        self._watch_server_accepted = False
         self._pipeline_slots: Set[int] = set()
         # True once a keyed (non-slot-agnostic) command has fixed the slot
         self._transaction_has_keyed_slot = False
@@ -7730,20 +7745,33 @@ class TransactionStrategy(AbstractStrategy):
         return redis_node, self._transaction_connection
 
     def _restore_initial_watch_state(
-        self, prev_slots, prev_has_keyed, prev_conn, prev_node
+        self,
+        prev_slots,
+        prev_has_keyed,
+        prev_conn,
+        prev_node,
+        discard_connection: bool = False,
     ) -> None:
         self._pipeline_slots = prev_slots
         self._transaction_has_keyed_slot = prev_has_keyed
+        self._watch_server_accepted = False
+        connection = self._transaction_connection
         if prev_conn is None:
-            if self._transaction_connection is not None:
-                self._release_transaction_connection()
-            if prev_node is None:
-                self._transaction_node = None
+            try:
+                if discard_connection and connection is not None:
+                    connection.disconnect()
+            finally:
+                if self._transaction_connection is not None:
+                    self._release_transaction_connection()
+                self._transaction_node = prev_node
+        elif discard_connection and connection is not None:
+            connection.disconnect()
 
     def execute_command(self, *args, **kwargs):
         is_initial_watch = (
             args[0] == "WATCH" and not self._watching and not self._explicit_transaction
         )
+        watch_dispatched = False
         if is_initial_watch:
             prev_slots = set(self._pipeline_slots)
             prev_has_keyed = self._transaction_has_keyed_slot
@@ -7771,16 +7799,25 @@ class TransactionStrategy(AbstractStrategy):
                         "it cannot be triggered in a transaction"
                     )
 
+                watch_dispatched = is_initial_watch
                 return self._immediate_execute_command(*args, **kwargs)
             else:
                 if slot_number is not None:
                     self._pipeline_slots.add(slot_number)
 
                 return self.pipeline_execute_command(*args, **kwargs)
-        except BaseException:
+        except BaseException as exc:
             if is_initial_watch and not self._watching:
+                discard_connection = watch_dispatched and (
+                    self._watch_server_accepted
+                    or not isinstance(exc, self._WATCH_REJECTED_ERRORS)
+                )
                 self._restore_initial_watch_state(
-                    prev_slots, prev_has_keyed, prev_conn, prev_node
+                    prev_slots,
+                    prev_has_keyed,
+                    prev_conn,
+                    prev_node,
+                    discard_connection=discard_connection,
                 )
             raise
 
@@ -7852,12 +7889,49 @@ class TransactionStrategy(AbstractStrategy):
             )
             raise
 
+    def _parse_watch_response(self, conn, redis_node: Redis, **options):
+        parse_response = redis_node.parse_response
+        if getattr(parse_response, "__func__", None) is not Redis.parse_response:
+            return parse_response(conn, "WATCH", **options)
+
+        try:
+            if NEVER_DECODE in options:
+                response = conn.read_response(disable_decoding=True)
+                options.pop(NEVER_DECODE)
+            else:
+                response = conn.read_response()
+        except ResponseError:
+            if EMPTY_RESPONSE in options:
+                return options[EMPTY_RESPONSE]
+            raise
+
+        # Redis accepted WATCH on this connection. Mark server-side WATCH
+        # state before invoking any custom response callback so a callback
+        # failure cannot release a live watching connection back to the pool.
+        if not self._watching:
+            self._watch_server_accepted = True
+
+        if EMPTY_RESPONSE in options:
+            options.pop(EMPTY_RESPONSE)
+        options.pop("keys", None)
+
+        if conn._resp2_fallback:
+            callback = _get_response_callback(
+                redis_node.response_callbacks, "WATCH", conn
+            )
+        else:
+            callback = redis_node.response_callbacks.get("WATCH")
+        if callback is not None:
+            return callback(response, **options)
+        return response
+
     def _send_command_parse_response(
         self, conn, redis_node: Redis, command_name, *args, **options
     ):
         """
         Send a command and parse the response
         """
+        self._watch_server_accepted = False
 
         # HIMPORT SET's wire form depends on per-connection state: the fieldset
         # must be PREPAREd on this connection first, and any fieldset discarded
@@ -7876,14 +7950,19 @@ class TransactionStrategy(AbstractStrategy):
             output = redis_node._himport_execute_set(conn, key, fieldset_name, values)
         else:
             conn.send_command(*args)
-            output = redis_node.parse_response(conn, command_name, **options)
+            if command_name == "WATCH":
+                output = self._parse_watch_response(conn, redis_node, **options)
+            else:
+                output = redis_node.parse_response(conn, command_name, **options)
 
         if command_name == "WATCH":
             self._watching = True
             self._watch_acknowledged = True
+            self._watch_server_accepted = False
         elif command_name in self.UNWATCH_COMMANDS:
             self._watching = False
             self._watch_acknowledged = False
+            self._watch_server_accepted = False
         return output
 
     def _reinitialize_on_error(self, error, failure_count):
@@ -7899,6 +7978,9 @@ class TransactionStrategy(AbstractStrategy):
                 is_internal=True,
                 otel_config=self._pipe.otel_config,
             )
+
+        watch_server_accepted = self._watch_server_accepted
+        self._watch_server_accepted = False
 
         # WATCH is requested before the first attempt, but only a reply
         # establishes the protection that a retry must not silently discard.
@@ -7958,6 +8040,11 @@ class TransactionStrategy(AbstractStrategy):
                     last_failed_node_name=failed_node_name
                 )
                 self._pipe.reinitialize_counter = 0
+        elif watch_server_accepted and self._transaction_connection:
+            try:
+                self._transaction_connection.disconnect()
+            finally:
+                self._release_transaction_connection()
 
         self._executing = False
         if self._watch_acknowledged:
@@ -8208,6 +8295,7 @@ class TransactionStrategy(AbstractStrategy):
         self._transaction_node = None
         self._watching = False
         self._watch_acknowledged = False
+        self._watch_server_accepted = False
         self._explicit_transaction = False
         self._pipeline_slots = set()
         self._transaction_has_keyed_slot = False

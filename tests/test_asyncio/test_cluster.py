@@ -12932,6 +12932,306 @@ class TestClusterPipelineMocked:
         finally:
             await r.aclose()
 
+    @pytest.mark.parametrize(
+        "callback_error",
+        [
+            ValueError("invalid WATCH callback result"),
+            ResponseError("custom WATCH callback rejected OK"),
+            AuthenticationError("custom WATCH callback auth error"),
+            ExternalAuthProviderError("custom WATCH callback external auth error"),
+        ],
+        ids=["value_error", "response_error", "auth_error", "external_auth_error"],
+    )
+    async def test_watch_callback_error_disconnects_connection_before_release(
+        self, callback_error
+    ) -> None:
+        """
+        If a custom async WATCH response callback raises after Redis has already
+        returned OK, the server is watching keys even though `_watching` stays
+        False. Rollback must disconnect the connection before releasing it back
+        to the node pool so a later transaction cannot inherit stale WATCH state.
+        """
+        r = await get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 0)
+        )
+        try:
+            slot_a = key_slot(b"{foo}a")
+            slot_b = key_slot(b"{bar}b")
+            assert slot_a != slot_b
+            node = r.nodes_manager.get_node_from_slot(slot_b, False)
+
+            def _failing_watch_cb(_response, **_kwargs):
+                raise callback_error
+
+            r.set_response_callback("WATCH", _failing_watch_cb)
+
+            events = []
+            conn = mock.Mock()
+            conn.host = default_host
+            conn.port = default_port
+            conn.db = 0
+            conn._resp2_fallback = False
+            conn.is_connected = True
+            conn.should_reconnect = mock.Mock(return_value=False)
+            conn.reset_should_reconnect = mock.Mock()
+            conn.can_read = mock.AsyncMock(return_value=False)
+            conn.re_auth = mock.AsyncMock()
+            conn.send_command = mock.AsyncMock()
+            conn.read_response = mock.AsyncMock(return_value=b"OK")
+
+            async def _disconnect(*_args, **_kwargs):
+                events.append("disconnect")
+                conn.is_connected = False
+
+            conn.disconnect = mock.AsyncMock(side_effect=_disconnect)
+
+            real_release = ClusterNode.release
+
+            def _release(self_node, released_conn):
+                if self_node is node:
+                    assert released_conn is conn
+                    assert conn.is_connected is False
+                    events.append("release")
+                real_release(self_node, released_conn)
+
+            node._connections = [conn]
+            node._free.clear()
+            node._free.append(conn)
+
+            slots = iter([slot_b, slot_a])
+
+            async def _fake_determine_slot(*_args, **_kwargs):
+                return next(slots)
+
+            async with r.pipeline(transaction=True) as pipe:
+                strategy = pipe._execution_strategy
+                with (
+                    mock.patch.object(
+                        pipe.cluster_client,
+                        "_determine_slot",
+                        side_effect=_fake_determine_slot,
+                    ),
+                    mock.patch.object(
+                        ClusterNode, "release", autospec=True, side_effect=_release
+                    ),
+                ):
+                    with pytest.raises(type(callback_error), match=str(callback_error)):
+                        await pipe.watch("{bar}b")
+
+                    assert events == ["disconnect", "release"]
+                    conn.disconnect.assert_awaited_once_with(nowait=True)
+                    assert strategy._watching is False
+                    assert strategy._watch_acknowledged is False
+                    assert strategy._pipeline_slots == set()
+                    assert strategy._transaction_has_keyed_slot is False
+                    assert strategy._transaction_connection is None
+                    assert strategy._transaction_node is None
+
+                    with mock.patch.object(
+                        strategy,
+                        "_immediate_execute_command",
+                        new=mock.AsyncMock(return_value=b"OK"),
+                    ) as immediate:
+                        pipe.set("{foo}a", "2")
+                        assert not immediate.called
+                    assert strategy._pipeline_slots == {slot_a}
+                    assert len(strategy._command_queue) == 1
+        finally:
+            await r.aclose()
+
+    async def test_watch_callback_error_after_unwatch_disconnects_held_connection(
+        self,
+    ) -> None:
+        """
+        After WATCH -> UNWATCH, the async pipeline still holds
+        `_transaction_connection` with `_watching == False`. If a subsequent
+        WATCH is accepted by Redis and its custom callback raises, rollback
+        must disconnect the held connection so `reset()` does not return a live
+        watching socket to the node pool.
+        """
+        r = await get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 0)
+        )
+        try:
+            slot_a = key_slot(b"{foo}a")
+            node = r.nodes_manager.get_node_from_slot(slot_a, False)
+
+            events = []
+            conn = mock.Mock()
+            conn.host = default_host
+            conn.port = default_port
+            conn.db = 0
+            conn._resp2_fallback = False
+            conn.is_connected = True
+            conn.should_reconnect = mock.Mock(return_value=False)
+            conn.reset_should_reconnect = mock.Mock()
+            conn.can_read = mock.AsyncMock(return_value=False)
+            conn.re_auth = mock.AsyncMock()
+            conn.send_command = mock.AsyncMock()
+            conn.read_response = mock.AsyncMock(side_effect=[b"OK", b"OK", b"OK"])
+
+            async def _disconnect(*_args, **_kwargs):
+                events.append("disconnect")
+                conn.is_connected = False
+
+            conn.disconnect = mock.AsyncMock(side_effect=_disconnect)
+
+            real_release = ClusterNode.release
+
+            def _release(self_node, released_conn):
+                if self_node is node:
+                    assert released_conn is conn
+                    assert conn.is_connected is False
+                    events.append("release")
+                real_release(self_node, released_conn)
+
+            node._connections = [conn]
+            node._free.clear()
+            node._free.append(conn)
+
+            async def _fake_determine_slot(*_args, **_kwargs):
+                return slot_a
+
+            with (
+                mock.patch.object(
+                    r, "_determine_slot", side_effect=_fake_determine_slot
+                ),
+                mock.patch.object(
+                    ClusterNode, "release", autospec=True, side_effect=_release
+                ),
+            ):
+                async with r.pipeline(transaction=True) as pipe:
+                    strategy = pipe._execution_strategy
+                    await pipe.watch("{foo}a")
+                    assert strategy._watching is True
+                    assert strategy._transaction_connection is conn
+
+                    await pipe.unwatch()
+                    assert strategy._watching is False
+                    assert strategy._transaction_connection is conn
+
+                    def _failing_watch_cb(_response, **_kwargs):
+                        raise ValueError("callback boom")
+
+                    r.set_response_callback("WATCH", _failing_watch_cb)
+                    with pytest.raises(ValueError, match="callback boom"):
+                        await pipe.watch("{foo}a")
+
+                    assert strategy._watching is False
+                    assert conn.is_connected is False
+                    assert events == ["disconnect"]
+                # Exiting async with calls reset(), releasing the disconnected socket
+                assert events == ["disconnect", "release"]
+        finally:
+            await r.aclose()
+
+    @pytest.mark.parametrize(
+        ("error", "expect_disconnect"),
+        [
+            (
+                ResponseError("NOPERM this user has no permissions to run 'watch'"),
+                False,
+            ),
+            (AuthenticationError("NOAUTH Authentication required"), False),
+            (ConnectionError("connection dropped while reading WATCH"), True),
+        ],
+        ids=["response_error", "auth_error", "connection_error"],
+    )
+    async def test_watch_wire_error_distinguishes_rejection_from_connection_failure(
+        self, error, expect_disconnect
+    ) -> None:
+        """
+        When `read_response()` itself raises during initial async WATCH:
+        - server-rejected WATCH (`ResponseError` / `AuthenticationError`) rolls
+          back and releases the live connection without disconnecting;
+        - a connection failure disconnects before releasing and leaves
+          `_watching` False.
+        """
+        r = await get_mocked_redis_client(
+            host=default_host, port=default_port, retry=Retry(NoBackoff(), 0)
+        )
+        try:
+            slot_a = key_slot(b"{foo}a")
+            slot_b = key_slot(b"{bar}b")
+            assert slot_a != slot_b
+            node = r.nodes_manager.get_node_from_slot(slot_b, False)
+
+            events = []
+            conn = mock.Mock()
+            conn.host = default_host
+            conn.port = default_port
+            conn.db = 0
+            conn._resp2_fallback = False
+            conn.is_connected = True
+            conn.should_reconnect = mock.Mock(return_value=False)
+            conn.reset_should_reconnect = mock.Mock()
+            conn.can_read = mock.AsyncMock(return_value=False)
+            conn.re_auth = mock.AsyncMock()
+            conn.send_command = mock.AsyncMock()
+            conn.read_response = mock.AsyncMock(side_effect=error)
+
+            async def _disconnect(*_args, **_kwargs):
+                events.append("disconnect")
+                conn.is_connected = False
+
+            conn.disconnect = mock.AsyncMock(side_effect=_disconnect)
+
+            real_release = ClusterNode.release
+
+            def _release(self_node, released_conn):
+                if self_node is node:
+                    assert released_conn is conn
+                    events.append("release")
+                real_release(self_node, released_conn)
+
+            node._connections = [conn]
+            node._free.clear()
+            node._free.append(conn)
+
+            slots = iter([slot_b, slot_a])
+
+            async def _fake_determine_slot(*_args, **_kwargs):
+                return next(slots)
+
+            async with r.pipeline(transaction=True) as pipe:
+                strategy = pipe._execution_strategy
+                with (
+                    mock.patch.object(
+                        pipe.cluster_client,
+                        "_determine_slot",
+                        side_effect=_fake_determine_slot,
+                    ),
+                    mock.patch.object(
+                        ClusterNode, "release", autospec=True, side_effect=_release
+                    ),
+                ):
+                    with pytest.raises(type(error)):
+                        await pipe.watch("{bar}b")
+
+                    assert strategy._watching is False
+                    assert strategy._watch_acknowledged is False
+                    assert strategy._pipeline_slots == set()
+                    assert strategy._transaction_has_keyed_slot is False
+                    assert strategy._transaction_connection is None
+                    assert strategy._transaction_node is None
+                    if expect_disconnect:
+                        assert events == ["disconnect", "release"]
+                    else:
+                        assert events == ["release"]
+                        conn.disconnect.assert_not_awaited()
+
+                    with mock.patch.object(
+                        strategy,
+                        "_immediate_execute_command",
+                        new=mock.AsyncMock(return_value=b"OK"),
+                    ) as immediate:
+                        pipe.set("{foo}a", "2")
+                        assert not immediate.called
+                    assert strategy._pipeline_slots == {slot_a}
+                    assert len(strategy._command_queue) == 1
+        finally:
+            await r.aclose()
+
     async def test_pipeline_nodes_manager_property(self) -> None:
         """
         Test that ClusterPipeline exposes nodes_manager property
