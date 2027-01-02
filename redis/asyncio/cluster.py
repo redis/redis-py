@@ -5242,12 +5242,20 @@ class TransactionStrategy(AbstractStrategy):
         ClusterDownError,
         SlotNotCoveredError,
     )
+    _WATCH_REJECTED_ERRORS = (
+        ResponseError,
+        *RedisCluster.NOT_NODE_FAILURE_ERRORS,
+        DataError,
+        CrossSlotTransactionError,
+        RedisClusterException,
+    )
 
     def __init__(self, pipe: ClusterPipeline) -> None:
         super().__init__(pipe)
         self._explicit_transaction = False
         self._watching = False
         self._watch_acknowledged = False
+        self._watch_server_accepted = False
         self._pipeline_slots: Set[int] = set()
         # True once a keyed (non-slot-agnostic) command has fixed the slot
         self._transaction_has_keyed_slot = False
@@ -5354,7 +5362,61 @@ class TransactionStrategy(AbstractStrategy):
         # Given the limitation of ClusterPipeline sync API, we have to run it in thread.
         return _run_coroutine_in_thread(self._execute_command(*args, **kwargs))
 
+    async def _restore_initial_watch_state(
+        self,
+        prev_slots,
+        prev_has_keyed,
+        prev_conn,
+        prev_node,
+        discard_connection: bool = False,
+    ) -> None:
+        self._pipeline_slots = prev_slots
+        self._transaction_has_keyed_slot = prev_has_keyed
+        self._watch_server_accepted = False
+        connection = self._transaction_connection
+        node = self._transaction_node
+        if prev_conn is None:
+            self._transaction_connection = None
+            self._transaction_node = prev_node
+            if connection is not None:
+                try:
+                    if discard_connection:
+                        await connection.disconnect(nowait=True)
+                finally:
+                    if node is not None:
+                        node.release(connection)
+        elif discard_connection and connection is not None:
+            await connection.disconnect(nowait=True)
+
+    async def _watch_with_rollback(
+        self, prev_slots, prev_has_keyed, prev_conn, prev_node, *args, **kwargs
+    ):
+        try:
+            return await self._immediate_execute_command(*args, **kwargs)
+        except BaseException as exc:
+            if not self._watching:
+                discard_connection = self._watch_server_accepted or not isinstance(
+                    exc, self._WATCH_REJECTED_ERRORS
+                )
+                await self._restore_initial_watch_state(
+                    prev_slots,
+                    prev_has_keyed,
+                    prev_conn,
+                    prev_node,
+                    discard_connection=discard_connection,
+                )
+            raise
+
     async def _execute_command(self, *args: KeyT | EncodableT, **kwargs: Any) -> Any:
+        is_initial_watch = (
+            args[0] == "WATCH" and not self._watching and not self._explicit_transaction
+        )
+        if is_initial_watch:
+            prev_slots = set(self._pipeline_slots)
+            prev_has_keyed = self._transaction_has_keyed_slot
+            prev_conn = self._transaction_connection
+            prev_node = self._transaction_node
+
         cluster_client = self._pipe.cluster_client
         # This runs on a private loop in a worker thread (execute_command), so
         # a topology refresh asked for by an error is left to the next command
@@ -5386,63 +5448,70 @@ class TransactionStrategy(AbstractStrategy):
             cluster_client.commands_parser.node = temporary_node
         slot_number: int | None = None
         try:
-            if initialize_here:
-                await cluster_client.initialize()
-            if args[0] not in self.NO_SLOTS_COMMANDS:
-                slot_number = await self._resolve_transaction_slot(*args)
-        finally:
-            if initialize_here:
-                # Keep the discovered topology and metadata, but not sockets bound
-                # to the private loop that closes when this command is queued.
-                # Same-address nodes can have distinct pools; deduplicate by identity.
-                nodes = {
-                    id(node): node
-                    for node in chain(startup_nodes, cluster_client.get_nodes())
-                }
-                await asyncio.gather(
-                    *(node.disconnect() for node in nodes.values()),
-                    return_exceptions=True,
-                )
-            elif parser_node is not None:
-                if cluster_client.commands_parser.node is temporary_node:
-                    # Not when a failure to reach the node pointed the parser at
-                    # another node: see RedisCluster._determine_slot
-                    cluster_client.commands_parser.node = parser_node
-                await asyncio.gather(
-                    temporary_node.disconnect(), return_exceptions=True
-                )
-
-        if (
-            self._watching or args[0] in self.IMMEDIATE_EXECUTE_COMMANDS
-        ) and not self._explicit_transaction:
-            if args[0] == "WATCH":
-                self._validate_watch()
-
-            if slot_number is not None:
-                if self._pipeline_slots and slot_number not in self._pipeline_slots:
-                    raise CrossSlotTransactionError(
-                        "Cannot watch or send commands on different slots"
+            try:
+                if initialize_here:
+                    await cluster_client.initialize()
+                if args[0] not in self.NO_SLOTS_COMMANDS:
+                    slot_number = await self._resolve_transaction_slot(*args)
+            finally:
+                if initialize_here:
+                    # Keep the discovered topology and metadata, but not sockets bound
+                    # to the private loop that closes when this command is queued.
+                    # Same-address nodes can have distinct pools; deduplicate by identity.
+                    nodes = {
+                        id(node): node
+                        for node in chain(startup_nodes, cluster_client.get_nodes())
+                    }
+                    await asyncio.gather(
+                        *(node.disconnect() for node in nodes.values()),
+                        return_exceptions=True,
+                    )
+                elif parser_node is not None:
+                    if cluster_client.commands_parser.node is temporary_node:
+                        # Not when a failure to reach the node pointed the parser at
+                        # another node: see RedisCluster._determine_slot
+                        cluster_client.commands_parser.node = parser_node
+                    await asyncio.gather(
+                        temporary_node.disconnect(), return_exceptions=True
                     )
 
-                self._pipeline_slots.add(slot_number)
-            elif args[0] not in self.NO_SLOTS_COMMANDS:
-                raise RedisClusterException(
-                    f"Cannot identify slot number for command: {args[0]},"
-                    "it cannot be triggered in a transaction"
+            if (
+                self._watching or args[0] in self.IMMEDIATE_EXECUTE_COMMANDS
+            ) and not self._explicit_transaction:
+                if slot_number is not None:
+                    if self._pipeline_slots and slot_number not in self._pipeline_slots:
+                        raise CrossSlotTransactionError(
+                            "Cannot watch or send commands on different slots"
+                        )
+
+                    self._pipeline_slots.add(slot_number)
+                elif args[0] not in self.NO_SLOTS_COMMANDS:
+                    raise RedisClusterException(
+                        f"Cannot identify slot number for command: {args[0]},"
+                        "it cannot be triggered in a transaction"
+                    )
+
+                if is_initial_watch:
+                    return self._watch_with_rollback(
+                        prev_slots,
+                        prev_has_keyed,
+                        prev_conn,
+                        prev_node,
+                        *args,
+                        **kwargs,
+                    )
+                return self._immediate_execute_command(*args, **kwargs)
+            else:
+                if slot_number is not None:
+                    self._pipeline_slots.add(slot_number)
+
+                return super().execute_command(*args, **kwargs)
+        except BaseException:
+            if is_initial_watch and not self._watching:
+                await self._restore_initial_watch_state(
+                    prev_slots, prev_has_keyed, prev_conn, prev_node
                 )
-
-            return self._immediate_execute_command(*args, **kwargs)
-        else:
-            if slot_number is not None:
-                self._pipeline_slots.add(slot_number)
-
-            return super().execute_command(*args, **kwargs)
-
-    def _validate_watch(self):
-        if self._explicit_transaction:
-            raise RedisError("Cannot issue a WATCH after a MULTI")
-
-        self._watching = True
+            raise
 
     async def _immediate_execute_command(self, *args, **options):
         try:
@@ -5526,6 +5595,48 @@ class TransactionStrategy(AbstractStrategy):
             )
             raise
 
+    async def _parse_watch_response(
+        self,
+        connection: Connection,
+        redis_node: ClusterNode,
+        **options,
+    ):
+        parse_response = redis_node.parse_response
+        if getattr(parse_response, "__func__", None) is not ClusterNode.parse_response:
+            return await parse_response(connection, "WATCH", **options)
+
+        try:
+            if NEVER_DECODE in options:
+                response = await connection.read_response(disable_decoding=True)
+                options.pop(NEVER_DECODE)
+            else:
+                response = await connection.read_response()
+        except ResponseError:
+            if EMPTY_RESPONSE in options:
+                return options[EMPTY_RESPONSE]
+            raise
+
+        # Redis accepted WATCH on this connection. Mark server-side WATCH
+        # state before invoking any custom response callback so a callback
+        # failure cannot release a live watching connection back to the pool.
+        if not self._watching:
+            self._watch_server_accepted = True
+
+        if EMPTY_RESPONSE in options:
+            options.pop(EMPTY_RESPONSE)
+        options.pop("keys", None)
+
+        if connection._resp2_fallback:
+            callback = _get_response_callback(
+                redis_node.response_callbacks, "WATCH", connection
+            )
+        else:
+            callback = redis_node.response_callbacks.get("WATCH")
+        if callback is not None:
+            return callback(response, **options)
+
+        return response
+
     async def _send_command_parse_response(
         self,
         connection: Connection,
@@ -5537,6 +5648,7 @@ class TransactionStrategy(AbstractStrategy):
         """
         Send a command and parse the response
         """
+        self._watch_server_accepted = False
 
         # HIMPORT SET's wire form depends on per-connection state: the fieldset
         # must be PREPAREd on this connection first, and any fieldset discarded
@@ -5557,15 +5669,23 @@ class TransactionStrategy(AbstractStrategy):
             )
         else:
             await connection.send_command(*args)
-            output = await redis_node.parse_response(
-                connection, command_name, **options
-            )
+            if command_name == "WATCH":
+                output = await self._parse_watch_response(
+                    connection, redis_node, **options
+                )
+            else:
+                output = await redis_node.parse_response(
+                    connection, command_name, **options
+                )
 
         if command_name == "WATCH":
+            self._watching = True
             self._watch_acknowledged = True
+            self._watch_server_accepted = False
         elif command_name in self.UNWATCH_COMMANDS:
             self._watching = False
             self._watch_acknowledged = False
+            self._watch_server_accepted = False
         return output
 
     async def _reinitialize_on_error(self, error, failure_count):
@@ -5584,6 +5704,9 @@ class TransactionStrategy(AbstractStrategy):
                 is_internal=True,
                 otel_config=self._pipe.otel_config,
             )
+
+        watch_server_accepted = self._watch_server_accepted
+        self._watch_server_accepted = False
 
         # WATCH is requested before the first attempt, but only a reply
         # establishes the protection that a retry must not silently discard.
@@ -5631,6 +5754,19 @@ class TransactionStrategy(AbstractStrategy):
                     )
                 cluster_client._request_refresh(last_failed_node_name=failed_node_name)
                 cluster_client.reinitialize_counter = 0
+        elif (
+            watch_server_accepted
+            and self._transaction_connection
+            and self._transaction_node
+        ):
+            connection, self._transaction_connection = (
+                self._transaction_connection,
+                None,
+            )
+            try:
+                await connection.disconnect(nowait=True)
+            finally:
+                self._transaction_node.release(connection)
 
         self._executing = False
         if self._watch_acknowledged:
@@ -5931,6 +6067,7 @@ class TransactionStrategy(AbstractStrategy):
             self._transaction_node = None
             self._watching = False
             self._watch_acknowledged = False
+            self._watch_server_accepted = False
             self._explicit_transaction = False
             self._pipeline_slots = set()
             self._transaction_has_keyed_slot = False
