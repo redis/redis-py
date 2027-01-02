@@ -1,5 +1,7 @@
 import logging
 import threading
+import types
+import weakref
 from typing import Any, Callable
 
 from redis.auth.err import InvalidTokenSchemaErr
@@ -151,15 +153,36 @@ class TokenCredentialProvider(StreamingCredentialProvider):
                     self._is_streaming = True
         return self._credentials_mapper(token)
 
+    @staticmethod
+    def _wrap_callback(callback: Callable[..., Any]) -> Callable[[], Callable[..., Any] | None]:
+        if isinstance(callback, types.MethodType):
+            return weakref.WeakMethod(callback)
+        return lambda: callback
+
+    def _snapshot_callbacks(
+        self, refs: list[Callable[[], Callable[..., Any] | None]]
+    ) -> list[Callable[..., Any]]:
+        live_refs = []
+        callbacks = []
+        for ref in refs:
+            cb = ref()
+            if cb is not None:
+                live_refs.append(ref)
+                callbacks.append(cb)
+        refs[:] = live_refs
+        return callbacks
+
     def on_next(self, callback: Callable[[Any], None]):
         with self._lock:
-            if callback not in self._on_next_callbacks:
-                self._on_next_callbacks.append(callback)
+            callbacks = self._snapshot_callbacks(self._on_next_callbacks)
+            if callback not in callbacks:
+                self._on_next_callbacks.append(self._wrap_callback(callback))
 
     def on_error(self, callback: Callable[[Exception], None]):
         with self._lock:
-            if callback not in self._on_error_callbacks:
-                self._on_error_callbacks.append(callback)
+            callbacks = self._snapshot_callbacks(self._on_error_callbacks)
+            if callback not in callbacks:
+                self._on_error_callbacks.append(self._wrap_callback(callback))
 
     def is_streaming(self) -> bool:
         return self._is_streaming
@@ -184,9 +207,12 @@ class TokenCredentialProvider(StreamingCredentialProvider):
             if not self._is_streaming:
                 return
             self._token = token
-            callbacks = list(self._on_next_callbacks)
+            callbacks = self._snapshot_callbacks(self._on_next_callbacks)
         first_error = None
         for callback in callbacks:
+            with self._lock:
+                if not self._is_streaming or self._token is not token:
+                    break
             try:
                 callback(credentials)
             except Exception as err:
@@ -202,9 +228,11 @@ class TokenCredentialProvider(StreamingCredentialProvider):
             return
         self._token = token
         with self._lock:
-            callbacks = list(self._on_next_callbacks)
+            callbacks = self._snapshot_callbacks(self._on_next_callbacks)
         first_error = None
         for callback in callbacks:
+            if not self._is_streaming or self._token is not token:
+                break
             try:
                 await callback(credentials)
             except Exception as err:
@@ -215,7 +243,7 @@ class TokenCredentialProvider(StreamingCredentialProvider):
 
     def _on_token_error(self, error: Exception) -> None:
         with self._lock:
-            callbacks = list(self._on_error_callbacks)
+            callbacks = self._snapshot_callbacks(self._on_error_callbacks)
         if not callbacks:
             raise error
         first_error = None
@@ -230,7 +258,7 @@ class TokenCredentialProvider(StreamingCredentialProvider):
 
     async def _on_token_error_async(self, error: Exception) -> None:
         with self._lock:
-            callbacks = list(self._on_error_callbacks)
+            callbacks = self._snapshot_callbacks(self._on_error_callbacks)
         if not callbacks:
             raise error
         first_error = None
