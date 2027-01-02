@@ -1,3 +1,4 @@
+import math
 from typing import Literal
 
 from redis._parsers.helpers import bool_ok
@@ -16,6 +17,31 @@ from .info import BFInfo, CFInfo, CMSInfo, TDigestInfo, TopKInfo
 def _parse_to_float_list(response):
     """Parse a list of doubles, which RESP2 sends as bulk strings."""
     return [float(item) for item in response]
+
+
+def _parse_to_legacy_float_list(response):
+    """Render RESP3 doubles in the legacy RESP2-compatible shape.
+
+    RESP2 sends these values as bulk strings, which ``parse_to_list`` turns
+    into ints for whole numbers and leaves as the string ``"nan"``.
+    """
+    result = []
+    for item in response:
+        value = float(item)
+        if math.isnan(value):
+            result.append("nan")
+        elif math.isfinite(value) and value.is_integer():
+            result.append(int(value))
+        else:
+            result.append(value)
+    return result
+
+
+def _parse_topk_info_legacy(response):
+    """Render TOPK.INFO's decay as the bulk string RESP2 clients receive."""
+    info = TopKInfo(response)
+    info.decay = str(info.decay)
+    return info
 
 
 def _parse_topk_items(response, **kwargs):
@@ -192,7 +218,7 @@ class _TOPKBloomBase(TOPKCommands, AbstractBloom):
         _RESP3_TO_RESP2_LEGACY_MODULE_CALLBACKS = {
             TOPK_ADD: _parse_topk_items,
             TOPK_INCRBY: _parse_topk_items,
-            TOPK_INFO: TopKInfo,
+            TOPK_INFO: _parse_topk_info_legacy,
             TOPK_LIST: _parse_topk_items,
         }
 
@@ -305,9 +331,13 @@ class _TDigestBloomBase(TDigestCommands, AbstractBloom):
             TDIGEST_QUANTILE: parse_to_list,
         }
         _RESP3_TO_RESP2_LEGACY_MODULE_CALLBACKS = {
+            TDIGEST_BYRANK: _parse_to_legacy_float_list,
+            TDIGEST_BYREVRANK: _parse_to_legacy_float_list,
+            TDIGEST_CDF: _parse_to_legacy_float_list,
             TDIGEST_INFO: TDigestInfo,
             TDIGEST_MIN: float,
             TDIGEST_MAX: float,
+            TDIGEST_QUANTILE: _parse_to_legacy_float_list,
             TDIGEST_TRIMMED_MEAN: float,
         }
 
