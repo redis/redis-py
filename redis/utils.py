@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 try:
     import hiredis  # noqa
 
-    # Only support Hiredis >= 3.0:
+    # Only support Hiredis >= 3.2.0:
     hiredis_version = hiredis.__version__.split(".")
     HIREDIS_AVAILABLE = int(hiredis_version[0]) > 3 or (
         int(hiredis_version[0]) == 3 and int(hiredis_version[1]) >= 2
