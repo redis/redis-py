@@ -192,10 +192,8 @@ class SentinelConnectionPool(ConnectionPool):
         await super().release(connection)
 
     def _must_reconnect_on_return(self, connection: Connection) -> bool:
-        # Still connected to a master that Sentinel no longer reports: it was
-        # out for its AUTH when get_master_address() disconnected the idle
-        # connections, so disconnect it now, as release() does. Checked under
-        # the pool lock, so a master change cannot slip in before the return.
+        # The master may have changed during AUTH, a release listener, or
+        # while waiting for the pool lock. Recheck ownership before reuse.
         if not self.owns_connection(connection):
             return True
         return super()._must_reconnect_on_return(connection)

@@ -3641,7 +3641,7 @@ class ConnectionPool(
                 # not doing so is an error that will cause an exception here.
                 self._in_use_connections.remove(connection)
                 try:
-                    if connection.should_reconnect():
+                    if self._must_reconnect_on_return(connection):
                         if logger.isEnabledFor(logging.DEBUG):
                             logger.debug(
                                 "Disconnecting released connection marked for "
@@ -3882,8 +3882,8 @@ class ConnectionPool(
 
     def _must_reconnect_on_return(self, connection: AbstractConnection) -> bool:
         """
-        Whether a connection that ``re_auth_callback`` checked out must be
-        disconnected before it goes back, as ``release`` would disconnect it.
+        Whether a connection being returned to the pool by ``release`` or
+        ``re_auth_callback`` must be disconnected before it goes back.
         Called under the pool lock.
         """
         return connection.should_reconnect()
