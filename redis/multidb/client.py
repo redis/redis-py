@@ -798,6 +798,9 @@ class PubSub:
     def __enter__(self) -> "PubSub":
         return self
 
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.reset()
+
     def __del__(self) -> None:
         try:
             # if this object went out of scope prior to shutting down
