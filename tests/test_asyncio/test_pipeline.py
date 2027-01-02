@@ -1378,3 +1378,111 @@ class TestPipelineAuthErrorDrain:
         await getattr(pipe, callback)(conn, error, 1, time.monotonic(), "GET")
 
         conn.disconnect.assert_not_called()
+
+
+@pytest.mark.fixed_client
+class TestPipelineExecuteResetOnPreExecuteFailure:
+    """
+    Failures in load_scripts() or get_connection() inside async
+    Pipeline.execute() must always trigger reset() without leaking or
+    double-releasing connections.
+    """
+
+    @staticmethod
+    def _make_pipe(retries=0):
+        pool = mock.MagicMock()
+        pool.otel_config = None
+        conn = mock.MagicMock()
+        conn.host = "localhost"
+        conn.port = 6379
+        conn.db = 0
+        conn.is_connected = True
+        conn.retry = Retry(NoBackoff(), retries)
+        conn.send_command = AsyncMock()
+        conn.read_response = AsyncMock(return_value=b"OK")
+        conn.disconnect = AsyncMock()
+        pool.get_connection = AsyncMock(return_value=conn)
+        pool.release = AsyncMock()
+        pipe = Pipeline(pool, {}, transaction=True, shard_hint=None)
+        pipe.command_stack.append((("EVALSHA", "abc", 0), {}))
+        script = mock.MagicMock(sha="abc", script="return 1")
+        pipe.scripts.add(script)
+        return pipe, pool, conn
+
+    async def test_execute_resets_when_load_scripts_fails(self):
+        pipe, pool, conn = self._make_pipe()
+
+        with mock.patch.object(
+            pipe,
+            "_send_command_parse_response",
+            new=AsyncMock(side_effect=redis.ResponseError("ERR")),
+        ):
+            with pytest.raises(redis.ResponseError):
+                await pipe.execute()
+
+        assert pipe.connection is None
+        pool.release.assert_awaited_once_with(conn)
+        assert len(pipe.command_stack) == 0
+        assert len(pipe.scripts) == 0
+
+    async def test_execute_unwatches_and_resets_when_load_scripts_fails_while_watching(
+        self,
+    ):
+        pipe, pool, conn = self._make_pipe()
+        pipe.connection = conn
+        pipe.watching = True
+        pipe.explicit_transaction = True
+
+        with mock.patch.object(
+            pipe,
+            "_send_command_parse_response",
+            new=AsyncMock(side_effect=redis.ResponseError("ERR")),
+        ):
+            with pytest.raises(redis.ResponseError):
+                await pipe.execute()
+
+        conn.send_command.assert_awaited_once_with("UNWATCH")
+        conn.read_response.assert_awaited_once()
+        assert pipe.watching is False
+        assert pipe.explicit_transaction is False
+        assert pipe.connection is None
+        pool.release.assert_awaited_once_with(conn)
+        assert len(pipe.command_stack) == 0
+        assert len(pipe.scripts) == 0
+
+    async def test_execute_single_release_on_connection_error_during_load_scripts_while_watching(
+        self,
+    ):
+        pipe, pool, conn = self._make_pipe(retries=1)
+        pipe.connection = conn
+        pipe.watching = True
+
+        with mock.patch.object(
+            pipe,
+            "_send_command_parse_response",
+            new=AsyncMock(side_effect=redis.ConnectionError("down")),
+        ):
+            with pytest.raises(redis.WatchError):
+                await pipe.execute()
+
+        conn.disconnect.assert_awaited_once()
+        assert pipe.watching is False
+        assert pipe.connection is None
+        pool.release.assert_awaited_once_with(conn)
+        assert len(pipe.command_stack) == 0
+        assert len(pipe.scripts) == 0
+
+    async def test_execute_resets_stack_when_get_connection_fails(self):
+        pipe, pool, _conn = self._make_pipe()
+        pipe.scripts.clear()
+        pool.get_connection = AsyncMock(
+            side_effect=redis.MaxConnectionsError("pool exhausted")
+        )
+
+        with pytest.raises(redis.MaxConnectionsError):
+            await pipe.execute()
+
+        assert pipe.connection is None
+        pool.release.assert_not_awaited()
+        assert len(pipe.command_stack) == 0
+        assert len(pipe.scripts) == 0

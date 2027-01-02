@@ -2623,65 +2623,66 @@ class Pipeline(Redis):  # lgtm [py/init-calls-subclass]
         stack = self.command_stack
         if not stack and not self.watching:
             return []
-        if self.scripts:
-            await self.load_scripts()
-        if self.is_transaction or self.explicit_transaction:
-            execute = self._execute_transaction
-            operation_name = "MULTI"
-        else:
-            execute = self._execute_pipeline
-            operation_name = "PIPELINE"
-
-        conn = self.connection
-        if not conn:
-            conn = await self.connection_pool.get_connection()
-            # assign to self.connection so reset() releases the connection
-            # back to the pool after we're done
-            self.connection = conn
-        conn = cast(Connection, conn)
-
-        # Start timing for observability
-        start_time = time.monotonic()
-        # Track actual retry attempts for error reporting
-        actual_retry_attempts = 0
-
-        def failure_callback(error, failure_count):
-            if is_debug_log_enabled():
-                add_debug_log_for_operation_failure(conn, error, (operation_name,))
-            nonlocal actual_retry_attempts
-            actual_retry_attempts = failure_count
-            return self._on_execute_failure(
-                conn, error, failure_count, start_time, operation_name
-            )
-
         try:
-            response = await conn.retry.call_with_retry(
-                lambda: execute(conn, stack, raise_on_error),
-                failure_callback,
-                with_failure_count=True,
-            )
+            if self.scripts:
+                await self.load_scripts()
+            if self.is_transaction or self.explicit_transaction:
+                execute = self._execute_transaction
+                operation_name = "MULTI"
+            else:
+                execute = self._execute_pipeline
+                operation_name = "PIPELINE"
 
-            await record_operation_duration(
-                command_name=operation_name,
-                duration_seconds=time.monotonic() - start_time,
-                server_address=getattr(conn, "host", None),
-                server_port=getattr(conn, "port", None),
-                db_namespace=str(conn.db),
-                otel_config=self.otel_config,
-            )
-            return response
-        except Exception as e:
-            await record_error_count(
-                server_address=getattr(conn, "host", None),
-                server_port=getattr(conn, "port", None),
-                network_peer_address=getattr(conn, "host", None),
-                network_peer_port=getattr(conn, "port", None),
-                error_type=e,
-                retry_attempts=actual_retry_attempts,
-                is_internal=False,
-                otel_config=self.otel_config,
-            )
-            raise
+            conn = self.connection
+            if not conn:
+                conn = await self.connection_pool.get_connection()
+                # assign to self.connection so reset() releases the connection
+                # back to the pool after we're done
+                self.connection = conn
+            conn = cast(Connection, conn)
+
+            # Start timing for observability
+            start_time = time.monotonic()
+            # Track actual retry attempts for error reporting
+            actual_retry_attempts = 0
+
+            def failure_callback(error, failure_count):
+                if is_debug_log_enabled():
+                    add_debug_log_for_operation_failure(conn, error, (operation_name,))
+                nonlocal actual_retry_attempts
+                actual_retry_attempts = failure_count
+                return self._on_execute_failure(
+                    conn, error, failure_count, start_time, operation_name
+                )
+
+            try:
+                response = await conn.retry.call_with_retry(
+                    lambda: execute(conn, stack, raise_on_error),
+                    failure_callback,
+                    with_failure_count=True,
+                )
+
+                await record_operation_duration(
+                    command_name=operation_name,
+                    duration_seconds=time.monotonic() - start_time,
+                    server_address=getattr(conn, "host", None),
+                    server_port=getattr(conn, "port", None),
+                    db_namespace=str(conn.db),
+                    otel_config=self.otel_config,
+                )
+                return response
+            except Exception as e:
+                await record_error_count(
+                    server_address=getattr(conn, "host", None),
+                    server_port=getattr(conn, "port", None),
+                    network_peer_address=getattr(conn, "host", None),
+                    network_peer_port=getattr(conn, "port", None),
+                    error_type=e,
+                    retry_attempts=actual_retry_attempts,
+                    is_internal=False,
+                    otel_config=self.otel_config,
+                )
+                raise
         finally:
             await self.reset()
 
