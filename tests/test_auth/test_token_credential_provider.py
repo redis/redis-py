@@ -592,3 +592,76 @@ class TestTokenCredentialProvider:
 
         callback.assert_not_called()
         assert not provider.is_streaming()
+
+    @pytest.mark.timeout(10)
+    def test_multiple_callbacks_fan_out_and_isolate_errors(self, make_provider):
+        provider = make_provider(FakeIdentityProvider(ttls_ms=(SHORT_TTL_MS,)))
+        received = []
+
+        def failing_cb(creds):
+            raise RuntimeError("boom")
+
+        def second_cb(creds):
+            received.append(creds)
+
+        provider.on_next(failing_cb)
+        provider.on_next(second_cb)
+        provider.on_next(second_cb)  # duplicate suppressed
+        provider._is_streaming = True
+
+        with pytest.raises(RuntimeError, match="boom"):
+            provider._on_token(SimpleToken("tok-1", time.time() * 1000 + 1000, 0, {"sub": "user"}))
+        assert received == [("user", "tok-1")]
+
+        err_received = []
+        provider.on_error(lambda e: (_ for _ in ()).throw(ValueError("err1")))
+        provider.on_error(lambda e: err_received.append(str(e)))
+        with pytest.raises(ValueError, match="err1"):
+            provider._on_token_error(RequestTokenErr("down"))
+        assert err_received == ["down"]
+
+    @pytest.mark.asyncio
+    @pytest.mark.timeout(10)
+    async def test_multiple_callbacks_fan_out_async(self, make_provider):
+        provider = make_provider(FakeIdentityProvider(ttls_ms=(SHORT_TTL_MS,)))
+        received = []
+
+        async def failing_cb(creds):
+            raise RuntimeError("async-boom")
+
+        async def second_cb(creds):
+            received.append(creds)
+
+        provider.on_next(failing_cb)
+        provider.on_next(second_cb)
+        provider.on_next(second_cb)
+        provider._is_streaming = True
+
+        with pytest.raises(RuntimeError, match="async-boom"):
+            await provider._on_token_async(SimpleToken("tok-2", time.time() * 1000 + 1000, 0, {"sub": "user"}))
+        assert received == [("user", "tok-2")]
+
+    @pytest.mark.timeout(10)
+    def test_garbage_collected_bound_method_listener_is_pruned(self, make_provider):
+        import gc
+
+        provider = make_provider(FakeIdentityProvider(ttls_ms=(SHORT_TTL_MS,)))
+
+        class Listener:
+            def __init__(self):
+                self.seen = []
+
+            def on_creds(self, creds):
+                self.seen.append(creds)
+
+        kept = Listener()
+        temp = Listener()
+        provider.on_next(temp.on_creds)
+        provider.on_next(kept.on_creds)
+        del temp
+        gc.collect()
+
+        provider._is_streaming = True
+        provider._on_token(SimpleToken("tok-3", time.time() * 1000 + 1000, 0, {"sub": "user"}))
+        assert kept.seen == [("user", "tok-3")]
+        assert len(provider._on_next_callbacks) == 1
