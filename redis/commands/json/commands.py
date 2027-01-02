@@ -3,6 +3,7 @@ from enum import Enum
 from json import JSONDecodeError, loads
 from typing import Any, Awaitable, overload
 
+import redis
 from redis.exceptions import DataError
 from redis.typing import AsyncClientProtocol, SyncClientProtocol
 from redis.utils import deprecated_function
@@ -15,6 +16,20 @@ from .path import Path
 def _path_arg(path: str | None) -> str:
     """Return ``path`` as a command argument, using the root path for ``None``."""
     return Path.root_path() if path is None else str(path)
+
+
+def _set_path_result(result, execute_command) -> bool:
+    if result:
+        return True
+    return isinstance(
+        getattr(execute_command, "__self__", None),
+        (
+            redis.client.Pipeline,
+            redis.cluster.ClusterPipeline,
+            redis.asyncio.client.Pipeline,
+            redis.asyncio.cluster.ClusterPipeline,
+        ),
+    )
 
 
 class FPHAType(str, Enum):
@@ -702,6 +717,11 @@ class JSONCommands:
         Iterate over ``root_folder`` and set each JSON file to a value
         under ``json_path`` with the file name as the key.
 
+        Return a mapping from file paths to booleans: True when the write
+        succeeds, False when it is skipped or the file contains invalid JSON.
+        In a pipeline, True means the file was processed; queued command
+        results are available after execution.
+
         ``nx`` if set to True, set ``value`` only if it does not exist.
         ``xx`` if set to True, set ``value`` only if it exists.
         ``decode_keys`` If set to True, the keys of ``obj`` will be decoded
@@ -719,7 +739,7 @@ class JSONCommands:
                 try:
                     # Strip only the extension of the final path component.
                     file_name = os.path.splitext(file_path)[0]
-                    self.set_file(
+                    result = self.set_file(
                         file_name,
                         json_path,
                         file_path,
@@ -728,7 +748,9 @@ class JSONCommands:
                         decode_keys=decode_keys,
                         fpha=fpha,
                     )
-                    set_files_result[file_path] = True
+                    set_files_result[file_path] = _set_path_result(
+                        result, self.execute_command
+                    )
                 except JSONDecodeError:
                     set_files_result[file_path] = False
 

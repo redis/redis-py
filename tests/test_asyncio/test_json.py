@@ -1195,6 +1195,57 @@ async def test_toggle_dollar(decoded_r: redis.Redis):
         await decoded_r.json().toggle("non_existing_doc", "$..a")
 
 
+@pytest.mark.redismod
+@pytest.mark.parametrize(
+    "options,existing_result,missing_result,existing_value,missing_value",
+    [
+        ({}, True, True, "new", "new"),
+        ({"nx": True}, False, True, "old", "new"),
+        ({"xx": True}, True, False, "new", None),
+    ],
+)
+async def test_set_path_write_results(
+    decoded_r,
+    tmp_path,
+    options,
+    existing_result,
+    missing_result,
+    existing_value,
+    missing_value,
+):
+    existing = tmp_path / "existing.json"
+    missing = tmp_path / "missing.json"
+    invalid = tmp_path / "invalid.json"
+    existing.write_text('"new"')
+    missing.write_text('"new"')
+    invalid.write_text("invalid")
+    await decoded_r.json().set(str(tmp_path / "existing"), "$", "old")
+
+    assert await decoded_r.json().set_path("$", str(tmp_path), **options) == {
+        str(existing): existing_result,
+        str(missing): missing_result,
+        str(invalid): False,
+    }
+    assert await decoded_r.json().get(str(tmp_path / "existing")) == existing_value
+    assert await decoded_r.json().get(str(tmp_path / "missing")) == missing_value
+
+
+@pytest.mark.redismod
+async def test_set_path_pipeline_queues_result(decoded_r, tmp_path):
+    file = tmp_path / "existing.json"
+    file.write_text('"new"')
+    await decoded_r.json().set(str(tmp_path / "existing"), "$", "old")
+    async with decoded_r.json().pipeline() as pipe:
+        assert pipe.set_path("$", str(tmp_path), nx=True) == {str(file): True}
+        assert await pipe.execute() == [None]
+    async with decoded_r.pipeline() as pipe:
+        await pipe.watch(str(tmp_path / "existing"))
+        assert await pipe.json().set_path("$", str(tmp_path), nx=True) == {
+            str(file): True
+        }
+    assert await decoded_r.json().get(str(tmp_path / "existing")) == "old"
+
+
 async def test_set_path_key_strips_only_extension(tmp_path, monkeypatch):
     # Regression test: JSON.set_path must strip only the extension of the final
     # path component when deriving the key. A dot in a directory (a versioned

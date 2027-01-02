@@ -13,7 +13,7 @@ from ..helpers import (
     get_protocol_version,
     nativestr,
 )
-from .commands import FPHAType, JSONCommands
+from .commands import FPHAType, JSONCommands, _set_path_result
 from .decoders import bulk_of_jsons, decode_list
 
 
@@ -358,6 +358,11 @@ class AsyncJSON(_JSONBase):
         Iterate over ``root_folder`` and set each JSON file to a value
         under ``json_path`` with the file name as the key.
 
+        Return a mapping from file paths to booleans: True when the write
+        succeeds, False when it is skipped or the file contains invalid JSON.
+        In a pipeline, True means the file was processed; queued command
+        results are available after execution.
+
         This method runs blocking filesystem operations (os.walk and file reads)
         in a thread pool to avoid blocking the event loop.
         """
@@ -379,7 +384,7 @@ class AsyncJSON(_JSONBase):
             try:
                 # Strip only the extension of the final path component.
                 file_name = os.path.splitext(file_path)[0]
-                await self.set_file(
+                result = await self.set_file(
                     file_name,
                     json_path,
                     file_path,
@@ -388,7 +393,9 @@ class AsyncJSON(_JSONBase):
                     decode_keys=decode_keys,
                     fpha=fpha,
                 )
-                set_files_result[file_path] = True
+                set_files_result[file_path] = _set_path_result(
+                    result, self.execute_command
+                )
             except JSONDecodeError:
                 set_files_result[file_path] = False
 
