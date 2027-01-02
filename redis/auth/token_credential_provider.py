@@ -156,7 +156,10 @@ class TokenCredentialProvider(StreamingCredentialProvider):
     @staticmethod
     def _wrap_callback(callback: Callable[..., Any]) -> Callable[[], Callable[..., Any] | None]:
         if isinstance(callback, types.MethodType):
-            return weakref.WeakMethod(callback)
+            try:
+                return weakref.WeakMethod(callback)
+            except TypeError:
+                return lambda: callback
         return lambda: callback
 
     def _snapshot_callbacks(
