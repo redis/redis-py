@@ -12805,6 +12805,133 @@ class TestClusterPipelineMocked:
         finally:
             await r.aclose()
 
+    async def test_failed_cross_slot_watch_does_not_leave_watching_enabled(
+        self,
+    ) -> None:
+        """
+        A rejected async WATCH (CrossSlotTransactionError) must not leave
+        `_watching` set to True.
+        """
+        r = await get_mocked_redis_client(host=default_host, port=default_port)
+        try:
+            slot_a = key_slot(b"{foo}a")
+            slot_b = key_slot(b"{bar}b")
+            assert slot_a != slot_b
+            async with r.pipeline(transaction=True) as pipe:
+                strategy = pipe._execution_strategy
+                slots = iter([slot_a, slot_b, slot_a])
+
+                async def _fake_determine_slot(*_args, **_kwargs):
+                    return next(slots)
+
+                with mock.patch.object(
+                    pipe.cluster_client,
+                    "_determine_slot",
+                    side_effect=_fake_determine_slot,
+                ):
+                    pipe.set("{foo}a", "1")
+                    with pytest.raises(CrossSlotTransactionError):
+                        await pipe.watch("{bar}b")
+                    assert strategy._watching is False
+                    assert strategy._watch_acknowledged is False
+                    with mock.patch.object(
+                        strategy,
+                        "_immediate_execute_command",
+                        new=mock.AsyncMock(return_value=b"OK"),
+                    ) as immediate:
+                        pipe.set("{foo}a", "2")
+                        assert not immediate.called
+                    assert len(strategy._command_queue) == 2
+        finally:
+            await r.aclose()
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            ResponseError("NOPERM this user has no permissions to run 'watch'"),
+            AuthenticationError("NOAUTH Authentication required"),
+        ],
+        ids=["response_error", "auth_error"],
+    )
+    async def test_failed_watch_execution_does_not_enable_watching_or_disconnect(
+        self, error
+    ) -> None:
+        """
+        If async WATCH fails on the server, `_watching` must stay False,
+        slot/connection state must roll back for other slots, and an auth error
+        on the initial WATCH must not disconnect the connection.
+        """
+        r = await get_mocked_redis_client(host=default_host, port=default_port)
+        try:
+            slot_a = key_slot(b"{foo}a")
+            slot_b = key_slot(b"{bar}b")
+            assert slot_a != slot_b
+            async with r.pipeline(transaction=True) as pipe:
+                strategy = pipe._execution_strategy
+                conn = mock.Mock()
+                conn.host = default_host
+                conn.port = default_port
+                conn.db = 0
+                conn.disconnect = mock.AsyncMock()
+                node = mock.Mock()
+                node._prepare_acquired_connection = mock.AsyncMock()
+                node.disconnect_if_needed = mock.AsyncMock()
+                node.release = mock.Mock()
+
+                slots = iter([slot_b, slot_a])
+
+                async def _fake_determine_slot(*_args, **_kwargs):
+                    return next(slots)
+
+                def _acquire_conn(_slot_node):
+                    strategy._transaction_connection = conn
+                    strategy._transaction_node = node
+                    return (node, conn)
+
+                with (
+                    mock.patch.object(
+                        pipe.cluster_client,
+                        "_determine_slot",
+                        side_effect=_fake_determine_slot,
+                    ),
+                    mock.patch.object(
+                        strategy,
+                        "_wait_for_transaction_connection",
+                        new=mock.AsyncMock(return_value=node),
+                    ),
+                    mock.patch.object(
+                        strategy,
+                        "_get_client_and_connection_for_transaction",
+                        side_effect=_acquire_conn,
+                    ),
+                    mock.patch.object(
+                        strategy,
+                        "_send_command_parse_response",
+                        new=mock.AsyncMock(side_effect=error),
+                    ),
+                ):
+                    with pytest.raises(type(error)):
+                        await pipe.watch("{bar}b")
+                    assert strategy._watching is False
+                    assert strategy._watch_acknowledged is False
+                    assert strategy._pipeline_slots == set()
+                    assert strategy._transaction_has_keyed_slot is False
+                    assert strategy._transaction_connection is None
+                    assert strategy._transaction_node is None
+                    node.release.assert_called_once_with(conn)
+                    conn.disconnect.assert_not_awaited()
+                    with mock.patch.object(
+                        strategy,
+                        "_immediate_execute_command",
+                        new=mock.AsyncMock(return_value=b"OK"),
+                    ) as immediate:
+                        pipe.set("{foo}a", "2")
+                        assert not immediate.called
+                    assert strategy._pipeline_slots == {slot_a}
+                    assert len(strategy._command_queue) == 1
+        finally:
+            await r.aclose()
+
     async def test_pipeline_nodes_manager_property(self) -> None:
         """
         Test that ClusterPipeline exposes nodes_manager property

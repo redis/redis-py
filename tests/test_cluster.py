@@ -9967,6 +9967,106 @@ def test_evalsha_zero_keys_then_cross_slot_raises_at_execute():
         r.close()
 
 
+@pytest.mark.fixed_client
+def test_failed_cross_slot_watch_does_not_leave_watching_enabled():
+    """
+    A rejected WATCH (CrossSlotTransactionError) must not leave `_watching` set
+    to True, otherwise subsequent commands bypass queueing and execute
+    immediately outside any transaction.
+    """
+    r = get_mocked_redis_client(host=default_host, port=default_port)
+    try:
+        slot_a = key_slot(b"{foo}a")
+        slot_b = key_slot(b"{bar}b")
+        assert slot_a != slot_b
+        with r.pipeline(transaction=True) as pipe:
+            strategy = pipe._execution_strategy
+            with patch.object(
+                pipe, "determine_slot", side_effect=[slot_a, slot_b, slot_a]
+            ):
+                pipe.set("{foo}a", "1")
+                with pytest.raises(CrossSlotTransactionError):
+                    pipe.watch("{bar}b")
+                assert strategy._watching is False
+                assert strategy._watch_acknowledged is False
+                with patch.object(
+                    strategy, "_immediate_execute_command", return_value=b"OK"
+                ) as immediate:
+                    pipe.set("{foo}a", "2")
+                    assert not immediate.called
+                assert len(strategy._command_queue) == 2
+    finally:
+        r.close()
+
+
+@pytest.mark.fixed_client
+@pytest.mark.parametrize(
+    "error",
+    [
+        ResponseError("NOPERM this user has no permissions to run 'watch'"),
+        AuthenticationError("NOAUTH Authentication required"),
+    ],
+    ids=["response_error", "auth_error"],
+)
+def test_failed_watch_execution_does_not_enable_watching_or_disconnect(error):
+    """
+    If the initial WATCH fails on the server (e.g., ResponseError or
+    AuthenticationError), `_watching` must remain False, slot/connection state
+    must be rolled back so another slot can be used cleanly, and an auth error
+    must not disconnect an unwatched connection.
+    """
+    r = get_mocked_redis_client(host=default_host, port=default_port)
+    try:
+        slot_a = key_slot(b"{foo}a")
+        slot_b = key_slot(b"{bar}b")
+        assert slot_a != slot_b
+        with r.pipeline(transaction=True) as pipe:
+            strategy = pipe._execution_strategy
+            conn = Mock()
+            conn.host = default_host
+            conn.port = default_port
+            conn.db = 0
+            node = Mock()
+
+            def _acquire_conn():
+                strategy._transaction_connection = conn
+                strategy._transaction_node = node
+                return (node.redis_connection, conn)
+
+            with (
+                patch.object(pipe, "determine_slot", side_effect=[slot_b, slot_a]),
+                patch.object(
+                    strategy,
+                    "_get_client_and_connection_for_transaction",
+                    side_effect=_acquire_conn,
+                ),
+                patch.object(
+                    strategy, "_send_command_parse_response", side_effect=error
+                ),
+            ):
+                with pytest.raises(type(error)):
+                    pipe.watch("{bar}b")
+                assert strategy._watching is False
+                assert strategy._watch_acknowledged is False
+                assert strategy._pipeline_slots == set()
+                assert strategy._transaction_has_keyed_slot is False
+                assert strategy._transaction_connection is None
+                assert strategy._transaction_node is None
+                node.redis_connection.connection_pool.release.assert_called_once_with(
+                    conn
+                )
+                conn.disconnect.assert_not_called()
+                with patch.object(
+                    strategy, "_immediate_execute_command", return_value=b"OK"
+                ) as immediate:
+                    pipe.set("{foo}a", "2")
+                    assert not immediate.called
+                assert strategy._pipeline_slots == {slot_a}
+                assert len(strategy._command_queue) == 1
+    finally:
+        r.close()
+
+
 @pytest.mark.onlycluster
 class TestClusterPipeline:
     """

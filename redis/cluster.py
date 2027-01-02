@@ -7729,42 +7729,60 @@ class TransactionStrategy(AbstractStrategy):
 
         return redis_node, self._transaction_connection
 
+    def _restore_initial_watch_state(
+        self, prev_slots, prev_has_keyed, prev_conn, prev_node
+    ) -> None:
+        self._pipeline_slots = prev_slots
+        self._transaction_has_keyed_slot = prev_has_keyed
+        if prev_conn is None:
+            if self._transaction_connection is not None:
+                self._release_transaction_connection()
+            if prev_node is None:
+                self._transaction_node = None
+
     def execute_command(self, *args, **kwargs):
-        slot_number: Optional[int] = None
-        if args[0] not in ClusterPipeline.NO_SLOTS_COMMANDS:
-            slot_number = self._resolve_transaction_slot(*args)
+        is_initial_watch = (
+            args[0] == "WATCH" and not self._watching and not self._explicit_transaction
+        )
+        if is_initial_watch:
+            prev_slots = set(self._pipeline_slots)
+            prev_has_keyed = self._transaction_has_keyed_slot
+            prev_conn = self._transaction_connection
+            prev_node = self._transaction_node
 
-        if (
-            self._watching or args[0] in self.IMMEDIATE_EXECUTE_COMMANDS
-        ) and not self._explicit_transaction:
-            if args[0] == "WATCH":
-                self._validate_watch()
+        try:
+            slot_number: Optional[int] = None
+            if args[0] not in ClusterPipeline.NO_SLOTS_COMMANDS:
+                slot_number = self._resolve_transaction_slot(*args)
 
-            if slot_number is not None:
-                if self._pipeline_slots and slot_number not in self._pipeline_slots:
-                    raise CrossSlotTransactionError(
-                        "Cannot watch or send commands on different slots"
+            if (
+                self._watching or args[0] in self.IMMEDIATE_EXECUTE_COMMANDS
+            ) and not self._explicit_transaction:
+                if slot_number is not None:
+                    if self._pipeline_slots and slot_number not in self._pipeline_slots:
+                        raise CrossSlotTransactionError(
+                            "Cannot watch or send commands on different slots"
+                        )
+
+                    self._pipeline_slots.add(slot_number)
+                elif args[0] not in self.NO_SLOTS_COMMANDS:
+                    raise RedisClusterException(
+                        f"Cannot identify slot number for command: {args[0]},"
+                        "it cannot be triggered in a transaction"
                     )
 
-                self._pipeline_slots.add(slot_number)
-            elif args[0] not in self.NO_SLOTS_COMMANDS:
-                raise RedisClusterException(
-                    f"Cannot identify slot number for command: {args[0]},"
-                    "it cannot be triggered in a transaction"
+                return self._immediate_execute_command(*args, **kwargs)
+            else:
+                if slot_number is not None:
+                    self._pipeline_slots.add(slot_number)
+
+                return self.pipeline_execute_command(*args, **kwargs)
+        except BaseException:
+            if is_initial_watch and not self._watching:
+                self._restore_initial_watch_state(
+                    prev_slots, prev_has_keyed, prev_conn, prev_node
                 )
-
-            return self._immediate_execute_command(*args, **kwargs)
-        else:
-            if slot_number is not None:
-                self._pipeline_slots.add(slot_number)
-
-            return self.pipeline_execute_command(*args, **kwargs)
-
-    def _validate_watch(self):
-        if self._explicit_transaction:
-            raise RedisError("Cannot issue a WATCH after a MULTI")
-
-        self._watching = True
+            raise
 
     def _immediate_execute_command(self, *args, **options):
         try:
@@ -7861,6 +7879,7 @@ class TransactionStrategy(AbstractStrategy):
             output = redis_node.parse_response(conn, command_name, **options)
 
         if command_name == "WATCH":
+            self._watching = True
             self._watch_acknowledged = True
         elif command_name in self.UNWATCH_COMMANDS:
             self._watching = False
